@@ -11,6 +11,7 @@ import {
 import {
   assistantContext,
   assistantHome,
+  assistantRequest,
   memoryIntent,
   updateMemory,
   proposal,
@@ -441,7 +442,7 @@ export class Worker {
           (assistant.route !== job.routeId || assistant.workspace !== actor.workspaceId)
         )
           throw new DestinationUnavailableError("agent_not_authorized");
-        this.store.complete(job, parts, actor, choice?.options);
+        this.store.complete(job, parts, actor, choice?.options, choice?.questionId);
       } else if (result.state === "permission") {
         this.store.setJob(job.messageId, "permission", job.agentId, job.anchor);
         this.store.notify(
@@ -568,7 +569,11 @@ export class Worker {
             ))
         )
           throw new DestinationUnavailableError("agent_not_authorized");
-        promptText = original.text;
+        if (original.state === "completed") {
+          const request = assistantRequest(this.store, original, original.assistantQuestion);
+          if (!request) throw new DestinationUnavailableError("agent_not_authorized");
+          promptText = request;
+        } else promptText = original.text;
       }
       const taskMedia: Job[] = [];
       let quote: PrivateMedia | undefined;

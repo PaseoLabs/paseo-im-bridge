@@ -23,6 +23,7 @@ const delivery: Delivery = {
 };
 const emptyStore: ConstructorParameters<typeof Feishu>[3] = {
   conversationForMessage: () => undefined,
+  replyOrigin: () => undefined,
   outputFence: () => undefined,
   documentFileKey: () => undefined,
   documentData: () => {
@@ -1076,4 +1077,27 @@ test("the final card folds public details below the answer without parsing menti
   ]);
   assert.deepEqual(edits.slice(1), [[body], [body]]);
   assert.equal(remove.mock.callCount(), 0);
+});
+
+test("a private confirmation can start a separate task inside its original Feishu thread", async (t) => {
+  const cfg = config("/unused");
+  const route = cfg.routes[0]!;
+  route.chatType = "p2p";
+  route.assistant = "existing";
+  const transport = new Feishu(cfg, "unused", () => {}, {
+    ...emptyStore,
+    replyOrigin: (_route, id) => (id === "confirm" ? "topic" : undefined),
+  });
+  const item = { message_id: "confirm", chat_id: route.chatId, root_id: "topic", deleted: false };
+  t.mock.method(transport.client.im.v1.message, "get", async () => ({
+    code: 0,
+    data: { items: [item] },
+  }));
+  await transport.validateReply(route, "confirm", "confirm");
+  await assert.rejects(transport.validateReply(route, "confirm", "other"), DeliveryError);
+  item.root_id = "another-topic";
+  await assert.rejects(transport.validateReply(route, "confirm", "confirm"), DeliveryError);
+  item.root_id = "topic";
+  item.chat_id = "other";
+  await assert.rejects(transport.validateReply(route, "confirm", "confirm"), DeliveryError);
 });

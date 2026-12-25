@@ -12,6 +12,7 @@ export interface Incoming {
   routeId: string;
   conversation: string;
   threadId?: string;
+  replyOrigin?: string;
   senderId: string;
   senderType: "user" | "bot";
   text: string;
@@ -31,6 +32,7 @@ export type JobState =
   | "unknown"
   | "abandoned";
 export interface Job extends Incoming {
+  assistantQuestion?: string;
   readyAt?: number;
   state: JobState;
   agentId: string | null;
@@ -191,6 +193,8 @@ export class Store {
     for (const [name, type] of Object.entries({
       media_kind: "TEXT",
       merged_into: "TEXT",
+      reply_origin: "TEXT",
+      assistant_question: "TEXT",
       dispatch_after: "INTEGER",
       private_receipt: "INTEGER NOT NULL DEFAULT 0",
       retry_count: "INTEGER NOT NULL DEFAULT 0",
@@ -357,8 +361,8 @@ export class Store {
         }
       }
       this.db
-        .prepare(`INSERT INTO inbox(message_id,route_id,conversation,sender_id,sender_type,text,state,created_at,media_kind,dispatch_after,private_receipt)
-        VALUES (?,?,?,?,?,?,'queued',?,?,?,?)`)
+        .prepare(`INSERT INTO inbox(message_id,route_id,conversation,sender_id,sender_type,text,state,created_at,media_kind,dispatch_after,private_receipt,reply_origin)
+        VALUES (?,?,?,?,?,?,'queued',?,?,?,?,?)`)
         .run(
           input.messageId,
           input.routeId,
@@ -370,6 +374,7 @@ export class Store {
           input.mediaKind ?? null,
           readyAt,
           Number(Boolean(input.privateReceipt)),
+          input.replyOrigin ?? null,
         );
       if (review && input.senderType === "user") {
         // Do not announce a pause that has already ended while the notice was queued.
@@ -404,6 +409,9 @@ export class Store {
       row.media_kind === "images" ||
       row.media_kind === "merge_forward"
         ? { mediaKind: row.media_kind }
+        : {}),
+      ...(typeof row.assistant_question === "string"
+        ? { assistantQuestion: row.assistant_question }
         : {}),
       ...(typeof row.dispatch_after === "number" ? { readyAt: row.dispatch_after } : {}),
       state: row.state as JobState,
@@ -616,6 +624,14 @@ export class Store {
       .get(routeId, key) as { agent_id: string | null } | undefined;
     return row?.agent_id ?? undefined;
   }
+  replyOrigin(routeId: string, messageId: string) {
+    const row = this.db
+      .prepare(
+        "SELECT reply_origin FROM inbox WHERE route_id=? AND message_id=? AND conversation=message_id AND private_receipt=1",
+      )
+      .get(routeId, messageId);
+    return typeof row?.reply_origin === "string" ? row.reply_origin : undefined;
+  }
   conversationForMessage(routeId: string, messageId: string): string | undefined {
     const incoming = this.db
       .prepare("SELECT conversation FROM inbox WHERE route_id=? AND message_id=?")
@@ -720,14 +736,26 @@ export class Store {
     // Text has a single atomic write (also used inside job transactions); files require both rows.
     return input.document ? this.transaction(insert) : insert();
   }
-  complete(job: Job, parts: string[], agent: AgentIdentity, options?: WorkspaceOption[]): void {
+  complete(
+    job: Job,
+    parts: string[],
+    agent: AgentIdentity,
+    options?: WorkspaceOption[],
+    questionId?: string,
+  ): void {
     this.transaction(() => {
       if (
         !["running", "permission"].includes(this.getJob(job.messageId)?.state ?? "") ||
         this.hasPendingSuccessor(job)
       )
         return;
-      if (options) this.saveChoices(job, "", options);
+      if (options) {
+        this.saveChoices(job, "", options);
+        if (questionId)
+          this.db
+            .prepare("UPDATE inbox SET assistant_question=? WHERE message_id=?")
+            .run(questionId, job.messageId);
+      }
       for (const [index, text] of parts.entries()) {
         this.requestDelivery({
           id: `result:${job.messageId}:${index}`,
@@ -1063,6 +1091,17 @@ export class Store {
           JSON.stringify(options),
           Date.now() + 10 * 60_000,
         );
+  }
+  assistantQuestions(job: Job, agent: string) {
+    return this.db
+      .prepare(`SELECT message_id,text FROM inbox i
+      WHERE route_id=? AND conversation=? AND sender_id=? AND sender_type='user'
+      AND agent_id=? AND state='completed' AND media_kind IS NULL AND length(text)<=1000
+      AND rowid<(SELECT rowid FROM inbox WHERE message_id=?)
+      AND NOT EXISTS(SELECT 1 FROM inbox part WHERE part.merged_into=i.message_id)
+      ORDER BY rowid DESC LIMIT 6`)
+      .all(job.routeId, job.conversation, job.senderId, agent, job.messageId)
+      .map((r) => ({ id: String(r.message_id), text: String(r.text) }));
   }
   assistantTasks(route: string, owner: string) {
     return this.db

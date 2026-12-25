@@ -667,3 +667,79 @@ test("shared aliases require selection and alias edits invalidate earlier candid
   await f.message("new", "继续 data");
   assert.equal(f.db.workspacePin("im", "new")?.workspaceId, "c");
 });
+
+test("an assistant follow-up previews and delegates only the selected question and current request", async (t) => {
+  const f = fixture(t, false, "existing");
+  f.agents.set("default", { agentId: "default", workspaceId: "a", title: "Owner", labels: {} });
+  await f.message("root", "你好");
+  await f.message("topic", "迁移有哪些注意事项", "root");
+  await f.message("aside", "无关的私聊内容", "root");
+  f.response.text = JSON.stringify({ propose: [shortId("b")], question: shortId("topic") });
+  await f.message("follow", "从迁移工作区核实并答复", "root");
+  const confirm = "确认 " + confirmation("follow") + " 1";
+  const preview = f.replies.at(-1)!;
+  assert.ok(preview.includes(confirm), preview);
+  assert.match(preview, /迁移有哪些注意事项[\s\S]*从迁移工作区核实并答复/);
+  assert.doesNotMatch(preview, /无关|我的项目/);
+  assert.ok(f.sends.at(-1)!.text.includes(shortId("topic")));
+  f.restart();
+  f.response.text = "done";
+  await f.message("confirmed", confirm);
+  const worker = f.sends.at(-1)!;
+  assert.equal(f.agents.get(worker.agent)?.workspaceId, "b");
+  assert.match(worker.text, /迁移有哪些注意事项[\s\S]*从迁移工作区核实并答复/);
+  assert.doesNotMatch(worker.text, /无关|我的项目|确认 |propose/);
+  assert.equal(f.db.session("im", "root"), "default");
+  await f.message("duplicate", confirm);
+  assert.equal(f.sends.length, 5);
+});
+
+test("assistant follow-ups accept plain proposals but never import questions from another thread", async (t) => {
+  const f = fixture(t, false, "managed");
+  await f.message("other", "PRIVATE_SENTINEL");
+  await f.message("root", "你好");
+  f.response.text = JSON.stringify({ propose: [shortId("a")], question: shortId("other") });
+  await f.message("bad", "核实一下", "root");
+  assert.equal(f.db.workspaceChoices(f.db.getJob("bad")!, ""), undefined);
+  assert.doesNotMatch(f.sends.at(-1)!.text, /PRIVATE_SENTINEL/);
+  f.response.text = JSON.stringify({ propose: [shortId("a")] });
+  await f.message("new", "查一下 Redis 监控", "root");
+  assert.ok(f.replies.at(-1)?.includes("确认 " + confirmation("new") + " 1"));
+});
+
+test("a collected text request is previewed and handed off together on confirmation inside the thread", async (t) => {
+  const f = fixture(t, false, "managed");
+  await f.message("root", "你好");
+  const input = {
+    senderType: "user" as const,
+    senderId: "ou_one",
+    privateReceipt: true as const,
+    routeId: "im",
+    conversation: "root",
+  };
+  const now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  f.db.accept({ ...input, messageId: "first", text: "查一下 Redis" }, false, false, 1000);
+  f.db.accept({ ...input, messageId: "last", text: "只看内存" }, false, false, 1000);
+  t.mock.restoreAll();
+  t.mock.method(Date, "now", () => now + 1100);
+  f.response.text = JSON.stringify({ propose: [shortId("b")] });
+  const w = f.worker();
+  await w.tick();
+  await w.tick();
+  assert.match(f.replies.at(-1)!, /查一下 Redis\n只看内存/);
+  f.response.text = "done";
+  f.db.accept({
+    ...input,
+    messageId: "yes",
+    conversation: "yes",
+    replyOrigin: "root",
+    text: "确认 " + confirmation("last") + " 1",
+  });
+  await w.tick();
+  await w.tick();
+  assert.equal(f.db.replyOrigin("im", "yes"), "root");
+  assert.equal(f.db.replyOrigin("other", "yes"), undefined);
+  assert.match(f.sends.at(-1)!.text, /查一下 Redis\\n只看内存/);
+  assert.equal(f.db.workspacePin("im", "yes")?.workspaceId, "b");
+});

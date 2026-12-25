@@ -266,6 +266,7 @@ export class Feishu implements MessagePort {
     private readonly store: Pick<
       Store,
       | "conversationForMessage"
+      | "replyOrigin"
       | "outputFence"
       | "documentData"
       | "documentFileKey"
@@ -699,11 +700,17 @@ export class Feishu implements MessagePort {
         ? this.store.conversationForMessage(route.id, messageId)
         : undefined;
     const actualConversation = mappedRoot ?? knownReply ?? root;
+    // An in-thread assistant command has its own logical session, but Feishu
+    // still reports the original thread. Verify the origin recorded at intake.
+    const expected =
+      route.chatType === "p2p" && route.assistant && conversation === messageId
+        ? (this.store.replyOrigin(route.id, messageId) ?? conversation)
+        : conversation;
     if (
       !message ||
       message.deleted ||
       message.chat_id !== route.chatId ||
-      (conversation !== null && actualConversation !== conversation)
+      (expected !== null && actualConversation !== expected)
     ) {
       throw new DeliveryError("permanent", "reply_target_not_authorized");
     }

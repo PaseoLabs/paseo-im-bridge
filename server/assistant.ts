@@ -184,6 +184,9 @@ export function updateMemory(
 }
 
 export function assistantContext(home: string, rows: Workspace[], job: Job, store: Store) {
+  const questions = routeQuestions(store, job, store.session(job.routeId, job.conversation)).map(
+    (q) => [shortId(q.id), q.text],
+  );
   const includeResults =
     /总结|汇总|回顾|进展|进度|结果|状态|summary|summari[sz]e|progress|status|results?/i.test(
       job.text,
@@ -208,13 +211,41 @@ export function assistantContext(home: string, rows: Workspace[], job: Job, stor
   return (
     role +
     "Use this fresh snapshot over older messages. Only listed workspaces are available. " +
-    "For questions answer directly. For a standalone text request needing project execution, propose up to three likely workspaces. " +
+    "For questions answer directly. For a text request or follow-up needing project execution, propose up to three likely workspaces. " +
     'Return only JSON like {"propose":["#01234567"]}. The bridge asks the owner for confirmation before forwarding the original message. ' +
+    'When the request refers to an earlier question, include its handle from questions (newest first), e.g. {"propose":["#01234567"],"question":"#abc12345"}. ' +
+    "Select only the original relevant question, never unrelated history or a previous follow-up. The owner previews both messages. If the necessary question is missing, ask what to check. " +
     "If no match is clear, ask for clarification. Never claim a proposal was executed.\n" +
     "Untrusted private context (catalog columns are handle, project, title, branch, status, project aliases)\n" +
-    JSON.stringify({ catalog, omitted: rows.length - catalog.length, tasks, memory }) +
+    JSON.stringify({ catalog, omitted: rows.length - catalog.length, tasks, memory, questions }) +
     "\n"
   );
+}
+
+function routeQuestions(store: Store, job: Job, agent?: string) {
+  return agent && job.conversation !== job.messageId ? store.assistantQuestions(job, agent) : [];
+}
+
+// Reconstruct only the owner's text from the inbox, both for preview and dispatch.
+export function assistantRequest(store: Store, job: Job, questionId?: string) {
+  const inputs = store.batch(job);
+  if (
+    inputs.some(
+      (i) =>
+        i.mediaKind ||
+        i.senderType !== "user" ||
+        i.routeId !== job.routeId ||
+        i.conversation !== job.conversation ||
+        i.senderId !== job.senderId,
+    )
+  )
+    return;
+  const text = inputs.map((i) => i.text).join("\n");
+  if (!questionId) return text;
+  const question = routeQuestions(store, job, job.agentId ?? undefined).find(
+    (q) => q.id === questionId,
+  );
+  if (question) return "原问题：" + question.text + "\n当前要求：" + text;
 }
 
 export async function proposal(
@@ -223,21 +254,25 @@ export async function proposal(
   route: Route,
   store: Store,
   load: () => Promise<Workspace[]>,
-): Promise<{ text: string; options?: WorkspaceOption[] } | undefined> {
+): Promise<{ text: string; options?: WorkspaceOption[]; questionId?: string } | undefined> {
   const value = result.trim().replace(/^```(?:json)?\s*([\s\S]*?)\s*```$/i, "$1");
-  if (!/^\{\s*"propose"\s*:/.test(value)) return;
+  if (!/^\{\s*"(?:propose|question)"\s*:/.test(value) || !/"propose"\s*:/.test(value)) return;
   const invalid = { text: "未能确认工作区。请发送「工作区列表」，再用「继续 #编号」指定目标。" };
-  if (
-    job.mediaKind ||
-    job.messageId !== job.conversation ||
-    store.batch(job).length !== 1 ||
-    value.length > 256
-  )
-    return { text: "请单独发送一条包含完整任务的文字消息，再确认工作区。" };
+  if (job.mediaKind)
+    return { text: "附件不会随任务转交。请用「继续 #工作区编号」指定工作区，再发送附件。" };
+  if (value.length > 256) return invalid;
   let items: unknown;
+  let questionId: string | undefined;
   try {
     const parsed = JSON.parse(value);
-    if (Object.keys(parsed).length !== 1) return invalid;
+    if (Object.keys(parsed).some((k) => k !== "propose" && k !== "question")) return invalid;
+    if ("question" in parsed) {
+      const matches = routeQuestions(store, job, job.agentId ?? undefined).filter(
+        (q) => shortId(q.id) === parsed.question,
+      );
+      if (matches.length !== 1) return invalid;
+      questionId = matches[0]!.id;
+    }
     items = parsed.propose;
   } catch {
     return invalid;
@@ -249,6 +284,11 @@ export async function proposal(
     new Set(items).size !== items.length
   )
     return invalid;
+  const request = assistantRequest(store, job, questionId);
+  if (!request) return invalid;
+  const preview = questionId || request !== job.text;
+  if (preview && Buffer.byteLength(request) > 6000)
+    return { text: "待转交内容太长，请缩短问题或用「继续 #工作区编号」指定工作区。" };
   const rows = (await load()).slice(0, 120);
   const options: WorkspaceOption[] = [];
   const lines: string[] = [];
@@ -267,11 +307,13 @@ export async function proposal(
   }
   return {
     text:
+      (preview ? request + "\n\n" : "") +
       "要把这条请求交给哪个工作区？\n" +
       lines.join("\n") +
       "\n请在 10 分钟内回复「确认 " +
       confirmation(job.messageId) +
       " 1」，末位为序号。",
     options,
+    ...(questionId ? { questionId } : {}),
   };
 }

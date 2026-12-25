@@ -202,8 +202,14 @@ export async function startService(
         !incoming.mediaKind &&
         workspaceIntent(incoming.text);
       // A confirmation starts a new conversation. Never rebind the assistant's original thread.
-      if (memory || (route.assistant && command && command.kind === "pick" && command.confirmation))
+      if (
+        memory ||
+        (route.assistant && command && command.kind === "pick" && command.confirmation)
+      ) {
+        if (incoming.conversation !== incoming.messageId)
+          incoming.replyOrigin = incoming.conversation;
         incoming.conversation = incoming.messageId;
+      }
       if (
         !askAssistant &&
         !memory &&
