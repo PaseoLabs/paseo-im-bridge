@@ -46,6 +46,7 @@ export function routingPolicy(route: Route) {
         route.userIds,
         route.workspaceRouting,
         route.tasks?.projects,
+        ...(route.assistant ? [route.assistant, route.agent] : []),
       ]),
     )
     .digest("hex")
@@ -109,6 +110,13 @@ export function workspaceIntent(text: string) {
   if (list) return { kind: "list", query: list[1]! } as const;
   if (/^(?:\/recent|最近(?:的)?任务|最近做了什么)[?？]?$/i.test(value))
     return { kind: "recent" } as const;
+  const confirm = /^(?:确认|\/confirm)\s+([a-f0-9]{8})\s+([1-8])$/i.exec(value);
+  if (confirm)
+    return {
+      kind: "pick",
+      index: Number(confirm[2]) - 1,
+      confirmation: confirm[1]!.toLowerCase(),
+    } as const;
   const pick = /^(?:选择|\/choose)\s*(\d+)$/i.exec(value);
   if (pick) return { kind: "pick", index: Number(pick[1]) - 1 } as const;
   const followUp =
@@ -141,10 +149,13 @@ const labels: Record<string, string> = {
   failed: "失败",
   done: "已完成",
 };
-function shortId(id: string) {
+export function shortId(id: string) {
   return "#" + createHash("sha256").update(id).digest("hex").slice(0, 8);
 }
-function choiceKey(policy: string, w: Workspace) {
+export function confirmation(request: string) {
+  return shortId("confirm:" + request).slice(1);
+}
+export function choiceKey(policy: string, w: Workspace) {
   return createHash("sha256")
     .update(JSON.stringify([policy, w.title, w.name, w.branch, w.project]))
     .digest("hex");
@@ -233,9 +244,17 @@ export async function routeWorkspace(
   if (intent.kind === "pick") {
     const saved = store.workspaceChoices(job, scope);
     const selected = saved?.options[intent.index];
+    const original = saved && store.getJob(saved.request);
+    const expected = original?.state === "completed" ? confirmation(original.messageId) : undefined;
     if (
       !saved ||
       !selected ||
+      !original ||
+      intent.confirmation !== expected ||
+      (expected &&
+        (!route.assistant ||
+          route.agent?.kind !== "existing" ||
+          original.agentId !== route.agent.agentId)) ||
       (!isGroup && job.conversation !== job.messageId && job.conversation !== saved.request)
     )
       return reply("没有对应的待选任务，请重新指定要继续的任务。");

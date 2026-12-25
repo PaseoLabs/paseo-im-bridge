@@ -4,7 +4,7 @@ import { homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { createHostClient } from "./host.js";
 import type { HostClient, HostAgent } from "./host.js";
-import type { Config, Route } from "./config.js";
+import { assistantKey, stableAgentId, type Config, type Route } from "./config.js";
 import { interruption, preflightInterruption } from "./recovery.js";
 import { toolActivity } from "./progress.js";
 import { Store } from "./store.js";
@@ -15,6 +15,7 @@ import {
   type WorkspacePin,
   type Workspace,
 } from "./workspaces.js";
+import { assistantHome } from "./assistant.js";
 import { taskTitle, type TaskTarget } from "./tasks.js";
 import { DeliveryError } from "./worker.js";
 import type { AgentPort, Observation, Log, PrivateMedia, TaskFile, TurnAccess } from "./worker.js";
@@ -38,10 +39,23 @@ function stateAccess(agent: HostAgent): Exclude<TurnAccess, "steer"> {
     ? "idle"
     : "wait";
 }
-function stableAgentId(namespace: string): string {
-  const hex = createHash("sha256").update(namespace).digest("hex");
-  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-5${hex.slice(13, 16)}-a${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
+function assistantWorkspaceId(config: Config, route: Route) {
+  return (
+    "wks_" + createHash("sha256").update(assistantKey(config, route)).digest("hex").slice(0, 16)
+  );
 }
+
+// The host reports an absent ID as either null or a targeted RPC error.
+// A timeout or an unrelated lookup failure must never authorize creation.
+async function lookupAgent(client: HostClient, agentId: string) {
+  try {
+    return await client.fetchAgent(agentId);
+  } catch (error) {
+    if (error instanceof Error && error.message === "Agent not found: " + agentId) return null;
+    throw error;
+  }
+}
+
 export class Paseo implements AgentPort {
   private client: HostClient | undefined;
   private readonly subscriptions = new Map<string, Subscription>();
@@ -227,11 +241,27 @@ export class Paseo implements AgentPort {
     } while (cursor);
     throw new DestinationUnavailableError("agent_unavailable");
   }
+  private async reservedWorkspaces(client: HostClient) {
+    const reserved = this.store.assistantWorkspaces();
+    for (const other of this.config.routes) {
+      if (!other.assistant || other.agent?.kind !== "existing") continue;
+      if (other.assistant === "managed") {
+        reserved.add(assistantWorkspaceId(this.config, other));
+      } else if (!this.store.assistant(other.agent.agentId)?.workspace) {
+        // Directory commands can precede the first assistant message.
+        const existing = await lookupAgent(client, other.agent.agentId);
+        if (existing?.agent.workspaceId) reserved.add(existing.agent.workspaceId);
+      }
+    }
+    return reserved;
+  }
   async workspaces(route: Route) {
     const client = this.verified();
     const entries = await workspaceCatalog(client, route);
     if (this.verified() !== client) throw new Error("paseo_connection_changed");
-    return entries;
+    const reserved = await this.reservedWorkspaces(client);
+    if (this.verified() !== client) throw new Error("paseo_connection_changed");
+    return entries.filter((w) => !reserved.has(w.id));
   }
 
   private async ensurePinned(route: Route, pin: WorkspacePin, knownId?: string): Promise<string> {
@@ -246,6 +276,7 @@ export class Paseo implements AgentPort {
     if (
       !entry ||
       !visible(entry) ||
+      (await this.reservedWorkspaces(client)).has(entry.id) ||
       entry.projectId !== pin.projectId ||
       this.verified() !== client
     )
@@ -283,7 +314,7 @@ export class Paseo implements AgentPort {
     const agentId = stableAgentId(key);
     if (knownId && knownId !== agentId)
       throw new DestinationUnavailableError("agent_identity_collision");
-    let agent = (await client.fetchAgent(agentId))?.agent;
+    let agent = (await lookupAgent(client, agentId))?.agent;
     if (!agent && !knownId) {
       if (this.store.privateAgentUsed(route.id, pin.owner, pin.workspaceId))
         throw new DestinationUnavailableError("agent_unavailable");
@@ -318,6 +349,70 @@ export class Paseo implements AgentPort {
     return agentId;
   }
 
+  private async ensureAssistant(route: Route, agentId: string, knownId?: string) {
+    const policy = route.workspaceRouting;
+    if (!policy || policy === true || (knownId && knownId !== agentId))
+      throw new DestinationUnavailableError("agent_not_authorized");
+    const client = this.verified();
+    const enrollment = this.store.assistant(agentId);
+    if (!enrollment) this.store.reserveAssistant(route.id, route.userIds[0]!, agentId);
+    else if (enrollment.route !== route.id || enrollment.owner !== route.userIds[0])
+      throw new DestinationUnavailableError("agent_not_authorized");
+    const previous = enrollment?.workspace;
+    const home = assistantHome(this.config, route);
+    const workspaceId = assistantWorkspaceId(this.config, route);
+    let agent = (await lookupAgent(client, agentId))?.agent;
+    if (!agent && route.assistant === "managed" && !knownId && !previous) {
+      const created = await client.createWorkspace({
+        workspaceId,
+        source: { kind: "directory", path: home },
+        title: "Feishu · Assistant",
+        idempotencyKey: "feishu-assistant:" + agentId,
+      });
+      if (
+        this.verified() !== client ||
+        created.error ||
+        created.workspace?.id !== workspaceId ||
+        created.workspace.workspaceDirectory !== home ||
+        created.workspace.archivingAt
+      )
+        throw new DestinationUnavailableError("workspace_create_failed");
+      agent = await client.createAgent({
+        agentId,
+        workspaceId,
+        cwd: home,
+        provider: policy.provider,
+        modeId: policy.modeId,
+        title: "Feishu · Assistant",
+        idempotencyKey: "feishu:" + agentId,
+        labels: { feishuBridge: this.config.feishu.appId, feishuAssistant: agentId },
+      });
+    }
+    if (!agent || agent.archivedAt || !agent.workspaceId)
+      throw new DestinationUnavailableError("agent_unavailable");
+    if (
+      agent.id !== agentId ||
+      (previous && agent.workspaceId !== previous) ||
+      agent.labels.feishuConversation ||
+      (route.assistant === "managed"
+        ? agent.workspaceId !== workspaceId ||
+          agent.labels.feishuAssistant !== agentId ||
+          agent.labels.feishuBridge !== this.config.feishu.appId
+        : !!agent.labels.feishuBridge || !!agent.labels.feishuAssistant)
+    )
+      throw new DestinationUnavailableError("agent_identity_collision");
+    const { workspace } = await this.resolveWorkspace(agentId, client);
+    if (
+      workspace.id !== agent.workspaceId ||
+      (route.assistant === "managed" && workspace.workspaceDirectory !== home)
+    )
+      throw new DestinationUnavailableError("agent_identity_collision");
+    this.store.bindAssistant(agentId, workspace.id);
+    const loaded = await client.fetchAgentTimeline(agentId, { limit: 1 });
+    if (loaded.error || this.verified() !== client) throw new Error("agent_initialization_failed");
+    return agentId;
+  }
+
   async ensure(
     route: Route,
     conversation: string,
@@ -326,6 +421,8 @@ export class Paseo implements AgentPort {
   ): Promise<string> {
     const pin = this.store.workspacePin(route.id, conversation);
     if (pin) return this.ensurePinned(route, pin, knownId);
+    if (route.assistant && route.agent?.kind === "existing")
+      return this.ensureAssistant(route, route.agent.agentId, knownId);
     const client = this.verified();
     const key = JSON.stringify([
       this.config.feishu.appId,
@@ -341,7 +438,7 @@ export class Paseo implements AgentPort {
         "wks_" + createHash("sha256").update(workspaceKey).digest("hex").slice(0, 16);
       if (knownId && knownId !== agentId)
         throw new DestinationUnavailableError("agent_identity_collision");
-      let agent = (await client.fetchAgent(agentId))?.agent;
+      let agent = (await lookupAgent(client, agentId))?.agent;
       if (!agent && !knownId && route.tasks) {
         const title = await taskTitle(this.store.getJob(conversation)?.text ?? "", target);
         const source = { kind: "worktree" as const, projectId: target.project.projectId };
@@ -398,7 +495,7 @@ export class Paseo implements AgentPort {
       throw new DestinationUnavailableError("agent_not_authorized");
     const agentId = knownId ?? defaultId;
     if (!agentId) throw new DestinationUnavailableError("agent_not_authorized");
-    let found = await client.fetchAgent(agentId);
+    let found = await lookupAgent(client, agentId);
     if (!found && !knownId && route.agent?.kind === "per-thread") {
       const agent = await client.createAgent({
         agentId,

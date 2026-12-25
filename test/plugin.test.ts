@@ -12,7 +12,7 @@ import { Paseo } from "../server/paseo.js";
 import { Feishu } from "../server/feishu.js";
 import { configSchema } from "../server/config.js";
 import { Store, acquireLease } from "../server/store.js";
-import { config, identity } from "./helpers.js";
+import { config, identity, event } from "./helpers.js";
 
 function fixture(t: TestContext) {
   const dir = mkdtempSync(join(tmpdir(), "im-bridge-"));
@@ -174,4 +174,78 @@ test("plugin tools bind the real caller and retain receipts and topics across a 
   assert.equal(restored.counts("team")["outbox.sent"], 1);
   assert.equal(restored.delivery("plugin:team:agent-a:drain_key")?.state, "queued");
   restored.close();
+});
+
+test("a private assistant cannot send to a group and explicit assistant requests bypass active tasks", async (t) => {
+  const { cfg, path, dir } = fixture(t);
+  const configured = configSchema.parse({
+    ...cfg,
+    routes: [
+      cfg.routes[0],
+      {
+        id: "owner",
+        chatType: "p2p",
+        chatId: "oc_private",
+        userIds: ["ou_person"],
+        assistant: "existing",
+        agent: { kind: "existing", agentId: "assistant" },
+        workspaceRouting: { provider: "codex", modeId: "review", projectIds: ["p"] },
+      },
+    ],
+  });
+  let receive: ((input: unknown) => void) | undefined;
+  t.mock.method(Paseo.prototype, "connect", async () => {});
+  t.mock.method(Feishu.prototype, "start", async (accept: (input: unknown) => void) => {
+    receive = accept;
+  });
+  t.mock.method(Feishu.prototype, "send", async () => "om_out");
+  t.mock.method(Feishu.prototype, "react", async () => "reaction");
+  t.mock.method(Feishu.prototype, "removeReaction", async () => {});
+  t.mock.method(Store.prototype, "openPrivateTopic", () => "active");
+  t.mock.method(Paseo.prototype, "ensure", async () => {
+    throw new Error("network");
+  });
+  const runtime = new FeishuRuntime(configured, path, () => {});
+  runtime.start();
+  try {
+    for (let i = 0; i < 100 && runtime.state === "starting"; i++) await delay(5);
+    assert.equal(runtime.state, "running", runtime.fault);
+    const result = await runtime.invoke(
+      "assistant",
+      "team",
+      { kind: "send", input: { text: "secret", idempotencyKey: "assistant_block" } },
+      new AbortController().signal,
+    );
+    assert.equal(result.isError, true);
+    assert.match(result.text, /private Feishu workspace/);
+    assert.ok(receive);
+    for (const [id, text] of [
+      ["om_one", "助手，汇总一下进展"],
+      ["om_two", "再测一次"],
+      ["om_three", "/memory"],
+    ]) {
+      const data = event();
+      receive({
+        ...data,
+        message: {
+          ...data.message,
+          chat_id: "oc_private",
+          chat_type: "p2p",
+          message_id: id,
+          content: JSON.stringify({ text }),
+          mentions: [],
+        },
+      });
+    }
+  } finally {
+    await runtime.close();
+  }
+  const db = new Store(dir, stateIdentity(configured));
+  try {
+    assert.equal(db.getJob("om_one")?.conversation, "om_one");
+    assert.equal(db.getJob("om_two")?.conversation, "active");
+    assert.equal(db.getJob("om_three")?.conversation, "om_three");
+  } finally {
+    db.close();
+  }
 });

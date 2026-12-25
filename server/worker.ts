@@ -7,6 +7,13 @@ import {
   type Config,
   type Route,
 } from "./config.js";
+import {
+  assistantContext,
+  assistantHome,
+  memoryIntent,
+  updateMemory,
+  proposal,
+} from "./assistant.js";
 import { Store, type Delivery, type Job } from "./store.js";
 import { interruption, interruptionLabels, preflightInterruption } from "./recovery.js";
 import { publicProgressPrefix } from "./progress.js";
@@ -363,6 +370,12 @@ export class Worker {
     return identity;
   }
 
+  private async catalog(route: Route) {
+    if (!this.agents.workspaces) throw new Error("directory_unavailable");
+    const rows = await this.agents.workspaces(route);
+    return rows.filter((w) => permitted(route, w.projectId));
+  }
+
   private async observe(job: Job): Promise<void> {
     const route = this.config.routes.find((r) => r.id === job.routeId);
     if (!route || !job.agentId || !job.anchor) {
@@ -400,13 +413,28 @@ export class Worker {
         }
         // Leave space for attribution and JSON in a 30 KB post. Keep tables together
         // when the whole group reply fits, including answers longer than a card chunk.
-        const parts = splitText(result.text, route.chatType === "group" ? 24_000 : 8000);
+        const choice =
+          route.assistant && route.agent?.kind === "existing" && route.agent.agentId === job.agentId
+            ? await proposal(result.text, job, route, this.store, () =>
+                this.catalog(route).catch(() => []),
+              )
+            : undefined;
+        const parts = splitText(
+          choice?.text ?? result.text,
+          route.chatType === "group" ? 24_000 : 8000,
+        );
         if (!parts.length) {
           this.fail(job, "empty_final_response");
           return;
         }
         const actor = await this.resultIdentity(job, job.agentId);
-        this.store.complete(job, parts, actor);
+        const assistant = this.store.assistant(job.agentId);
+        if (
+          assistant &&
+          (assistant.route !== job.routeId || assistant.workspace !== actor.workspaceId)
+        )
+          throw new DestinationUnavailableError("agent_not_authorized");
+        this.store.complete(job, parts, actor, choice?.options);
       } else if (result.state === "permission") {
         this.store.setJob(job.messageId, "permission", job.agentId, job.anchor);
         this.store.notify(
@@ -461,6 +489,24 @@ export class Worker {
     const inputs = this.store.batch(job);
     const atRoot = inputs[0]!.messageId === job.conversation;
     let pin = this.store.workspacePin(route.id, job.conversation);
+    const memory =
+      route.assistant &&
+      job.senderType === "user" &&
+      !job.mediaKind &&
+      inputs.length === 1 &&
+      memoryIntent(job.text);
+    if (memory && atRoot && !pin && !known) {
+      let text;
+      try {
+        const rows =
+          memory.kind === "write" || memory.kind === "help" ? [] : await this.catalog(route);
+        text = updateMemory(assistantHome(this.config, route), rows, memory);
+      } catch {
+        text = "暂时无法安全访问记忆，请检查工作区连接和记忆目录权限。";
+      }
+      this.store.workspaceAnswer(job, "memory", routingPolicy(route), text);
+      return;
+    }
     const intent =
       route.workspaceRouting &&
       !known &&
@@ -477,10 +523,9 @@ export class Worker {
         !!task ||
         (intent.kind === "pick" && this.store.getJob(job.conversation)?.state === "routed"))
     ) {
-      const answer = await routeWorkspace(route, job, this.store, intent, async () => {
-        if (!this.agents.workspaces) throw new Error("directory_unavailable");
-        return this.agents.workspaces(route);
-      });
+      const answer = await routeWorkspace(route, job, this.store, intent, () =>
+        this.catalog(route),
+      );
       if (answer === "answered") return;
       pin = this.store.workspacePin(route.id, job.conversation);
       task = this.store.task(route.id, job.conversation);
@@ -506,7 +551,14 @@ export class Worker {
           !original ||
           original.routeId !== route.id ||
           original.senderId !== job.senderId ||
-          original.state !== "routed"
+          (original.state !== "routed" &&
+            !(
+              route.assistant &&
+              original.state === "completed" &&
+              route.agent?.kind === "existing" &&
+              original.agentId === route.agent.agentId &&
+              !original.mediaKind
+            ))
         )
           throw new DestinationUnavailableError("agent_not_authorized");
         promptText = original.text;
@@ -602,6 +654,17 @@ export class Worker {
         this.store.idleStop(job, agentId);
         return;
       }
+      let context = "";
+      if (route.assistant && !pin) {
+        if (route.agent?.kind !== "existing" || agentId !== route.agent.agentId)
+          throw new DestinationUnavailableError("agent_not_authorized");
+        context = assistantContext(
+          assistantHome(this.config, route),
+          await this.catalog(route),
+          job,
+          this.store,
+        );
+      }
       const anchor = await this.agents.anchor(agentId, job.messageId);
       let media: PrivateMedia | undefined;
       const files: UploadedFile[] = [];
@@ -639,6 +702,7 @@ export class Worker {
             : quote?.images;
       const mediaNotice = media?.notice ?? quote?.notice;
       const prompt =
+        context +
         agentPrompt(
           {
             messageId: job.messageId,
@@ -715,7 +779,14 @@ export class Worker {
       } else {
         const reason = preflightInterruption(error);
         if (reason) this.store.deferDispatch(job, reason);
-        else if (task)
+        else if (route.assistant && !pin && !(error instanceof TurnAccessChanged)) {
+          this.fail(job, "assistant_unavailable");
+          this.store.notify(
+            job,
+            "assistant_unavailable",
+            "暂时无法核对主助手、记忆目录或工作区，未提交本次请求。请检查 Paseo 后重试。",
+          );
+        } else if (task)
           this.store.setJob(
             job.messageId,
             "queued",

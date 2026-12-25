@@ -104,7 +104,8 @@ export class FeishuRuntime implements ChannelRuntime {
     const ctx = this.current?.context;
     if (!ctx || this.stop.signal.aborted || signal.aborted)
       return { isError: true, text: "IM Bridge unavailable" };
-    const privateRoute = ctx.store.privateWorkspaceRoute(agentId);
+    const privateRoute =
+      ctx.store.assistant(agentId)?.route ?? ctx.store.privateWorkspaceRoute(agentId);
     if (privateRoute && (action.kind !== "updates" || group !== privateRoute))
       return { isError: true, text: "This agent is scoped to a private Feishu workspace." };
     const groups = this.config.routes.filter((r) => r.reviewers !== undefined);

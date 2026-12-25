@@ -1,6 +1,6 @@
 import test, { type TestContext } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, statSync, symlinkSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { config } from "./helpers.js";
@@ -8,7 +8,8 @@ import { configSchema } from "../server/config.js";
 import { Paseo } from "../server/paseo.js";
 import { Store } from "../server/store.js";
 import { Worker } from "../server/worker.js";
-import { workspaceIntent } from "../server/workspaces.js";
+import { assistantHome } from "../server/assistant.js";
+import { workspaceIntent, shortId, confirmation } from "../server/workspaces.js";
 
 const project = { projectId: "p", name: "control", repository: "sample/control" };
 const policy = { provider: "codex", modeId: "review" };
@@ -52,9 +53,12 @@ type Actor = {
   title: string;
   labels: Record<string, string>;
 };
-function fixture(t: TestContext, groups = false) {
+function fixture(t: TestContext, groups = false, assistant?: "managed" | "existing") {
   const dir = mkdtempSync(join(tmpdir(), "im-routing-"));
-  const cfg = configSchema.parse({ ...config(dir), routes: [groups ? group : personal] });
+  const privateRoute = assistant
+    ? { ...personal, assistant, agent: assistant === "managed" ? undefined : personal.agent }
+    : personal;
+  const cfg = configSchema.parse({ ...config(dir), routes: [groups ? group : privateRoute] });
   const route = cfg.routes[0]!;
   let db = new Store(dir, "test");
   t.after(() => {
@@ -70,6 +74,7 @@ function fixture(t: TestContext, groups = false) {
   const sends: { agent: string; text: string }[] = [];
   const replies: string[] = [];
   let created = 0;
+  const response = { text: "finished" };
   const client = {
     isConnected: true,
     getLastServerInfoMessage: () => ({ serverId: "server-a" }),
@@ -85,10 +90,17 @@ function fixture(t: TestContext, groups = false) {
     },
     fetchAgent: async (id: string) => {
       const agent = agents.get(id);
-      return agent ? { agent: { ...agent, id } } : null;
+      if (!agent) throw new Error("Agent not found: " + id);
+      return { agent: { ...agent, id } };
     },
-    createWorkspace: async (input: { workspaceId: string; title: string }) => {
+    fetchAgentTimeline: async () => ({ error: null }),
+    createWorkspace: async (input: {
+      workspaceId: string;
+      title: string;
+      source?: { path?: string };
+    }) => {
       const w = entry(input.workspaceId, input.title);
+      if (input.source?.path) w.workspaceDirectory = input.source.path;
       entries.push(w);
       return { workspace: w };
     },
@@ -106,7 +118,7 @@ function fixture(t: TestContext, groups = false) {
     port.send = async (agent, _m, text) => {
       sends.push({ agent, text });
     };
-    port.observe = async () => ({ state: "completed", text: "finished" });
+    port.observe = async () => ({ state: "completed", text: response.text });
     return new Worker(
       cfg,
       db,
@@ -143,6 +155,7 @@ function fixture(t: TestContext, groups = false) {
   }
   return {
     cfg,
+    response,
     route,
     client,
     entries,
@@ -427,4 +440,192 @@ test("a workspace leaving the permitted project cannot deliver a later answer", 
   await w.tick();
   assert.equal(f.replies.includes("finished"), false);
   assert.equal(f.db.delivery("result:req:0"), undefined);
+});
+
+test("assistant config rejects shared agents, multiple owners, bots, unscoped or remote managed routes", () => {
+  const base = config("/tmp/test");
+  const managed = { ...personal, agent: undefined, assistant: "managed" };
+  const selected = { ...personal, assistant: "existing" };
+  for (const route of [
+    { ...managed, agent: personal.agent },
+    { ...selected, userIds: ["a", "b"] },
+    { ...managed, botIds: ["ou_bot"] },
+    { ...selected, workspaceRouting: undefined },
+    { ...group, assistant: "managed" },
+    { ...managed, assistant: "existing" },
+  ]) {
+    assert.throws(() => configSchema.parse({ ...base, routes: [route] }));
+  }
+  assert.throws(() =>
+    configSchema.parse({
+      ...base,
+      routes: [selected, { ...personal, id: "other", chatId: "oc_other" }],
+    }),
+  );
+  assert.throws(() =>
+    configSchema.parse({
+      ...base,
+      paseo: { ...base.paseo, url: "wss://host/ws" },
+      routes: [managed],
+    }),
+  );
+  const parse = (user: string) =>
+    configSchema.parse({ ...base, routes: [{ ...managed, userIds: [user] }] }).routes[0]!.agent;
+  assert.notDeepEqual(parse("a"), parse("b"));
+});
+
+test("managed assistant wakes on demand and keeps authorized memory across a restart", async (t) => {
+  const f = fixture(t, false, "managed");
+  await f.message("list", "工作区列表");
+  await f.message("a", "偏好：简洁中文");
+  await f.message("b", "记住：周一例会");
+  await f.message("c", "/project " + shortId("a") + " 先走测试环境");
+  await f.message("d", "/note " + shortId("b") + " 性能问题已定位");
+  await f.message("e", "/note " + shortId("c") + " Secret");
+  assert.match(f.replies.at(-1)!, /有效编号/);
+  await f.message("f", "/memory");
+  const list = f.replies.at(-1)!;
+  assert.match(list, /简洁中文/);
+  assert.match(list, /先走测试环境/);
+  assert.match(list, /性能问题已定位/);
+  assert.doesNotMatch(list, /Secret/);
+  assert.equal(f.created, 0);
+  const home = assistantHome(f.cfg, f.route);
+  assert.equal(statSync(home).mode & 0o777, 0o700);
+  assert.equal(statSync(join(home, "USER.md")).mode & 0o777, 0o600);
+  assert.match(readFileSync(join(home, "AGENTS.md"), "utf8"), /private Paseo assistant/);
+  await f.message("ask", "概括一下目前的项目");
+  assert.equal(f.created, 1);
+  const first = f.sends[0]!;
+  assert.match(first.text, /周一例会/);
+  assert.match(first.text, /Redis metrics/);
+  assert.match(first.text, /性能问题已定位/);
+  assert.doesNotMatch(first.text, /Hidden|shared\/path|Feishu · Assistant/);
+  f.restart();
+  const key = list.match(/([a-f0-9]{12}) · 记忆 · 周一例会/)?.[1];
+  assert.ok(key);
+  await f.message("forget", "/forget " + key);
+  f.entries[1]!.archivingAt = "now";
+  await f.message("again", "我的偏好呢");
+  assert.equal(f.created, 1);
+  assert.equal(f.sends[1]?.agent, first.agent);
+  assert.match(f.sends[1]!.text, /简洁中文/);
+  assert.doesNotMatch(f.sends[1]!.text, /周一例会|性能问题已定位|Redis memory/);
+  await f.message("unauthorized", "/memory", "unauthorized", "ou_two");
+  assert.equal(f.db.getJob("unauthorized")?.error, "sender_revoked");
+});
+
+test("assistant proposal requires a bound confirmation and delegates the unmodified request once", async (t) => {
+  const f = fixture(t, false, "managed");
+  await f.message("memo", "/prefer PRIVATE_SENTINEL");
+  f.response.text = JSON.stringify({ propose: [shortId("b"), shortId("a")] });
+  await f.message("m", "请排查 Redis 内存");
+  assert.equal(f.sends.length, 1);
+  const confirm = "确认 " + confirmation("m") + " 1";
+  assert.ok(f.replies.at(-1)?.includes(confirm));
+  assert.equal(f.db.workspacePin("im", "m"), undefined);
+  f.restart();
+  f.response.text = "task result sample";
+  await f.message("yes", confirm);
+  assert.equal(f.sends.length, 2);
+  assert.match(f.sends[1]!.text, /请排查 Redis 内存/);
+  assert.doesNotMatch(f.sends[1]!.text, /PRIVATE_SENTINEL|propose|确认 /);
+  assert.equal(f.agents.get(f.sends[1]!.agent)?.workspaceId, "b");
+  assert.notEqual(f.sends[0]!.agent, f.sends[1]!.agent);
+  await f.message("twice", confirm);
+  assert.equal(f.sends.length, 2);
+  await f.message("status", "查一下刚才任务的状态");
+  assert.match(f.sends[2]!.text, /"state":"completed"/);
+  assert.equal(f.sends[2]!.agent, f.sends[0]!.agent);
+  assert.match(f.sends[2]!.text, /task result sample/);
+  await f.message("other", "天气怎么样");
+  assert.doesNotMatch(f.sends[3]!.text, /task result sample/);
+});
+
+test("assistant proposals cannot override ownership, expiry, project authorization or workspace changes", async (t) => {
+  for (const scenario of [
+    "ordinary pick",
+    "wrong code",
+    "archived",
+    "renamed",
+    "hidden",
+    "expired",
+    "revoked",
+    "extra field",
+  ]) {
+    const f = fixture(t, false, "managed");
+    f.response.text = JSON.stringify({
+      propose: [shortId(scenario === "hidden" ? "c" : "a")],
+      ...(scenario === "extra field" ? { text: "injected" } : {}),
+    });
+    await f.message("req", "查一下恢复任务");
+    if (scenario === "archived") f.entries[0]!.archivingAt = "now";
+    if (scenario === "renamed") f.entries[0]!.title = "changed";
+    if (scenario === "revoked") {
+      const policy = f.route.workspaceRouting;
+      assert.ok(policy && policy !== true);
+      policy.projectIds = ["q"];
+    }
+    const now = Date.now();
+    if (scenario === "expired") t.mock.method(Date, "now", () => now + 610000);
+    await f.message(
+      "answer",
+      scenario === "ordinary pick"
+        ? "选择 1"
+        : "确认 " + confirmation(scenario === "wrong code" ? "other" : "req") + " 1",
+    );
+    t.mock.restoreAll();
+    assert.equal(f.sends.length, 1, scenario);
+    assert.equal(f.db.workspacePin("im", "answer"), undefined, scenario);
+  }
+});
+
+test("existing assistant stays in its original workspace and cannot be transferred to a new owner", async (t) => {
+  const f = fixture(t, false, "existing");
+  const actor = { agentId: "default", workspaceId: "a", title: "Owner", labels: {} };
+  f.agents.set("default", actor);
+  await f.message("pre", "工作区列表");
+  assert.doesNotMatch(f.replies[0]!, /Redis metrics/);
+  await f.message("ask", "早");
+  assert.equal(f.sends[0]?.agent, "default");
+  assert.equal(f.created, 0);
+  assert.doesNotMatch(f.sends[0]!.text, /Redis metrics/);
+  f.restart();
+  assert.throws(
+    () => f.db.reserveAssistant("im", "ou_other", "default"),
+    /owner_changed|already_used/,
+  );
+  actor.workspaceId = "b";
+  await f.message("changed", "晚");
+  assert.equal(f.sends.length, 1);
+});
+
+test("missing or substituted assistant never gets silently recreated", async (t) => {
+  for (const lost of [true, false]) {
+    const f = fixture(t, false, "managed");
+    await f.message("ask", "你好");
+    f.restart();
+    if (lost) f.agents.clear();
+    else f.agents.get(f.sends[0]!.agent)!.labels.feishuAssistant = "other";
+    await f.message("next", "还在吗");
+    assert.equal(f.created, 1);
+    assert.equal(f.sends.length, 1);
+  }
+});
+
+test("memory rejects symlinks and RPC failures cannot authorize creation", async (t) => {
+  const f = fixture(t, false, "managed");
+  const home = assistantHome(f.cfg, f.route);
+  const file = join(home, "MEMORY.md");
+  rmSync(file);
+  symlinkSync(join(home, "AGENTS.md"), file);
+  await f.message("save", "/remember broken");
+  assert.match(f.replies[0]!, /无法安全访问/);
+  assert.doesNotMatch(readFileSync(join(home, "AGENTS.md"), "utf8"), /broken/);
+  f.client.fetchAgent = async () => {
+    throw new Error("Agent not found: unrelated");
+  };
+  await f.message("error", "hello");
+  assert.equal(f.created, 0);
+  assert.equal(f.entries.length, 3);
 });

@@ -97,6 +97,41 @@ Existing threads keep their bindings. In a new group thread, use `/resume` follo
 
 Lookups read metadata without starting an agent. Internal, background and archiving workspaces are excluded. Task bindings, request references and candidate IDs persist locally in SQLite. Removing permission or losing a target does not redirect the request. Disabling routing leaves existing records on disk.
 
+## Private assistant
+
+Enable this optional feature on a single-owner private route with no other bots or outbound senders. For a local host, replace the example `personal` route with the following route. Set a fresh route ID if you change the default agent. Use a restricted provider mode and start with one project.
+
+```json
+{
+  "id": "personal-assistant",
+  "chatId": "oc_REPLACE",
+  "chatType": "p2p",
+  "userIds": ["ou_REPLACE"],
+  "assistant": "managed",
+  "workspaceRouting": {
+    "projectIds": ["prj_REPLACE"],
+    "provider": "codex",
+    "modeId": "auto"
+  }
+}
+```
+
+The first ordinary message creates a dedicated Paseo workspace and agent. Reloads reuse them. Idle time requires no model calls. To select a dedicated agent yourself, use `"assistant": "existing"` and add `"agent": {"kind":"existing","agentId":"REPLACE"}`. Its existing history stays available. Use a separate workspace and never share that agent with another route or person.
+
+Send `/assistant summarize the latest results` as a new message to reach the assistant while a task is running. For a new task, send one complete text request. When the assistant suggests workspaces, reply with the displayed code and choice, for example `/confirm 1234abcd 1`, within ten minutes. The bridge checks access again and forwards the original request. Explicit `/resume` keeps its direct behavior.
+
+| Command | Saved information |
+| --- | --- |
+| `/prefer Answer in English` | Personal preference |
+| `/remember Planning is on Mondays` | Long-term fact |
+| `/project #12345678 Test in staging first` | Decision for the project containing this workspace |
+| `/note #12345678 Retry tests passed` | Workspace summary |
+| `/memory` and `/forget <entry ID>` | List visible entries or remove one. To correct it, save a replacement. |
+
+Use the workspace code from `/workspaces`. Send one line per entry, up to 400 characters. Keep secrets out. The private directory under `stateDir/assistants/` holds `AGENTS.md`, `USER.md`, `MEMORY.md`, `projects/` and `notes/`. Selecting an existing agent leaves its workspace files alone.
+
+The assistant receives up to 120 permitted workspaces, 40 entries and 12 recent task states. Status and summary questions can include the first 320 characters of results already delivered to this owner in this chat. The bridge leaves this context out of group and project prompts. Removing a note or changing access leaves prior messages, model history and delivery records intact. Route permissions do not sandbox the provider's tools. To retire an assistant, remove its route and reload. Use a different agent and route ID for a new owner.
+
 ## Group tasks
 
 Use the `team-review` route in the example configuration. Set `chatId`, add authorized task initiators to `userIds`, and register each repository under `tasks.projects` with its project ID from `paseo project ls --json`. Use a unique route ID when changing the destination chat or agent.

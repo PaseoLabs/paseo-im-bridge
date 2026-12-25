@@ -101,6 +101,8 @@ export class Store {
     chmodSync(path, 0o600);
     this.db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=1000;
       CREATE TABLE IF NOT EXISTS metadata(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS private_assistants(agent_id TEXT PRIMARY KEY, route_id TEXT UNIQUE NOT NULL,
+        owner TEXT NOT NULL, workspace_id TEXT UNIQUE);
       CREATE TABLE IF NOT EXISTS conversations(route_id TEXT NOT NULL, key TEXT NOT NULL,
         agent_id TEXT, bot_turns INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(route_id,key));
       CREATE TABLE IF NOT EXISTS inbox(message_id TEXT PRIMARY KEY, route_id TEXT NOT NULL,
@@ -718,13 +720,14 @@ export class Store {
     // Text has a single atomic write (also used inside job transactions); files require both rows.
     return input.document ? this.transaction(insert) : insert();
   }
-  complete(job: Job, parts: string[], agent: AgentIdentity): void {
+  complete(job: Job, parts: string[], agent: AgentIdentity, options?: WorkspaceOption[]): void {
     this.transaction(() => {
       if (
         !["running", "permission"].includes(this.getJob(job.messageId)?.state ?? "") ||
         this.hasPendingSuccessor(job)
       )
         return;
+      if (options) this.saveChoices(job, "", options);
       for (const [index, text] of parts.entries()) {
         this.requestDelivery({
           id: `result:${job.messageId}:${index}`,
@@ -944,6 +947,52 @@ export class Store {
       .get(route, root) as WorkspacePin | undefined;
   }
 
+  reserveAssistant(route: string, owner: string, agent: string) {
+    const used = this.db
+      .prepare("SELECT 1 FROM conversations WHERE agent_id=? AND route_id<>? LIMIT 1")
+      .get(agent, route);
+    const foreign = this.db
+      .prepare(
+        "SELECT 1 FROM inbox WHERE agent_id=? AND (sender_type<>'user' OR sender_id<>?) LIMIT 1",
+      )
+      .get(agent, owner);
+    if (used || foreign || this.privateWorkspaceRoute(agent))
+      throw new Error("assistant_agent_already_used");
+    this.db
+      .prepare("INSERT OR IGNORE INTO private_assistants(agent_id,route_id,owner) VALUES (?,?,?)")
+      .run(agent, route, owner);
+    if (
+      !this.db
+        .prepare("SELECT 1 FROM private_assistants WHERE agent_id=? AND route_id=? AND owner=?")
+        .get(agent, route, owner)
+    )
+      throw new Error("assistant_owner_changed");
+  }
+  assistant(agent: string) {
+    return this.db
+      .prepare(
+        "SELECT route_id AS route,owner,workspace_id AS workspace FROM private_assistants WHERE agent_id=?",
+      )
+      .get(agent) as { route: string; owner: string; workspace: string | null } | undefined;
+  }
+  bindAssistant(agent: string, workspace: string) {
+    if (
+      this.db
+        .prepare(
+          "UPDATE private_assistants SET workspace_id=? WHERE agent_id=? AND (workspace_id IS NULL OR workspace_id=?)",
+        )
+        .run(workspace, agent, workspace).changes !== 1
+    )
+      throw new Error("assistant_workspace_changed");
+  }
+  assistantWorkspaces() {
+    return new Set(
+      this.db
+        .prepare("SELECT workspace_id FROM private_assistants WHERE workspace_id IS NOT NULL")
+        .all()
+        .map((r) => String(r.workspace_id)),
+    );
+  }
   privateWorkspaceRoute(agent: string): string | undefined {
     const row = this.db
       .prepare(`SELECT p.route_id FROM workspace_pins p JOIN conversations c ON c.route_id=p.route_id AND c.key=p.root
@@ -997,6 +1046,41 @@ export class Store {
       options: JSON.parse(String(row.options)) as WorkspaceOption[],
     };
   }
+  private saveChoices(job: Job, scope: string, options?: WorkspaceOption[]) {
+    this.db
+      .prepare(
+        "DELETE FROM workspace_choices WHERE expires<=? OR (route_id=? AND owner=? AND scope=?)",
+      )
+      .run(Date.now(), job.routeId, job.senderId, scope);
+    if (options?.length)
+      this.db
+        .prepare("INSERT INTO workspace_choices VALUES (?,?,?,?,?,?)")
+        .run(
+          job.routeId,
+          job.senderId,
+          scope,
+          job.messageId,
+          JSON.stringify(options),
+          Date.now() + 10 * 60_000,
+        );
+  }
+  assistantTasks(route: string, owner: string) {
+    return this.db
+      .prepare(`SELECT p.workspace_id AS workspace,p.project_id AS project,i.state,i.created_at AS started,
+        substr(o.text,1,320) AS excerpt
+      FROM workspace_pins p JOIN inbox i ON i.route_id=p.route_id AND i.conversation=p.root
+      LEFT JOIN outbox o ON o.id='result:'||i.message_id||':0' AND o.route_id=p.route_id AND o.conversation=p.root
+        AND i.state='completed' AND o.state='sent' AND o.reply_to=i.message_id
+      WHERE p.route_id=? AND p.owner=? AND p.origin IS NULL AND i.sender_type='user' AND i.sender_id=p.owner
+      AND i.state NOT IN ('superseded','routed') ORDER BY i.rowid DESC LIMIT 30`)
+      .all(route, owner) as Array<{
+      workspace: string;
+      project: string;
+      state: string;
+      started: number;
+      excerpt: string | null;
+    }>;
+  }
   workspaceAnswer(
     job: Job,
     scope: string,
@@ -1005,22 +1089,7 @@ export class Store {
     options?: WorkspaceOption[],
   ) {
     this.transaction(() => {
-      this.db
-        .prepare(
-          "DELETE FROM workspace_choices WHERE expires<=? OR (route_id=? AND owner=? AND scope=?)",
-        )
-        .run(Date.now(), job.routeId, job.senderId, scope);
-      if (options?.length)
-        this.db
-          .prepare("INSERT INTO workspace_choices VALUES (?,?,?,?,?,?)")
-          .run(
-            job.routeId,
-            job.senderId,
-            scope,
-            job.messageId,
-            JSON.stringify(options),
-            Date.now() + 10 * 60_000,
-          );
+      this.saveChoices(job, scope, options);
       this.notify(job, "directory:" + policy, text);
       this.setJob(job.messageId, "routed", null, null);
     });

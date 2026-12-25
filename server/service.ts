@@ -1,4 +1,5 @@
 import type { Config, Secrets } from "./config.js";
+import { memoryIntent } from "./assistant.js";
 import { workspaceIntent } from "./workspaces.js";
 import { allowedTaskSender } from "./config.js";
 import { inspectFeishu } from "./diagnostics.js";
@@ -89,6 +90,14 @@ export async function startService(
         : agent.kind === "existing"
           ? { kind: agent.kind, agentId: agent.agentId }
           : { kind: agent.kind, provider: agent.provider, cwd: agent.cwd };
+      if (route.assistant && agent?.kind === "existing") {
+        store.reserveAssistant(route.id, route.userIds[0]!, agent.agentId);
+      } else if (
+        (agent?.kind === "existing" && store.assistant(agent.agentId)) ||
+        route.senders.some((s) => store!.assistant(s.agentId))
+      ) {
+        throw new Error("private_assistant_reserved");
+      }
       store.bindRoute(route.id, JSON.stringify([route.chatId, route.chatType, identity]));
     }
     paseo = new Paseo(config, store, log, secrets.paseoPassword);
@@ -178,12 +187,26 @@ export async function startService(
       );
       if (!normalized) return;
       const { incoming, route } = normalized;
+      const askAssistant =
+        route.assistant &&
+        normalized.standalonePrivate &&
+        /^(?:助手[，,：:\s]|\/assistant\b)/i.test(incoming.text);
+      const memory =
+        route.assistant &&
+        incoming.senderType === "user" &&
+        !incoming.mediaKind &&
+        memoryIntent(incoming.text);
       const command =
         route.workspaceRouting &&
         incoming.senderType === "user" &&
         !incoming.mediaKind &&
         workspaceIntent(incoming.text);
+      // A confirmation starts a new conversation. Never rebind the assistant's original thread.
+      if (memory || (route.assistant && command && command.kind === "pick" && command.confirmation))
+        incoming.conversation = incoming.messageId;
       if (
+        !askAssistant &&
+        !memory &&
         (!command || (command.kind === "resume" && !command.query)) &&
         normalized.standalonePrivate &&
         route.agent?.kind === "existing"
@@ -219,7 +242,7 @@ export async function startService(
         normalized.incoming,
         normalized.route.reviewers !== undefined,
         Boolean(route.tasks && incoming.conversation === incoming.messageId),
-        command
+        command || memory || askAssistant
           ? 0
           : normalized.standalonePrivate ||
               task ||

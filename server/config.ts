@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { readFileSync, statSync } from "node:fs";
 import { resolve, dirname } from "node:path";
 import { z } from "zod";
@@ -29,6 +30,7 @@ const routeSchema = z
     agent: z.discriminatedUnion("kind", [existing, perThread]).optional(),
     reviewers: recipients.optional(),
     viewerTokenFile: id.optional(),
+    assistant: z.enum(["managed", "existing"]).optional(),
     workspaceRouting: z
       .union([
         z.literal(true),
@@ -69,6 +71,28 @@ const routeSchema = z
     allowGroupUserReplies: z.boolean().default(false),
   })
   .strict();
+export function stableAgentId(namespace: string): string {
+  const hex = createHash("sha256").update(namespace).digest("hex");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-5${hex.slice(13, 16)}-a${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
+}
+export function assistantKey(
+  config: {
+    feishu: { appId: string; tenantKey: string; domain: string };
+    paseo: { serverId: string };
+  },
+  route: z.infer<typeof routeSchema>,
+) {
+  return JSON.stringify([
+    "private-assistant",
+    config.paseo.serverId,
+    config.feishu.domain,
+    config.feishu.appId,
+    config.feishu.tenantKey,
+    route.id,
+    route.chatId,
+    route.userIds[0],
+  ]);
+}
 export const configSchema = z
   .object({
     stateDir: z.string().min(1),
@@ -92,6 +116,21 @@ export const configSchema = z
     routes: z.array(routeSchema).min(1),
   })
   .strict()
+  .transform((config, ctx) => {
+    for (const route of config.routes) {
+      if (route.assistant !== "managed") continue;
+      const agentId = stableAgentId(assistantKey(config, route));
+      if (route.agent && (route.agent.kind !== "existing" || route.agent.agentId !== agentId)) {
+        ctx.addIssue({
+          code: "custom",
+          message: "Managed assistants assign their own agent ID",
+          path: ["routes", route.id, "agent"],
+        });
+      }
+      route.agent = { kind: "existing", agentId };
+    }
+    return config;
+  })
   .superRefine((config, ctx) => {
     for (const field of ["id", "chatId"] as const) {
       if (new Set(config.routes.map((r) => r[field])).size !== config.routes.length)
@@ -111,6 +150,30 @@ export const configSchema = z
         path: ["routes"],
       });
     for (const route of config.routes) {
+      if (route.assistant) {
+        const agentId = route.agent?.kind === "existing" ? route.agent.agentId : undefined;
+        if (
+          !agentId ||
+          !route.workspaceRouting ||
+          route.workspaceRouting === true ||
+          route.senders.length ||
+          config.routes.some(
+            (other) =>
+              (other !== route &&
+                other.agent?.kind === "existing" &&
+                other.agent.agentId === agentId) ||
+              other.senders.some((sender) => sender.agentId === agentId),
+          ) ||
+          (route.assistant === "managed" &&
+            !["127.0.0.1", "[::1]", "localhost"].includes(new URL(config.paseo.url).hostname))
+        )
+          ctx.addIssue({
+            code: "custom",
+            message:
+              "An assistant needs a dedicated private agent and workspace scope. Managed assistants require a local host.",
+            path: ["routes", route.id, "assistant"],
+          });
+      }
       if (route.workspaceRouting) {
         const valid =
           route.workspaceRouting === true
