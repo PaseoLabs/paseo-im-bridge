@@ -109,6 +109,8 @@ paseo plugin logs im-bridge
 }
 ```
 
+如果主机上的 Codex 支持 `auto-review`，可以把 `workspaceRouting.modeId` 设为 `"auto-review"`。Codex 会自动审核符合条件的请求，保留工作区沙箱，部分操作仍需你确认。此设置仅在创建时生效。已有 Agent 请在 Paseo 中调整模式。
+
 可在 `workspaceRouting` 内加入 `"projectAliases": {"prj_REPLACE": ["KBE", "企业版"]}`。发送「工作区列表 KBE」或「继续 KBE Redis，检查内存增长」。别名只在原有授权范围内缩小搜索范围。匹配多个工作区时会要求选择。修改别名后重载插件，重新查询候选项。
 
 明确授权整个主机时，可以用字符串 `"all"` 替换项目列表。这会包含将来新增项目的工作区，并允许在其中启动 Agent。先用单个测试项目验证。不要在多人共用的账号上开启。

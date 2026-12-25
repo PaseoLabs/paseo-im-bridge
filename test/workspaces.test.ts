@@ -50,6 +50,7 @@ function entry(id: string, title: string) {
   };
 }
 type Actor = {
+  modeId?: string;
   agentId: string;
   workspaceId: string;
   title: string;
@@ -1140,4 +1141,26 @@ test("history routes must authorize the same owner and cannot name an arbitrary 
   f.policy.historyRoutes = ["team"];
   f.cfg.routes[1]!.userIds = ["ou_two"];
   assert.equal(configSchema.safeParse(f.cfg).success, false);
+});
+
+test("routine private questions use activity without requesting progress writes", async (t) => {
+  const f = recallFixture(t);
+  f.policy.modeId = "auto-review";
+  await f.message("direct", "星河迁移有哪些注意事项？");
+  await f.message("again", "继续回答问题", "direct");
+  await f.message("assistant", "最近有哪些工作区？");
+  assert.equal(f.sends.length, 3);
+  for (const { text } of f.sends) {
+    assert.doesNotMatch(text, /start a new Paseo Progress|progress_ticker/);
+    assert.match(text, /skip the final update check/);
+    assert.match(text, /feishu_check_updates/);
+    assert.match(text, /Always check before external actions/);
+    assert.doesNotMatch(text, /and before your final answer/);
+    assert.match(text, /if approval is required/);
+  }
+  const agent = f.agents.get(f.sends[0]!.agent);
+  assert.equal(agent?.modeId, "auto-review");
+  await f.message("task", "修复导入功能并补上回归测试", "direct");
+  assert.match(f.sends.at(-1)!.text, /progress_ticker/);
+  assert.match(f.sends.at(-1)!.text, /and before your final answer/);
 });

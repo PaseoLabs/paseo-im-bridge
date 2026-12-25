@@ -81,6 +81,8 @@ For a private chat, add this field to the `personal` route with a single authori
 
 You can add `"projectAliases": {"prj_REPLACE": ["KBE", "Enterprise"]}` inside `workspaceRouting`. Try `/workspaces KBE` or `/resume KBE Redis, check memory usage`. A leading alias narrows the search to the mapped projects. It never grants access. Any remaining ambiguity requires a choice. Reload after edits and request fresh choices.
 
+For Codex hosts that offer `auto-review`, set `workspaceRouting.modeId` to `"auto-review"` to send eligible requests to Codex for review. The workspace sandbox stays in place. Some requests can still need your decision. This setting applies at creation. Change an existing agent’s mode in Paseo.
+
 Using `"all"` instead of the array explicitly grants access to current and future projects, including permission to start agents. A private conversation gets a dedicated agent in the selected workspace. It shares files with other sessions but does not import their transcripts.
 
 For a group task route, add `"workspaceRouting": true` alongside `tasks`. Mention the bot in a new thread. Results include only tasks you started in that group for projects still on the route. The group can see the returned titles and branches. Only the initiating user can direct the resumed thread.
