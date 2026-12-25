@@ -7,6 +7,7 @@ import {
   mkdirSync,
   openSync,
   readFileSync,
+  readdirSync,
   realpathSync,
   renameSync,
   writeFileSync,
@@ -15,6 +16,8 @@ import { join } from "node:path";
 import { assistantKey, type Config, type Route } from "./config.js";
 import {
   automaticRouting,
+  normalized,
+  namedTargets,
   shortId,
   confirmation,
   choiceKey,
@@ -22,6 +25,7 @@ import {
   type Workspace,
   type WorkspaceOption,
 } from "./workspaces.js";
+import { terms } from "./recall.js";
 import type { Store, Job } from "./store.js";
 
 const role = `You are the owner's private Paseo assistant in Feishu.
@@ -63,7 +67,19 @@ export function assistantHome(config: Config, route: Route) {
 
 export function memoryIntent(text: string) {
   const line = text.trim();
-  if (/^(?:\/memory|我的记忆)$/i.test(line)) return { kind: "list" } as const;
+  const list = /^(?:\/memory|我的记忆|查记忆)(?:\s+第(\d+)页)?(?:[\s:：]+(.+))?$/iu.exec(line);
+  if (list)
+    return { kind: "list", page: Number(list[1] ?? 1), query: list[2]?.trim() ?? "" } as const;
+  const named =
+    /^(记住项目|记住工作区|\/project|\/note)\s+([^:：\n]+?)\s*[:：]\s*([\s\S]+)$/iu.exec(line);
+  if (named && !/^#[a-f\d]{8}\s/i.test(named[2]!))
+    return {
+      kind: "scoped",
+      scope: /^(?:记住项目|\/project)$/i.test(named[1]!) ? "project" : "note",
+      key: named[2]!,
+      text: named[3]!,
+    } as const;
+  if (/^记住(?:项目|工作区)(?:\s|$)/.test(line)) return { kind: "help" } as const;
   const forget = /^(?:\/forget|忘记)\s+#?([a-f0-9]{12})$/i.exec(line);
   if (forget) return { kind: "forget", id: forget[1]!.toLowerCase() } as const;
   const add = /^(\/remember|\/prefer|记住|偏好)[\s:：]+([\s\S]+)$/i.exec(line);
@@ -121,25 +137,67 @@ function scopedFile(w: Workspace, project: boolean) {
 }
 
 function memories(home: string, rows: Workspace[]) {
-  const files = new Map([
-    ["USER.md", "偏好"],
-    ["MEMORY.md", "记忆"],
+  const files = new Map<string, { label: string; aliases: string[] }>([
+    ["USER.md", { label: "偏好", aliases: [] }],
+    ["MEMORY.md", { label: "记忆", aliases: [] }],
   ]);
+  const saved = new Set(
+    ["projects", "notes"].flatMap((dir) =>
+      readdirSync(join(home, dir)).map((name) => dir + "/" + name),
+    ),
+  );
   for (const w of rows) {
-    files.set(scopedFile(w, true), w.project);
-    files.set(scopedFile(w, false), w.project + " · " + w.title);
+    if (!saved.size) break;
+    for (const project of [true, false]) {
+      const file = scopedFile(w, project);
+      if (saved.delete(file))
+        files.set(file, {
+          label: project ? w.project : w.project + " · " + w.title,
+          aliases: w.aliases ?? [],
+        });
+    }
   }
-  return [...files].flatMap(([file, label]) => {
+  return [...files].flatMap(([file, { label, aliases }]) => {
     const path = join(home, file);
     return read(path)
       .reverse()
       .map((text) => ({
         path,
         label,
+        aliases,
         text,
         id: digest(JSON.stringify([file, text])).slice(0, 12),
       }));
   });
+}
+
+function relevance(query: string) {
+  const words = terms(query);
+  const full = normalized(query);
+  return (fields: string[]) => {
+    let score = 0;
+    const value = normalized(fields.join(" "));
+    for (const word of words) if (value.includes(word)) score++;
+    return (
+      score +
+      (fields.some((field) => normalized(field).length >= 2 && full.includes(normalized(field)))
+        ? 2
+        : 0)
+    );
+  };
+}
+
+function relevantWorkspaces(rows: Workspace[], question: string) {
+  if (rows.length <= 120) return rows;
+  const rank = relevance(question);
+  return rows
+    .map((w) => ({
+      w,
+      score: rank([shortId(w.id), w.project, w.name, w.title, w.branch, ...(w.aliases ?? [])]),
+    }))
+    .sort((a, b) => b.score - a.score)
+    .slice(0, 120)
+    .map(({ w }) => w);
 }
 
 export function updateMemory(
@@ -148,18 +206,47 @@ export function updateMemory(
   intent: NonNullable<ReturnType<typeof memoryIntent>>,
 ) {
   if (intent.kind === "help")
-    return "用 /remember 内容、/prefer 偏好、/project #工作区编号 决策、/note #工作区编号 摘要、/memory 或 /forget 记忆编号。";
+    return "试试「记住：内容」「偏好：内容」「记住项目 名称：内容」「记住工作区 名称：内容」「查记忆 关键词」或「忘记 记忆编号」。";
   if (intent.kind === "list" || intent.kind === "forget") {
     const entries = memories(home, rows);
     if (intent.kind === "list") {
-      if (!entries.length) return "暂无可见记忆。";
-      let response = "用 /forget 编号 删除对应记忆。";
-      for (const e of entries) {
-        const line = "\n" + e.id + " · " + e.label + " · " + e.text;
-        if (Buffer.byteLength(response + line) > 7000) return response + "\n仅显示部分条目。";
-        response += line;
+      const keys = intent.query.split(/\s+/u).map(normalized);
+      const matches = entries.filter((e) => {
+        const fields = [e.label, e.text, e.id, ...e.aliases].map(normalized);
+        return keys.every((key) => fields.some((field) => field.includes(key)));
+      });
+      if (!matches.length) return intent.query ? "没有匹配的可见记忆。" : "暂无可见记忆。";
+      const pages: string[][] = [[]];
+      let size = 0;
+      for (const e of matches) {
+        const line = e.id + " · " + e.label + " · " + e.text;
+        const bytes = Buffer.byteLength(line) + 1;
+        if (size + bytes > 6800 || pages.at(-1)!.length >= 20) {
+          pages.push([]);
+          size = 0;
+        }
+        pages.at(-1)!.push(line);
+        size += bytes;
       }
-      return response;
+      const page = pages[intent.page - 1];
+      if (!page) return "共 " + pages.length + " 页，请检查页码。";
+      const next =
+        intent.page < pages.length
+          ? "\n下一页请发「我的记忆 第" +
+            (intent.page + 1) +
+            "页" +
+            (intent.query ? " " + intent.query : "") +
+            "」"
+          : "";
+      return (
+        "记忆 " +
+        intent.page +
+        "/" +
+        pages.length +
+        " · 用「忘记 编号」删除\n" +
+        page.join("\n") +
+        next
+      );
     }
     const matches = entries.filter((e) => e.id === intent.id);
     if (matches.length !== 1) return "没有唯一匹配的记忆，请用 /memory 查看。";
@@ -175,10 +262,28 @@ export function updateMemory(
     return "请使用不超过 400 字的单行文本。";
   let file;
   if (intent.kind === "scoped") {
-    const matches = rows.filter((w) => shortId(w.id) === intent.key);
+    const project = intent.scope === "project";
+    const matches = namedTargets(rows, intent.key, project ? "project" : "workspace");
+    if (
+      project &&
+      !normalized(intent.key).startsWith("#") &&
+      new Set(matches.map((w) => w.projectId)).size === 1
+    )
+      return saveEntry(home, scopedFile(matches[0]!, true), text);
+    if (matches.length > 1)
+      return (
+        "名称不唯一，请使用工作区编号。\n" +
+        matches
+          .slice(0, 8)
+          .map((w) => [shortId(w.id), w.project, w.title, w.branch].join(" · "))
+          .join("\n")
+      );
     if (matches.length !== 1) return "请从「工作区列表」选择一个有效编号。";
     file = scopedFile(matches[0]!, intent.scope === "project");
   } else file = intent.file;
+  return saveEntry(home, file, text);
+}
+function saveEntry(home: string, file: string, text: string) {
   const path = join(home, file);
   const lines = read(path);
   return save(path, [...lines.filter((t) => t !== text), text]);
@@ -199,7 +304,8 @@ export function assistantContext(
     /总结|汇总|回顾|进展|进度|结果|状态|summary|summari[sz]e|progress|status|results?/i.test(
       job.text,
     );
-  const visible = new Map(rows.slice(0, 120).map((w) => [w.id, w]));
+  const selected = relevantWorkspaces(rows, job.text);
+  const visible = new Map(selected.map((w) => [w.id, w]));
   const tasks = store
     .assistantTasks(job.routeId, job.senderId)
     .filter((t) => visible.get(t.workspace)?.projectId === t.project)
@@ -210,10 +316,18 @@ export function assistantContext(
       started: new Date(t.started).toISOString(),
       ...(includeResults && t.excerpt ? { deliveredExcerpt: t.excerpt } : {}),
     }));
-  const catalog = rows
-    .slice(0, 120)
-    .map((w) => [shortId(w.id), w.project, w.title, w.branch, w.status, w.aliases ?? []]);
-  const memory = memories(home, rows.slice(0, 120))
+  const catalog = selected.map((w) => [
+    shortId(w.id),
+    w.project,
+    w.title,
+    w.branch,
+    w.status,
+    w.aliases ?? [],
+  ]);
+  const rank = relevance(job.text);
+  const memory = memories(home, rows)
+    .map((e) => ({ ...e, score: rank([e.label, ...e.aliases, e.text]) }))
+    .sort((a, b) => b.score - a.score)
     .slice(0, 40)
     .map((e) => [e.label, e.text.slice(0, 400)]);
   return (
@@ -311,7 +425,7 @@ export async function proposal(
   const preview = questionId || request !== job.text;
   if (!automatic && preview && Buffer.byteLength(request) > 6000)
     return { text: "待转交内容太长，请缩短问题或用「继续 #工作区编号」指定工作区。" };
-  const rows = (await load()).slice(0, 120);
+  const rows = relevantWorkspaces(await load(), job.text);
   const options: WorkspaceOption[] = [];
   const candidates: Workspace[] = [];
   for (const item of items) {

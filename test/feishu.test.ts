@@ -1126,8 +1126,18 @@ test("private choices are callback buttons on new replies and replacement cards,
   };
   await transport.send(route, picker, "uuid");
   await transport.send(route, { ...picker, progressCardId: "om_card" }, "uuid2");
-  assert.equal(contents.length, 2);
+  await transport.send(
+    route,
+    { ...picker, id: "directory:policy:om_reply", source: { kind: "bridge" } },
+    "uuid3",
+  );
+  assert.equal(contents.length, 3);
   assert.equal(contents[0], contents[1]);
+  assert.deepEqual(
+    JSON.parse(contents[2]!).body.elements.slice(1),
+    JSON.parse(contents[0]!).body.elements.slice(1),
+  );
+  assert.equal(JSON.parse(contents[2]!).body.elements[0].text.content, picker.text);
   const card = JSON.parse(contents[0]!);
   assert.equal(card.schema, "2.0");
   assert.equal(card.config.update_multi, true);

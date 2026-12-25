@@ -244,6 +244,8 @@ test("a private assistant cannot send to a group and explicit assistant requests
       ["om_one", "助手，汇总一下进展"],
       ["om_two", "再测一次"],
       ["om_three", "/memory"],
+      ["om_four", "后台 Redis：检查一下"],
+      ["om_five", "我的任务"],
     ]) {
       const data = event();
       receive({
@@ -266,6 +268,10 @@ test("a private assistant cannot send to a group and explicit assistant requests
     assert.equal(db.getJob("om_one")?.conversation, "om_one");
     assert.equal(db.getJob("om_two")?.conversation, "active");
     assert.equal(db.getJob("om_three")?.conversation, "om_three");
+    for (const id of ["om_three", "om_four", "om_five"]) {
+      assert.equal(db.getJob(id)?.conversation, id);
+      assert.ok(db.getJob(id)?.detached);
+    }
   } finally {
     db.close();
   }

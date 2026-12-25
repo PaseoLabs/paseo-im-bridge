@@ -140,17 +140,26 @@ To include past answers, add `"historyRoutes": ["team-review"]` to the same poli
 
 By default, reply with the displayed code and choice, for example `/confirm 1234abcd 1`, within ten minutes. Both modes support `/resume #12345678` to target a workspace. Send `/assistant summarize the latest results` as a new message to reach the assistant while a task is running.
 
+### Background tasks
+
+Send `/bg Redis investigation: check retry tests` in a new DM. Use the full workspace name, a project name or alias, or a workspace code. A single match starts immediately. For multiple matches, enable `card.action.trigger` and tap one of the eight most recent matches within ten minutes.
+
+Reply in the task thread to add instructions or stop work. New standalone messages stay separate from the background task. Send `/tasks` for the latest state of up to ten visible private workspace threads, active ones first. Background work uses the workspace’s approval settings and works with automatic routing off.
+
+### Private memory
+
 | Command | Saved information |
 | --- | --- |
 | `/prefer Answer in English` | Personal preference |
 | `/remember Planning is on Mondays` | Long-term fact |
-| `/project #12345678 Test in staging first` | Decision for the project containing this workspace |
-| `/note #12345678 Retry tests passed` | Workspace summary |
-| `/memory` and `/forget <entry ID>` | List visible entries or remove one. To correct it, save a replacement. |
+| `/project Payments: Test in staging first` | Decision by project name or alias |
+| `/note Redis investigation: Retry tests passed` | Summary by workspace name |
+| `/memory Payments staging` | Search visible names, aliases and notes for all keywords |
+| `/memory` and `/forget <entry ID>` | List up to 20 entries per page or remove one. Follow the next-page prompt for more. |
 
-Use the workspace code from `/workspaces`. Send one line per entry, up to 400 characters. Keep secrets out. The private directory under `stateDir/assistants/` holds `AGENTS.md`, `USER.md`, `MEMORY.md`, `projects/` and `notes/`. Selecting an existing agent leaves its workspace files alone.
+For duplicate names, use a code from `/workspaces` with `/project #12345678 Decision` or `/note #12345678 Summary`. Send one line per entry, up to 400 characters. Keep secrets out. The private directory under `stateDir/assistants/` holds `AGENTS.md`, `USER.md`, `MEMORY.md`, `projects/` and `notes/`. Selecting an existing agent leaves its workspace files alone.
 
-The assistant receives up to 120 permitted workspaces, 40 entries and 12 recent task states. Status and summary questions can include the first 320 characters of results already delivered to this owner in this chat. The bridge leaves this context out of group and project prompts. Removing a note or changing access leaves prior messages, model history and delivery records intact. Route permissions do not sandbox the provider's tools. To retire an assistant, remove its route and reload. Use a different agent and route ID for a new owner.
+The bridge ranks workspaces and notes by relevance to the question. The assistant receives up to 120 permitted workspaces, 40 entries and 12 recent task states. Status and summary questions can include the first 320 characters of results already delivered to this owner in this chat. The bridge leaves this context out of group and project prompts. Removing a note or changing access leaves prior messages, model history and delivery records intact. Route permissions do not sandbox the provider's tools. To retire an assistant, remove its route and reload. Use a different agent and route ID for a new owner.
 
 ## Group tasks
 

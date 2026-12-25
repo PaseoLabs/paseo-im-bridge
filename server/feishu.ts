@@ -833,36 +833,47 @@ export class Feishu implements MessagePort {
         !delivery.mentions.length
           ? resultMessage(delivery, delivery.source, route)
           : undefined;
-      const data = result
-        ? { ...result, uuid }
-        : delivery.documentPath !== undefined
+      const data =
+        delivery.id.startsWith("directory:") && delivery.choiceLabels && delivery.replyTo
           ? {
-              msg_type: "file",
-              content: await this.documentContent(delivery, delivery.documentPath),
+              msg_type: "interactive",
+              content: choiceCard(delivery.replyTo, delivery.choiceLabels, delivery.text),
               uuid,
             }
-          : delivery.id.startsWith("progress:")
-            ? {
-                msg_type: "interactive",
-                content:
-                  delivery.approval && delivery.replyTo
-                    ? approvalContent(delivery.replyTo, delivery.approval)
-                    : progressCard(delivery.text),
-                uuid,
-              }
-            : delivery.id.startsWith("directory:") ||
-                (route.reviewers && !delivery.id.startsWith("result:"))
-              ? { msg_type: "text", content: reviewContent(delivery.text, delivery.mentions), uuid }
-              : {
-                  msg_type: "interactive",
-                  content: messageContent(
-                    delivery.text,
-                    delivery.mentions,
-                    delivery.source,
-                    Boolean(delivery.replyTo),
-                  ),
+          : result
+            ? { ...result, uuid }
+            : delivery.documentPath !== undefined
+              ? {
+                  msg_type: "file",
+                  content: await this.documentContent(delivery, delivery.documentPath),
                   uuid,
-                };
+                }
+              : delivery.id.startsWith("progress:")
+                ? {
+                    msg_type: "interactive",
+                    content:
+                      delivery.approval && delivery.replyTo
+                        ? approvalContent(delivery.replyTo, delivery.approval)
+                        : progressCard(delivery.text),
+                    uuid,
+                  }
+                : delivery.id.startsWith("directory:") ||
+                    (route.reviewers && !delivery.id.startsWith("result:"))
+                  ? {
+                      msg_type: "text",
+                      content: reviewContent(delivery.text, delivery.mentions),
+                      uuid,
+                    }
+                  : {
+                      msg_type: "interactive",
+                      content: messageContent(
+                        delivery.text,
+                        delivery.mentions,
+                        delivery.source,
+                        Boolean(delivery.replyTo),
+                      ),
+                      uuid,
+                    };
       if (delivery.documentPath !== undefined) this.checkOutput(delivery);
       resultFormat = result?.msg_type;
       if (delivery.resultFormat === "interactive" && !delivery.progressCardId)

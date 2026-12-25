@@ -94,9 +94,10 @@ export function knownQuestion(
     return w;
 }
 
-function terms(text: string) {
+export function terms(text: string) {
   const words = new Set<string>();
   for (const m of text
+    .normalize("NFKC")
     .toLowerCase()
     .slice(0, 1000)
     .matchAll(/[a-z][a-z0-9_.-]+|(?=([\p{Script=Han}]{2}))/gu)) {

@@ -1,5 +1,6 @@
 import type { Config, Secrets } from "./config.js";
 import { handleChoice } from "./choice-card.js";
+import { reviewLogin } from "./private-queries.js";
 import { memoryIntent } from "./assistant.js";
 import { workspaceIntent } from "./workspaces.js";
 import { allowedTaskSender } from "./config.js";
@@ -216,9 +217,14 @@ export async function startService(
         incoming.senderType === "user" &&
         !incoming.mediaKind &&
         workspaceIntent(incoming.text, route);
-      // Explicit confirmations and memory commands use separate logical sessions.
-      if (
+      // Keep independent commands out of correction routing even before a worker binds them.
+      const independent =
         memory ||
+        (command && (command.kind === "background" || command.kind === "tasks")) ||
+        (normalized.standalonePrivate && reviewLogin(route, incoming));
+      if (independent) incoming.detached = true;
+      if (
+        independent ||
         (route.assistant && command && command.kind === "pick" && command.confirmation)
       ) {
         if (incoming.conversation !== incoming.messageId)
@@ -227,7 +233,7 @@ export async function startService(
       }
       if (
         !askAssistant &&
-        !memory &&
+        !independent &&
         (!command || (command.kind === "resume" && !command.query)) &&
         normalized.standalonePrivate &&
         route.agent?.kind === "existing"
@@ -263,7 +269,7 @@ export async function startService(
         normalized.incoming,
         normalized.route.reviewers !== undefined,
         Boolean(route.tasks && incoming.conversation === incoming.messageId),
-        command || memory || askAssistant
+        command || independent || askAssistant
           ? 0
           : normalized.standalonePrivate ||
               task ||

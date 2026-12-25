@@ -114,6 +114,14 @@ export function automaticRouting(route: Route) {
 
 export function workspaceIntent(text: string, route?: Route) {
   const value = text.trim();
+  if (route?.assistant && route.chatType === "p2p") {
+    if (/^(?:我的任务|后台任务|任务进度|\/tasks)[?？]?$/i.test(value))
+      return { kind: "tasks" } as const;
+    const bg = /^(?:后台|\/bg)\s+([^：:\n]+?)[：:]\s*([\s\S]+)$/i.exec(value);
+    if (bg) return { kind: "background", query: bg[1]!.trim(), task: bg[2]!.trim() } as const;
+    if (/^(?:\/bg\b|后台\s+[^：:\n]*[：:]$)/i.test(value))
+      return { kind: "background", query: "", task: "" } as const;
+  }
   if (
     /^(?:\/projects|(?:列出|查看)?(?:我的)?项目列表|我的项目|(?:我有|有)哪些项目)[?？]?$/i.test(
       value,
@@ -185,8 +193,24 @@ export function choiceKey(policy: string, w: Workspace) {
     .update(JSON.stringify([policy, w.title, w.name, w.branch, w.project]))
     .digest("hex");
 }
-function normalized(s: string) {
+export function normalized(s: string) {
   return s.normalize("NFKC").toLowerCase().replace(/\s+/gu, "");
+}
+export function namedTargets(
+  rows: Workspace[],
+  query: string,
+  scope: "project" | "workspace" | "either",
+) {
+  const key = normalized(query);
+  if (!key) return [];
+  if (/^#[a-f0-9]{8}$/.test(key)) return rows.filter((w) => shortId(w.id) === key);
+  return rows.filter((w) => {
+    const names = [
+      ...(scope === "workspace" ? [] : [w.project, ...(w.aliases ?? [])]),
+      ...(scope === "project" ? [] : [w.title, w.name]),
+    ];
+    return names.some((name) => normalized(name) === key);
+  });
 }
 function matches(row: Workspace, query: string, route: Route, pr: number | null) {
   const project = route.tasks?.projects.find((p) => p.projectId === row.projectId);
@@ -217,7 +241,11 @@ export async function routeWorkspace(
   load: () => Promise<Workspace[]>,
 ) {
   const isGroup = route.chatType === "group";
-  const scope = isGroup ? job.conversation : "";
+  const scope = isGroup
+    ? job.conversation
+    : intent.kind === "background"
+      ? "card:" + job.conversation
+      : "";
   const policy = routingPolicy(route);
   const reply = (text: string, options?: WorkspaceOption[]) => {
     store.workspaceAnswer(job, scope, policy, text, options);
@@ -248,6 +276,61 @@ export async function routeWorkspace(
       permitted(route, w.projectId) && (!isGroup || originals.get(w.id)?.projectId === w.projectId),
   );
 
+  if (intent.kind === "tasks") {
+    const visible = new Map(rows.map((w) => [w.id, w]));
+    const tasks = store
+      .assistantTasks(route.id, job.senderId, true)
+      .filter((t) => visible.get(t.workspace)?.projectId === t.project)
+      .slice(0, 10);
+    const states: Record<string, string> = {
+      queued: "排队中",
+      dispatching: "提交中",
+      running: "执行中",
+      permission: "等待审批",
+      completed: "已完成",
+      failed: "失败",
+      unknown: "状态待核对",
+      abandoned: "已停止",
+    };
+    const lines = tasks.map((t) => {
+      const w = visible.get(t.workspace)!;
+      const started = new Date(t.started).toLocaleString("zh-CN", {
+        month: "numeric",
+        day: "numeric",
+        hour: "2-digit",
+        minute: "2-digit",
+      });
+      return [states[t.state] ?? t.state, w.project, w.title, shortId(w.id), started].join(" · ");
+    });
+    store.directAnswer(
+      job,
+      policy,
+      lines.length
+        ? "私聊工作区任务（按话题，进行中优先）\n" + lines.join("\n")
+        : "暂无可见的私聊工作区任务。",
+    );
+    return "answered" as const;
+  }
+  if (intent.kind === "background") {
+    if (!intent.query || !intent.task) return reply("请发送「后台 工作区名称：任务内容」。");
+    rows = namedTargets(rows, intent.query, "either");
+    if (!rows.length) return reply("没有找到同名工作区或项目，请用「工作区列表」查看名称和编号。");
+    if (rows.length > 1) {
+      const shown = rows.slice(0, 8);
+      const options = shown.map((w) => ({
+        workspaceId: w.id,
+        projectId: w.projectId,
+        key: choiceKey(policy, w),
+        label: [w.project, w.title, w.branch, shortId(w.id)].filter(Boolean).join(" · "),
+      }));
+      return reply(
+        rows.length > 8
+          ? "请选择后台任务的工作区（仅显示最近 8 个，其他请用「后台 #编号：任务内容」）。"
+          : "请选择后台任务的工作区。",
+        options,
+      );
+    }
+  }
   if (intent.kind === "projects") {
     const counts = new Map<string, { name: string; count: number }>();
     for (const w of rows) {
@@ -306,7 +389,7 @@ export async function routeWorkspace(
     const last = store.recentWorkspaces(route.id, job.senderId)[0];
     if (!last) return reply("还没有可继续的已完成任务。请用「继续 工作区名称」指定目标。");
     rows = rows.filter((w) => w.id === last);
-  } else if (intent.query) {
+  } else if (intent.kind !== "background" && intent.query) {
     // Resolve a configured project prefix before fuzzy matching. An empty or
     // revoked project must never redirect "alias subject" to a different project.
     const settings = route.workspaceRouting;
@@ -320,7 +403,7 @@ export async function routeWorkspace(
     if (query) rows = rows.filter((w) => matches(w, query, route, originals.get(w.id)?.pr ?? null));
   }
   if (!rows.length) return reply("未找到可用的工作区。请发送「工作区列表」查看当前可选范围。");
-  const resume = intent.kind === "resume" || intent.kind === "pick";
+  const resume = intent.kind === "resume" || intent.kind === "pick" || intent.kind === "background";
   if (!resume || rows.length > 1) {
     const shown = rows.slice(0, 8);
     const lines = shown.map(

@@ -18,6 +18,7 @@ export interface Incoming {
   text: string;
   mediaKind?: "images" | "merge_forward" | "file";
   privateReceipt?: true;
+  detached?: true;
 }
 export type JobState =
   | "queued"
@@ -197,6 +198,7 @@ export class Store {
       media_kind: "TEXT",
       merged_into: "TEXT",
       reply_origin: "TEXT",
+      detached: "INTEGER NOT NULL DEFAULT 0",
       assistant_question: "TEXT",
       auto_route_key: "TEXT",
       dispatch_after: "INTEGER",
@@ -365,8 +367,8 @@ export class Store {
         }
       }
       this.db
-        .prepare(`INSERT INTO inbox(message_id,route_id,conversation,sender_id,sender_type,text,state,created_at,media_kind,dispatch_after,private_receipt,reply_origin)
-        VALUES (?,?,?,?,?,?,'queued',?,?,?,?,?)`)
+        .prepare(`INSERT INTO inbox(message_id,route_id,conversation,sender_id,sender_type,text,state,created_at,media_kind,dispatch_after,private_receipt,reply_origin,detached)
+        VALUES (?,?,?,?,?,?,'queued',?,?,?,?,?,?)`)
         .run(
           input.messageId,
           input.routeId,
@@ -379,6 +381,7 @@ export class Store {
           readyAt,
           Number(Boolean(input.privateReceipt)),
           input.replyOrigin ?? null,
+          Number(!!input.detached),
         );
       if (review && input.senderType === "user") {
         // Do not announce a pause that has already ended while the notice was queued.
@@ -408,6 +411,7 @@ export class Store {
       conversation: String(row.conversation),
       senderId: String(row.sender_id),
       senderType: row.sender_type as Job["senderType"],
+      ...(row.detached === 1 ? { detached: true as const } : {}),
       ...(row.private_receipt === 1 ? { privateReceipt: true as const } : {}),
       text: String(row.text),
       ...(row.media_kind === "file" ||
@@ -500,6 +504,7 @@ export class Store {
       LEFT JOIN conversations c ON c.route_id=i.route_id AND c.key=i.conversation
       WHERE i.route_id=? AND i.sender_type='user' AND i.sender_id=?
         AND i.state IN ('queued','dispatching','running','permission')
+        AND NOT EXISTS(SELECT 1 FROM inbox root WHERE root.message_id=i.conversation AND root.detached=1)
         AND (COALESCE(c.agent_id,i.agent_id)=? OR
           (? AND EXISTS(SELECT 1 FROM workspace_pins p WHERE p.route_id=i.route_id AND p.root=i.conversation AND p.owner=i.sender_id)) OR
           (c.agent_id IS NULL AND i.agent_id IS NULL AND i.state='queued' AND
@@ -1148,7 +1153,7 @@ export class Store {
       .all(job.routeId, job.conversation, job.senderId, agent, job.messageId)
       .map((r) => ({ id: String(r.message_id), text: String(r.text) }));
   }
-  assistantTasks(route: string, owner: string) {
+  assistantTasks(route: string, owner: string, latestPerTopic = false) {
     return this.db
       .prepare(`SELECT p.workspace_id AS workspace,p.project_id AS project,i.state,i.created_at AS started,
         substr(o.text,1,320) AS excerpt
@@ -1157,8 +1162,12 @@ export class Store {
         AND i.state='completed' AND o.state='sent' AND o.reply_to=i.message_id
       WHERE p.route_id=? AND p.owner=? AND p.origin IS NULL AND i.sender_type='user' AND i.sender_id=p.owner
       AND i.rowid>=(SELECT rowid FROM inbox WHERE message_id=p.dispatch)
-      AND i.state NOT IN ('superseded','routed') ORDER BY i.rowid DESC LIMIT 30`)
-      .all(route, owner) as Array<{
+      AND i.state NOT IN ('superseded','routed')
+      AND (?=0 OR NOT EXISTS (SELECT 1 FROM inbox newer WHERE newer.route_id=i.route_id
+        AND newer.conversation=i.conversation AND newer.sender_id=i.sender_id AND newer.sender_type='user'
+        AND newer.state NOT IN ('superseded','routed') AND newer.rowid>i.rowid))
+      ORDER BY i.state IN ('queued','dispatching','running','permission') DESC, i.rowid DESC LIMIT 30`)
+      .all(route, owner, Number(latestPerTopic)) as Array<{
       workspace: string;
       project: string;
       state: string;
@@ -1290,30 +1299,72 @@ export class Store {
       return true;
     });
   }
-  pinWorkspace(job: Job, scope: string, pin: WorkspacePin, task?: TaskTarget) {
-    this.transaction(() => {
-      if (this.session(job.routeId, job.conversation)) throw new Error("workspace_already_bound");
-      this.db
-        .prepare("INSERT INTO workspace_pins VALUES(?,?,?,?,?,?,?,?)")
-        .run(
-          job.routeId,
-          job.conversation,
-          job.senderId,
-          pin.projectId,
-          pin.workspaceId,
-          pin.origin,
-          pin.request,
-          pin.dispatch,
-        );
-      if (task) this.chooseProject(job, task);
-      if (job.autoRouteKey)
+  chooseBackground(job: Job, policy: string, card: string, index: number) {
+    return this.transaction(() => {
+      const selected = this.cardOptions(job)?.[index];
+      const receipt = this.delivery("directory:" + policy + ":" + job.messageId);
+      if (
+        !selected ||
+        !card ||
+        receipt?.state !== "sent" ||
+        receipt.writeUnconfirmed ||
+        receipt.source.kind !== "bridge" ||
+        receipt.routeId !== job.routeId ||
+        receipt.messageId !== card ||
+        receipt.replyTo !== job.messageId ||
+        receipt.conversation !== job.messageId ||
+        job.conversation !== job.messageId ||
+        !job.detached ||
+        !job.privateReceipt ||
+        job.senderType !== "user" ||
+        this.getJob(job.messageId)?.state !== "routed" ||
+        this.session(job.routeId, job.conversation) ||
+        this.workspacePin(job.routeId, job.conversation) ||
         this.db
-          .prepare("UPDATE inbox SET auto_route_key=? WHERE message_id=?")
-          .run(job.autoRouteKey, job.messageId);
+          .prepare("SELECT 1 FROM inbox WHERE route_id=? AND conversation=? AND message_id<>?")
+          .get(job.routeId, job.conversation, job.messageId)
+      )
+        return;
+      this.insertPin({ ...job, autoRouteKey: selected.key }, "card:" + job.conversation, {
+        owner: job.senderId,
+        workspaceId: selected.workspaceId,
+        projectId: selected.projectId,
+        origin: null,
+        request: job.messageId,
+        dispatch: job.messageId,
+      });
+      this.setJob(job.messageId, "queued", null, null);
       this.db
-        .prepare("DELETE FROM workspace_choices WHERE route_id=? AND owner=? AND scope=?")
-        .run(job.routeId, job.senderId, scope);
+        .prepare("INSERT OR IGNORE INTO task_feedback(message_id) VALUES (?)")
+        .run(job.messageId);
+      return true;
     });
+  }
+  pinWorkspace(job: Job, scope: string, pin: WorkspacePin, task?: TaskTarget) {
+    this.transaction(() => this.insertPin(job, scope, pin, task));
+  }
+  private insertPin(job: Job, scope: string, pin: WorkspacePin, task?: TaskTarget) {
+    if (this.session(job.routeId, job.conversation)) throw new Error("workspace_already_bound");
+    this.db
+      .prepare("INSERT INTO workspace_pins VALUES(?,?,?,?,?,?,?,?)")
+      .run(
+        job.routeId,
+        job.conversation,
+        job.senderId,
+        pin.projectId,
+        pin.workspaceId,
+        pin.origin,
+        pin.request,
+        pin.dispatch,
+      );
+    if (task) this.chooseProject(job, task);
+    if (job.autoRouteKey)
+      this.db
+        .prepare("UPDATE inbox SET auto_route_key=? WHERE message_id=?")
+        .run(job.autoRouteKey, job.messageId);
+    this.db
+      .prepare("DELETE FROM workspace_choices WHERE route_id=? AND owner=? AND scope=?")
+      .run(job.routeId, job.senderId, scope);
   }
   askProject(job: Job, names: string[]): void {
     this.transaction(() => {

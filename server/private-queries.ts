@@ -2,7 +2,7 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { z } from "zod";
 import type { Route } from "./config.js";
-import type { Job } from "./store.js";
+import type { Incoming } from "./store.js";
 
 // Fixed query and host. Neither message text nor repository names become executable arguments.
 const search = "is:pr is:open user-review-requested:@me sort:updated-desc";
@@ -41,7 +41,7 @@ async function fetchReviews(): Promise<unknown> {
   return JSON.parse(stdout);
 }
 
-export function reviewLogin(route: Route, job: Job) {
+export function reviewLogin(route: Route, job: Incoming) {
   const policy = route.workspaceRouting;
   if (
     !policy ||

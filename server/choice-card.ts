@@ -1,7 +1,7 @@
 import { z } from "zod";
 import type { Config } from "./config.js";
 import type { Store } from "./store.js";
-import { automaticRouting, permitted } from "./workspaces.js";
+import { automaticRouting, permitted, routingPolicy, workspaceIntent } from "./workspaces.js";
 
 const click = z.object({
   app_id: z.string(),
@@ -14,19 +14,19 @@ const click = z.object({
       .object({
         action: z.literal("im_bridge.choose"),
         request: z.string().min(1),
-        index: z.number().int().min(0).max(2),
+        index: z.number().int().min(0).max(7),
       })
       .strict(),
   }),
 });
 
-export function choiceCard(request: string, labels: string[]) {
+export function choiceCard(request: string, labels: string[], heading = "你指的是哪个任务？") {
   return JSON.stringify({
     schema: "2.0",
     config: { update_multi: true },
     body: {
       elements: [
-        { tag: "div", text: { tag: "plain_text", content: "你指的是哪个任务？" } },
+        { tag: "div", text: { tag: "plain_text", content: heading } },
         ...labels.map((content, index) => ({
           tag: "button",
           type: "default",
@@ -67,19 +67,25 @@ export function handleChoice(config: Config, store: Store, raw: unknown) {
     tenant_key !== config.feishu.tenantKey ||
     (operator.tenant_key !== undefined && operator.tenant_key !== tenant_key) ||
     !route ||
-    !automaticRouting(route) ||
+    !route.assistant ||
+    route.chatType !== "p2p" ||
     route.agent?.kind !== "existing" ||
     !route.userIds.includes(operator.open_id)
   )
     return invalid;
   const job = store.getJob(value.request);
-  if (
-    !job ||
-    job.routeId !== route.id ||
-    job.agentId !== route.agent.agentId ||
-    job.senderId !== operator.open_id ||
-    job.state !== "completed"
-  )
+  if (!job || job.routeId !== route.id || job.senderId !== operator.open_id) return invalid;
+  if (job.state === "routed" && workspaceIntent(job.text, route)?.kind === "background") {
+    const selected = store.cardOptions(job)?.[value.index];
+    if (
+      !selected ||
+      !permitted(route, selected.projectId) ||
+      !store.chooseBackground(job, routingPolicy(route), context.open_message_id, value.index)
+    )
+      return invalid;
+    return { toast: { type: "success", content: "已选择，正在处理" } };
+  }
+  if (!automaticRouting(route) || job.agentId !== route.agent.agentId || job.state !== "completed")
     return invalid;
   const target = store.cardOptions(job)?.[value.index];
   if (

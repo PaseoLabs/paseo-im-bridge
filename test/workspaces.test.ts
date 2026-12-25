@@ -1182,3 +1182,136 @@ test("a direct review list can precede the first managed assistant turn", async 
   await f.message("other", "你好");
   assert.doesNotMatch(f.sends[1]!.text, /REVIEW_LIST/);
 });
+
+test("private notes resolve exact names and aliases and rank older relevant entries before limits", async (t) => {
+  const f = fixture(t, false, "managed");
+  const settings = f.route.workspaceRouting;
+  assert.ok(settings && settings !== true);
+  settings.projectAliases = { p: ["KBE"], q: ["PrivateAlias"] };
+  await f.message("project", "记住项目 ｋｂｅ：灰度验证要用蓝区");
+  assert.match(f.replies.at(-1)!, /已保存/);
+  await f.message("note", "记住工作区 Redis memory：灰度验证已完成");
+  await f.message("bad", "记住工作区 Redis：BAD-FUZZY");
+  await f.message("secret", "记住项目 PrivateAlias：BAD-PRIVATE");
+  await f.message("lookup", "查记忆 KBE 灰度");
+  assert.match(f.replies.at(-1)!, /灰度验证要用蓝区/);
+  assert.match(f.replies.at(-1)!, /灰度验证已完成/);
+  await f.message("all", "我的记忆");
+  assert.doesNotMatch(f.replies.at(-1)!, /BAD-/);
+  assert.equal(f.created, 0);
+  for (let i = 0; i < 45; i++) await f.message("memo" + i, "记住：周例会" + i);
+  await f.message("page", "我的记忆 第2页");
+  assert.match(f.replies.at(-1)!, /周例会/);
+  assert.equal(f.created, 0);
+  f.entries.unshift(...Array.from({ length: 125 }, (_, i) => entry("early" + i, "Other " + i)));
+  f.restart();
+  await f.message("question", "Redis memory 的灰度验证怎么样了？");
+  const sent = f.sends[0]!.text;
+  assert.match(sent, /灰度验证要用蓝区/);
+  assert.match(sent, /灰度验证已完成/);
+  assert.match(sent, new RegExp(shortId("b")));
+  assert.doesNotMatch(sent, /BAD-/);
+  f.entries.find((w) => w.id === "b")!.archivingAt = "now";
+  await f.message("gone", "/memory 灰度");
+  assert.doesNotMatch(f.replies.at(-1)!, /已完成/);
+  assert.match(f.replies.at(-1)!, /蓝区/);
+});
+
+test("duplicate project and workspace names cannot redirect scoped writes", async (t) => {
+  const f = fixture(t, false, "managed");
+  const settings = f.route.workspaceRouting;
+  assert.ok(settings && settings !== true);
+  settings.projectIds = "all";
+  f.entries[2]!.title = "Redis memory";
+  await f.message("p", "记住项目 control：ambiguous");
+  await f.message("w", "/note Redis memory: ambiguous");
+  await f.message("ok", "/project " + shortId("b") + " pinned");
+  await f.message("read", "我的记忆");
+  assert.doesNotMatch(f.replies.at(-1)!, /ambiguous/);
+  assert.match(f.replies.at(-1)!, /pinned/);
+  assert.equal(f.created, 0);
+});
+
+function independent(f: ReturnType<typeof fixture>, id: string, text: string) {
+  f.db.accept({
+    messageId: id,
+    routeId: f.route.id,
+    conversation: id,
+    text,
+    senderId: "ou_one",
+    senderType: "user",
+    privateReceipt: true,
+    detached: true,
+  });
+}
+test("an explicit background task leaves new chat with the assistant while a reply stays pinned", async (t) => {
+  const f = fixture(t, false, "managed");
+  await f.message("private", "记住：PRIVATE_SENTINEL");
+  const active = () => f.db.openPrivateTopic("im", "ou_one", "default", true);
+  independent(f, "bg", "后台 Redis memory：核查压测结果");
+  assert.equal(active(), undefined);
+  await f.worker().tick();
+  assert.equal(f.db.getJob("bg")?.state, "running");
+  assert.equal(active(), undefined);
+  assert.equal(f.agents.get(f.sends[0]!.agent)?.workspaceId, "b");
+  assert.match(f.sends[0]!.text, /核查压测结果/);
+  assert.doesNotMatch(f.sends[0]!.text, /后台 Redis|PRIVATE_SENTINEL/);
+  f.restart();
+  assert.equal(active(), undefined);
+  f.db.setJob("bg", "permission", f.sends[0]!.agent, "bg");
+  independent(f, "status", "我的任务");
+  f.accept("chat", "我的偏好是什么");
+  await f.worker().tick();
+  assert.match(f.replies.join("\n"), /等待审批 · control · Redis memory/);
+  assert.equal(f.sends.length, 2);
+  assert.notEqual(f.sends[0]!.agent, f.sends[1]!.agent);
+  assert.match(f.sends[1]!.text, /PRIVATE_SENTINEL/);
+  await f.worker().tick();
+  await f.message("follow", "继续补充", "bg");
+  assert.equal(f.sends.at(-1)!.agent, f.sends[0]!.agent);
+  await f.message("done", "/tasks");
+  assert.equal(f.replies.at(-1)!.match(/已完成/g)?.length, 1);
+  f.entries[1]!.archivingAt = "gone";
+  await f.message("gone", "我的任务");
+  assert.doesNotMatch(f.replies.at(-1)!, /Redis memory/);
+  assert.equal(f.sends.length, 3);
+});
+test("background choices require the owner's actual card and survive restart without auto routing", async (t) => {
+  const f = fixture(t, false, "managed");
+  independent(f, "bg", "/bg control: verify memory");
+  await f.worker().tick();
+  assert.equal(f.created, 0);
+  assert.equal(f.deliveries.at(-1)?.choiceLabels?.length, 2);
+  const event = clickEvent("bg");
+  event.context.open_message_id = "out-directory:" + routingPolicy(f.route) + ":bg";
+  assert.equal(handleChoice(f.cfg, f.db, clickEvent("bg")).toast.type, "info");
+  assert.equal(
+    handleChoice(f.cfg, f.db, { ...event, operator: { open_id: "ou_two" } }).toast.type,
+    "info",
+  );
+  f.restart();
+  assert.equal(handleChoice(f.cfg, f.db, event).toast.type, "success");
+  assert.equal(handleChoice(f.cfg, f.db, event).toast.type, "info");
+  f.restart();
+  await f.worker().tick();
+  assert.equal(f.sends.length, 1);
+  assert.equal(f.agents.get(f.sends[0]!.agent)?.workspaceId, "b");
+  assert.match(f.sends[0]!.text, /verify memory/);
+  assert.doesNotMatch(f.sends[0]!.text, /\/bg/);
+});
+test("background requests never guess a partial title or submit a renamed choice", async (t) => {
+  const f = fixture(t, false, "managed");
+  independent(f, "bad", "后台 Redis：检查");
+  await f.worker().tick();
+  assert.match(f.replies.at(-1)!, /没有找到/);
+  independent(f, "bg", "后台 control：检查");
+  await f.worker().tick();
+  const event = clickEvent("bg");
+  event.context.open_message_id = "out-directory:" + routingPolicy(f.route) + ":bg";
+  assert.equal(handleChoice(f.cfg, f.db, event).toast.type, "success");
+  f.entries[1]!.title = "changed";
+  await f.worker().tick();
+  assert.equal(f.db.getJob("bg")?.state, "failed");
+  assert.equal(f.created, 0);
+  assert.equal(f.sends.length, 0);
+});

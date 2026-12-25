@@ -163,7 +163,9 @@ export class Worker {
       const id =
         job.agentId ??
         this.store.session(job.routeId, job.conversation) ??
-        (route?.agent?.kind === "existing" ? route.agent.agentId : undefined);
+        (route?.agent?.kind === "existing" && !(job.detached && workspaceIntent(job.text, route))
+          ? route.agent.agentId
+          : undefined);
       const key = JSON.stringify(id ? ["agent", id] : ["topic", job.routeId, job.conversation]);
       if (!lanes.has(key)) lanes.set(key, { active: [] });
       return lanes.get(key)!;
@@ -658,10 +660,13 @@ export class Worker {
           this.store.pinWorkspace(job, "", pin);
         }
       }
+      const command = job.detached ? workspaceIntent(job.text, route) : undefined;
+      const assistantId = route.agent?.kind === "existing" ? route.agent.agentId : undefined;
+      const background = command?.kind === "background" ? command : undefined;
       if (job.autoRouteKey) {
         if (
-          !automaticRouting(route) ||
-          route.agent?.kind !== "existing" ||
+          (!background && !automaticRouting(route)) ||
+          !assistantId ||
           !pin ||
           pin.dispatch !== job.messageId
         )
@@ -672,12 +677,19 @@ export class Worker {
         );
         if (!workspace || choiceKey(routingPolicy(route), workspace) !== job.autoRouteKey)
           throw new DestinationUnavailableError("agent_unavailable");
-        const request = assistantRequest(
-          this.store,
-          job,
-          job.assistantQuestion,
-          route.agent.agentId,
-        );
+      }
+      if (background) {
+        if (
+          !background.task ||
+          !job.privateReceipt ||
+          inputs.length !== 1 ||
+          pin?.dispatch !== job.messageId ||
+          pin.request !== job.messageId
+        )
+          throw new DestinationUnavailableError("agent_not_authorized");
+        promptText = background.task;
+      } else if (job.autoRouteKey) {
+        const request = assistantRequest(this.store, job, job.assistantQuestion, assistantId);
         if (!request) throw new DestinationUnavailableError("agent_not_authorized");
         promptText = request;
       } else if (pin && pin.dispatch === job.messageId && pin.request !== job.messageId) {
@@ -1025,6 +1037,14 @@ export class Worker {
             this.store.deliveryFailed(delivery.id, "failed", "outbound_policy_revoked");
             return;
           }
+          const options = this.store.cardOptions(job);
+          if (
+            options &&
+            job.detached &&
+            workspaceIntent(job.text, route)?.kind === "background" &&
+            options.every((w) => w.label && permitted(route, w.projectId))
+          )
+            delivery.choiceLabels = options.map((w) => w.label!);
         }
         if (delivery.source.kind === "legacy") {
           this.store.deliveryFailed(delivery.id, "failed", "legacy_source_unverified");
@@ -1303,7 +1323,7 @@ export class Worker {
     for (const result of results) if (result.status === "rejected") throw result.reason;
   }
   private unavailable(job: Job, code: string): void {
-    if (job.autoRouteKey && this.store.cancelHandoff(job, code)) return;
+    if (job.autoRouteKey && !job.detached && this.store.cancelHandoff(job, code)) return;
     const agentId = job.agentId ?? this.store.session(job.routeId, job.conversation) ?? null;
     this.store.setJob(job.messageId, "failed", agentId, job.anchor, code);
     if (this.store.task(job.routeId, job.conversation)) {
