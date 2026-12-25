@@ -1,0 +1,93 @@
+# Connect a Feishu bot
+
+[Back to Paseo IM Bridge](../README.md) · [简体中文](./feishu.zh-CN.md)
+
+Start with a private chat and one dedicated agent. Once that works, add a group for project tasks or reviews. The bot receives events over a persistent connection, so you don't need a public webhook.
+
+## 1. Create the app
+
+Choose the service domain where your organization registered the app.
+
+| Developer console | `feishu.domain` |
+| --- | --- |
+| [Feishu](https://open.feishu.cn/app) | `feishu` (default) |
+| [Lark](https://open.larksuite.com/app) | `lark` |
+
+Create an internal app, enable the bot, and limit its availability to your intended users. Select a long connection for event delivery and subscribe to `im.message.receive_v1`. Enable the scopes for the features you use. Publish your changes and get administrator approval.
+
+| Capability | App scope |
+| --- | --- |
+| Send as the bot | `im:message:send_as_bot` |
+| Verify reply targets and read message resources | `im:message:readonly` |
+| Receive direct messages | `im:message.p2p_msg:readonly` |
+| Update progress cards | `im:message:update` |
+| Add reactions | `im:message.reactions:write_only` |
+| Receive mentions in groups | `im:message.group_at_msg:readonly` |
+| Follow a group thread without a new mention | `im:message.group_msg` |
+| Receive mentions from other bots | `im:message.group_at_msg.include_bot:readonly` |
+| Receive unmentioned replies from bots | `im:message.group_msg.include_bot:read` |
+| Discover group bots | `im:chat.members:read` |
+| Upload task files | `im:resource:upload` or `im:resource` |
+
+Group-wide message access lets the app receive all group messages. Enable it only when you need follow-ups without a mention. For group use, add the bot to the target group and allow it to post.
+
+## 2. Configure the host
+
+On the Paseo host, copy [config.example.json](../config.example.json) into `~/.config/paseo-im-bridge/config.json`. Keep only the `personal` route for the first connection. Create `bridge.env` alongside it. Limit both files to their owner with mode `600`.
+
+- In `config.json`, set the app ID, tenant key and service domain. Use the same app's developer console to verify the chat ID and each authorized user's Open ID. IDs from another app may differ.
+- Set `paseo.serverId` from `$PASEO_HOME/server-id`, normally `~/.paseo/server-id`. Set the route's `agent.agentId` to the full ID of the dedicated Paseo agent.
+- In `bridge.env`, set `FEISHU_APP_SECRET` to the app secret. If Paseo requires a password, set `paseo.passwordEnv` to the name of another variable in that file. Keep credentials out of Git.
+
+For a different config path, set `PASEO_IM_BRIDGE_CONFIG` in the host environment. When the default file is absent, the plugin also checks `~/.config/paseo-feishu-bridge/config.json`.
+
+**Access and privacy.** Only authorize senders you trust with the agent's existing permissions. Messages and attachments may reach the configured model provider. The local SQLite database retains message text and conversation mappings without automatic expiry. Use separate low-privilege accounts or containers for independent trust boundaries. Approval requests stay in Paseo.
+
+## 3. Verify the connection
+
+After [installing the plugin](../README.md#install), keep the checkout at its original path and use the default plugin ID. Reload after changing the configuration.
+
+```sh
+paseo plugin reload im-bridge
+paseo plugin ls im-bridge
+paseo plugin logs im-bridge
+```
+
+Open **消息渠道** (Messaging channels) in Paseo's plugin settings. Look for **已连接** (Connected) next to the configured service. Send the bot a private message from an authorized account and verify the reply in the linked Paseo session.
+
+For read-only diagnostics, build the optional CLI from the checkout. The first command after the build verifies host identity and credential loading. The second checks app permissions and group bots.
+
+```sh
+npm run build
+node dist/cli.js doctor
+node --env-file="$HOME/.config/paseo-im-bridge/bridge.env" dist/cli.js inspect-feishu
+```
+
+## Group tasks
+
+Use the `team-review` route in the example configuration. Set `chatId`, add authorized task initiators to `userIds`, and register each repository under `tasks.projects` with its project ID from `paseo project ls --json`. Use a unique route ID when changing the destination chat or agent.
+
+**Group sending access.** Setting `reviewers`, even to an empty object, exposes group sending tools and recipient aliases to interactive agents with workspaces on this host. Only enable this mode on a trusted host. The `senders` list applies to the optional external CLI and MCP interface. Replies and file uploads also require a matching thread binding.
+
+- Mention the bot with a project name or a GitHub pull request. A registered PR selects its own repository and worktree. The optional `gh` lookup uses the host's GitHub account to fetch a title.
+- Use `aliases` for component names and `coordinationProject` for work spanning related repositories. If the target is unclear, reply with a project or PR link in the same thread.
+- Follow up without another mention in an authorized thread. Members in `people` may join assigned tasks. Send `/stop` by itself to request a stop at the next checkpoint. Already running commands may finish.
+- Share up to four images totaling 4 MiB or one supported file up to 10 MiB. Ask for a specific output from the task worktree to receive it in the thread. Outgoing files are limited to 30 MiB and require Python 3.8+ at `/usr/bin/python3`.
+
+## Replies and progress
+
+A reaction acknowledges the request. Short tasks reply directly. After ten seconds, an active private request or group task gets a progress card. The answer replaces the progress on that card. Additional parts stay in the same thread. A collapsed section can show public steps and recent activity categories.
+
+Step titles are visible to chat members. Turn on **仅显示任务状态** (Status only) to hide details across channels, or set `tasks.progress` to `false` for a group. Set `tasks.reactions` to `false` to disable group reactions independently.
+
+## Troubleshooting
+
+| Symptom | What to check |
+| --- | --- |
+| No reply | Check the app release, event subscription, tenant, chat and sender IDs. Look for `message_ignored` in the plugin log. |
+| Missing reactions or card updates | Verify reaction and message update permissions before resubmitting work. |
+| Waiting to reconnect | Check host connectivity. For `paseo_terminal_persistence_failed`, check storage and outstanding deliveries before reloading. |
+| Workspace creation failed | Run `gh repo view` in the target checkout and check whether a worktree or agent already exists. |
+| Unknown delivery | Verify the original thread and the Paseo session before retrying. A missing acknowledgment can mean the operation already succeeded. |
+
+Only a `sent` receipt with a message ID confirms delivery. Avoid clearing the state directory. It contains duplicate protection and outstanding delivery records. Before upgrading, drain active work, back up the configuration and state, and stop any legacy bridge using the same app.

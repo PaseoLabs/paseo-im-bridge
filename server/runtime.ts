@@ -74,6 +74,7 @@ export class FeishuRuntime implements ChannelRuntime {
     const ctx = this.current?.context;
     return {
       channel: this.id,
+      domain: this.config.feishu.domain,
       state: this.state,
       fault: this.fault,
       ready: ctx?.ready() ?? false,

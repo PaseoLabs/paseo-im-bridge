@@ -14,9 +14,9 @@ const faults: Record<string, string> = {
   bridge_already_running: "已有实例占用状态库。请停用旧服务。",
   port_in_use: "兼容端口正被占用。请检查旧服务。",
   private_env_required: "请将 bridge.env 的权限设为 600。",
-  app_identity_mismatch: "凭据文件与配置中的飞书应用不一致。",
+  app_identity_mismatch: "凭据文件与配置中的应用不一致。",
   missing_credential: "请检查主机的 bridge.env 和渠道凭据。",
-  startup_failed: "请检查主机连接、飞书凭据和兼容配置。",
+  startup_failed: "请检查主机连接、应用凭据和兼容配置。",
 };
 const labels: Record<string, string> = {
   unknown: "待核对",
@@ -79,7 +79,11 @@ export function BridgeSettings({ theme, layout, host, navigation }: PluginSurfac
           <View key={channel.channel} style={card}>
             <View style={line}>
               <Text style={title}>
-                {channel.channel === "feishu" ? "飞书 / Lark" : channel.channel}
+                {channel.channel === "feishu"
+                  ? channel.domain === "lark"
+                    ? "Lark"
+                    : "飞书"
+                  : channel.channel}
               </Text>
               <Text
                 style={{ fontSize: sm, color: channel.ready ? c.statusSuccess : c.statusWarning }}

@@ -1,12 +1,14 @@
 # Paseo IM Bridge
 
-Use a self-built Feishu or Lark bot to talk to a Paseo agent in a private chat or start work in a group topic. Follow-ups in an authorized topic can continue without mentioning the bot again. Group tasks can open a worktree for a configured project or GitHub pull request.
+Talk to a Paseo agent in a private chat or start work in a group topic. Follow-ups in an authorized topic can continue without mentioning the bot again. Group tasks can open a worktree for a configured project or GitHub pull request.
 
-The plugin runs on the Paseo host and receives events over a long-lived connection. A short request gets a direct reply. For longer private requests and group tasks, the bot updates a progress card with the answer. You can hide step titles and tool activity in the plugin settings. The current interface and bot status messages are in Chinese.
+The plugin connects messaging platforms to Paseo agents and workspaces. It runs on the Paseo host and receives events over a long-lived connection. A short request gets a direct reply. For longer private requests and group tasks, the bot updates a progress card with the answer. You can hide step titles and tool activity in the plugin settings. The current interface and bot status messages are in Chinese.
 
 ## Setup
 
-Use Paseo 0.22.4 or later, Node.js 22.13 or later and the default plugin ID `im-bridge`. Start with one trusted sender and a dedicated agent. Configure the bot credentials, tenant, chat, allowed senders and Paseo host on the daemon machine. See the [setup guide](./README.md) for permissions and route examples. The optional GitHub title lookup uses the host's `gh` account. Sending task files requires Python 3.8 or later at `/usr/bin/python3`.
+The first available channel is Feishu. Set `feishu.domain` to `feishu` (default) for the Feishu service or `lark` for the Lark service.
+
+Use Paseo 0.22.4 or later, Node.js 22.13 or later and the default plugin ID `im-bridge`. Start with one trusted sender and a dedicated agent. Configure the bot credentials, tenant, chat, allowed senders and Paseo host on the daemon machine. See the [setup guide](./docs/feishu.md) for permissions and route examples. The optional GitHub title lookup uses the host's `gh` account. Sending task files requires Python 3.8 or later at `/usr/bin/python3`.
 
 ## Access and storage
 

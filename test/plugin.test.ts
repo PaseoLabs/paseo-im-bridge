@@ -36,6 +36,16 @@ function fixture(t: TestContext) {
   return { dir, cfg, path: join(dir, "config.json"), env };
 }
 
+test("one channel reports the configured SDK domain without changing the route identity", (t) => {
+  const { cfg, path } = fixture(t);
+  for (const domain of [undefined, "feishu", "lark"] as const) {
+    const config = configSchema.parse({ ...cfg, feishu: { ...cfg.feishu, domain } });
+    const snapshot = new FeishuRuntime(config, path, () => {}).snapshot();
+    assert.equal(snapshot.channel, "feishu");
+    assert.equal(snapshot.domain, domain ?? "feishu");
+  }
+});
+
 test("only explicit CLI compatibility loads sender credentials, never the legacy plugin credential", (t) => {
   const { dir, cfg, path, env } = fixture(t);
   cfg.paseo.pluginTokenFile = join(dir, "does-not-exist");

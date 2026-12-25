@@ -38,7 +38,7 @@
     "tsx": "^4.20.6",
     "typescript": "^5.9.3"
   },
-  "description": "Connect Feishu and Lark chats to Paseo agents and workspaces, with threaded replies and live progress.",
+  "description": "Connect Paseo agents and workspaces to your team chat for threaded conversations and live task updates.",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/PaseoLabs/paseo-im-bridge.git"

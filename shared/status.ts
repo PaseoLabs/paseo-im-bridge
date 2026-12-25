@@ -25,6 +25,7 @@ const route = z.object({
 });
 const channel = z.object({
   channel: z.string(),
+  domain: z.string().optional(),
   state: z.string(),
   fault: z.string(),
   ready: z.boolean(),
