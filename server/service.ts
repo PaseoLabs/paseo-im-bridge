@@ -200,8 +200,8 @@ export async function startService(
         route.workspaceRouting &&
         incoming.senderType === "user" &&
         !incoming.mediaKind &&
-        workspaceIntent(incoming.text);
-      // A confirmation starts a new conversation. Never rebind the assistant's original thread.
+        workspaceIntent(incoming.text, route);
+      // Explicit confirmations and memory commands use separate logical sessions.
       if (
         memory ||
         (route.assistant && command && command.kind === "pick" && command.confirmation)

@@ -37,6 +37,7 @@ const routeSchema = z
         z.literal(true),
         z
           .object({
+            autoRoute: z.boolean().optional(),
             projectIds: z.union([z.literal("all"), z.array(id).min(1)]),
             projectAliases: z
               .record(
@@ -203,7 +204,8 @@ export const configSchema = z
         const valid =
           route.workspaceRouting === true
             ? route.chatType === "group" && !!route.tasks
-            : route.chatType === "p2p" &&
+            : (!route.workspaceRouting.autoRoute || !!route.assistant) &&
+              route.chatType === "p2p" &&
               route.userIds.length === 1 &&
               !route.botIds.length &&
               route.agent?.kind === "existing";

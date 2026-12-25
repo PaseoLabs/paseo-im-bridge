@@ -743,3 +743,142 @@ test("a collected text request is previewed and handed off together on confirmat
   assert.match(f.sends.at(-1)!.text, /查一下 Redis\\n只看内存/);
   assert.equal(f.db.workspacePin("im", "yes")?.workspaceId, "b");
 });
+
+function automatic(t: TestContext) {
+  const f = fixture(t, false, "managed");
+  const policy = f.route.workspaceRouting;
+  assert.ok(policy && policy !== true);
+  policy.autoRoute = true;
+  return Object.assign(f, { policy });
+}
+
+test("automatic handoff keeps the question, reaction and topic through restart without a confirmation", async (t) => {
+  const f = automatic(t);
+  await f.message("note", "/prefer PRIVATE_SENTINEL");
+  await f.message("root", "迁移有哪些注意事项");
+  const assistant = f.sends[0]!.agent;
+  f.response.text = JSON.stringify({ propose: [shortId("b")], question: shortId("root") });
+  await f.message("check", "从迁移会话核实并答复", "root");
+  assert.deepEqual(f.replies, ["已保存。", "finished"]);
+  assert.equal(f.db.getJob("check")?.state, "queued");
+  assert.equal(f.db.workspaceChoices(f.db.getJob("check")!, ""), undefined);
+  f.restart();
+  const w = f.worker();
+  f.response.text = "核实结果";
+  await w.tick();
+  await w.tick();
+  const target = f.sends[2]!;
+  assert.equal(f.agents.get(target.agent)?.workspaceId, "b");
+  assert.match(target.text, /迁移有哪些注意事项[\s\S]*从迁移会话核实并答复/);
+  assert.doesNotMatch(target.text, /PRIVATE_SENTINEL|propose|确认 /);
+  assert.equal(f.replies.at(-1), "核实结果");
+  await f.message("follow", "第二项呢", "root");
+  assert.equal(f.sends[3]?.agent, target.agent);
+  await f.message("other", "你好");
+  assert.equal(f.sends[4]?.agent, assistant);
+  assert.equal(f.sends.length, 5);
+});
+
+test("automatic routing asks one plain question for ambiguous requests, with no code or second selection", async (t) => {
+  const f = automatic(t);
+  f.response.text = JSON.stringify({ propose: [shortId("a"), shortId("b")] });
+  await f.message("root", "帮忙检查 Redis");
+  assert.match(f.replies[0]!, /Redis metrics.*Redis memory/);
+  assert.doesNotMatch(f.replies[0]!, /确认|#|选择|分钟|main/);
+  assert.equal(f.db.workspacePin("im", "root"), undefined);
+  f.response.text = JSON.stringify({ propose: [shortId("b")], question: shortId("root") });
+  await f.message("clarify", "查内存", "root");
+  f.response.text = "done";
+  const w = f.worker();
+  await w.tick();
+  await w.tick();
+  assert.equal(f.replies.length, 2);
+  assert.equal(f.replies[1], "done");
+  assert.match(f.sends.at(-1)!.text, /帮忙检查 Redis[\s\S]*查内存/);
+});
+
+test("automatic routing rechecks the target before dispatch and never falls back to another agent", async (t) => {
+  for (const change of ["archived", "renamed", "revoked", "disabled"]) {
+    const f = automatic(t);
+    f.response.text = JSON.stringify({ propose: [shortId("a")] });
+    await f.message("root", "查一下监控");
+    assert.equal(f.db.getJob("root")?.state, "queued");
+    if (change === "archived") f.entries[0]!.archivingAt = "now";
+    if (change === "renamed") f.entries[0]!.title = "different";
+    if (change === "revoked") f.policy.projectIds = ["q"];
+    if (change === "disabled") f.policy.autoRoute = false;
+    await f.worker().tick();
+    assert.equal(f.sends.length, 1, change);
+    assert.equal(f.db.getJob("root")?.state, "failed", change);
+    assert.equal(f.db.workspacePin("im", "root"), undefined);
+    assert.equal(f.db.session("im", "root"), f.sends[0]!.agent);
+  }
+});
+
+test("automatic routing distinguishes ordinary speech from explicit commands", async (t) => {
+  const f = automatic(t);
+  assert.equal(workspaceIntent("继续查一下刚才的迁移问题", f.route), undefined);
+  assert.equal(workspaceIntent("继续 #abcd1234", f.route)?.kind, "resume");
+  assert.equal(workspaceIntent("/resume Redis", f.route)?.kind, "resume");
+  assert.equal(workspaceIntent("我的项目", f.route)?.kind, "projects");
+  assert.equal(workspaceIntent("继续", f.route)?.kind, "resume");
+  assert.equal(
+    configSchema.safeParse({ ...f.cfg, routes: [{ ...personal, workspaceRouting: f.policy }] })
+      .success,
+    false,
+  );
+  f.response.text = JSON.stringify({ propose: [shortId("b")] });
+  await f.message("question", "继续查一下刚才的迁移问题");
+  f.response.text = "done";
+  const w = f.worker();
+  await w.tick();
+  await w.tick();
+  assert.deepEqual(f.replies, ["done"]);
+  assert.equal(f.agents.get(f.sends.at(-1)!.agent)?.workspaceId, "b");
+});
+
+test("automatic routing rejects unexpected text and references to another thread", async (t) => {
+  const f = automatic(t);
+  await f.message("other", "PRIVATE");
+  await f.message("root", "hello");
+  for (const [i, data] of [
+    { question: shortId("other") },
+    { text: "injected" },
+    { propose: [shortId("c")] },
+  ].entries()) {
+    f.response.text = JSON.stringify({ propose: [shortId("b")], ...data });
+    await f.message("bad" + i, "查一下", "root");
+    assert.equal(f.db.workspacePin("im", "root"), undefined);
+    assert.equal(f.db.session("im", "root"), f.sends[0]!.agent);
+    assert.doesNotMatch(f.replies.at(-1)!, /确认|PRIVATE|injected|propose/);
+  }
+});
+
+test("automatic handoff does not run a stale proposal if another input arrived during verification", async (t) => {
+  const f = automatic(t);
+  f.response.text = JSON.stringify({ propose: [shortId("b")] });
+  f.accept("root", "查内存");
+  const w = f.worker();
+  await w.tick();
+  const current = f.db.getJob("root")!;
+  f.accept("next", "暂停", "root");
+  f.db.handoff(current, { workspaceId: "b", projectId: "p", key: "test" });
+  assert.equal(f.db.workspacePin("im", "root"), undefined);
+  assert.equal(f.db.getJob("root")?.state, "running");
+});
+
+test("a recent clarification keeps the original question in scope beyond the last six turns", async (t) => {
+  const f = automatic(t);
+  await f.message("root", "迁移有哪些注意事项");
+  for (let i = 0; i < 5; i++) await f.message("f" + i, "再说说", "root");
+  f.response.text = JSON.stringify({
+    propose: [shortId("a"), shortId("b")],
+    question: shortId("root"),
+  });
+  await f.message("clarify", "核实", "root");
+  f.response.text = JSON.stringify({ propose: [shortId("b")], question: shortId("root") });
+  await f.message("last", "查内存", "root");
+  assert.ok(f.sends.at(-1)?.text.includes(shortId("root")));
+  assert.equal(f.db.getJob("last")?.state, "queued");
+  assert.equal(f.db.workspacePin("im", "root")?.workspaceId, "b");
+});

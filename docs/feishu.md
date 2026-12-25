@@ -120,7 +120,9 @@ Enable this optional feature on a single-owner private route with no other bots 
 
 The first ordinary message creates a dedicated Paseo workspace and agent. Reloads reuse them. Idle time requires no model calls. To select a dedicated agent yourself, use `"assistant": "existing"` and add `"agent": {"kind":"existing","agentId":"REPLACE"}`. Its existing history stays available. Use a separate workspace and never share that agent with another route or person.
 
-Send `/assistant summarize the latest results` as a new message to reach the assistant while a task is running. You can also ask for work in a follow-up. If the request refers to an earlier question, the assistant can preview one of your recent messages from the same thread alongside your request. When the assistant suggests workspaces, reply with the displayed code and choice, for example `/confirm 1234abcd 1`, within ten minutes. The bridge checks access again and forwards only the request and any previewed question. Explicit `/resume` keeps its direct behavior.
+Set `"autoRoute": true` inside the private assistant’s `workspaceRouting` to delegate a clear request without a confirmation code. The selected workspace’s dedicated agent receives the current text and, when needed, one earlier question from the same thread. Follow-ups in that thread stay with the agent. If the destination is ambiguous, reply with a task name or keyword. Tool approvals remain separate.
+
+By default, reply with the displayed code and choice, for example `/confirm 1234abcd 1`, within ten minutes. Both modes support `/resume #12345678` to target a workspace. Send `/assistant summarize the latest results` as a new message to reach the assistant while a task is running.
 
 | Command | Saved information |
 | --- | --- |

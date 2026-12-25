@@ -101,7 +101,17 @@ export async function workspaceCatalog(client: HostClient, route: Route): Promis
   );
 }
 
-export function workspaceIntent(text: string) {
+export function automaticRouting(route: Route) {
+  return !!(
+    route.assistant &&
+    route.chatType === "p2p" &&
+    route.workspaceRouting &&
+    route.workspaceRouting !== true &&
+    route.workspaceRouting.autoRoute
+  );
+}
+
+export function workspaceIntent(text: string, route?: Route) {
   const value = text.trim();
   if (
     /^(?:\/projects|(?:列出|查看)?(?:我的)?项目列表|我的项目|(?:我有|有)哪些项目)[?？]?$/i.test(
@@ -125,6 +135,14 @@ export function workspaceIntent(text: string) {
     } as const;
   const pick = /^(?:选择|\/choose)\s*(\d+)$/i.exec(value);
   if (pick) return { kind: "pick", index: Number(pick[1]) - 1 } as const;
+  // In automatic mode, "继续查一下…" belongs to the assistant. Keep
+  // explicit handles, slash commands and bare "继续" deterministic.
+  if (
+    route &&
+    automaticRouting(route) &&
+    !/^(?:\/resume\b|(?:继续|接着处理)\s*(?:#[a-f0-9]{8}\b|$))/i.test(value)
+  )
+    return;
   const followUp =
     /^(?:昨天|之前|上次|刚才)(?:那个|的)?\s*(.{1,100}?)(?:的问题|的任务|的工作区)?[，,]\s*(?:请|帮我)?(?:继续|接着)/u.exec(
       value,

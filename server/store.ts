@@ -33,6 +33,7 @@ export type JobState =
   | "abandoned";
 export interface Job extends Incoming {
   assistantQuestion?: string;
+  autoRouteKey?: string;
   readyAt?: number;
   state: JobState;
   agentId: string | null;
@@ -195,6 +196,7 @@ export class Store {
       merged_into: "TEXT",
       reply_origin: "TEXT",
       assistant_question: "TEXT",
+      auto_route_key: "TEXT",
       dispatch_after: "INTEGER",
       private_receipt: "INTEGER NOT NULL DEFAULT 0",
       retry_count: "INTEGER NOT NULL DEFAULT 0",
@@ -410,6 +412,7 @@ export class Store {
       row.media_kind === "merge_forward"
         ? { mediaKind: row.media_kind }
         : {}),
+      ...(typeof row.auto_route_key === "string" ? { autoRouteKey: row.auto_route_key } : {}),
       ...(typeof row.assistant_question === "string"
         ? { assistantQuestion: row.assistant_question }
         : {}),
@@ -749,13 +752,11 @@ export class Store {
         this.hasPendingSuccessor(job)
       )
         return;
-      if (options) {
-        this.saveChoices(job, "", options);
-        if (questionId)
-          this.db
-            .prepare("UPDATE inbox SET assistant_question=? WHERE message_id=?")
-            .run(questionId, job.messageId);
-      }
+      if (options) this.saveChoices(job, "", options);
+      if (questionId)
+        this.db
+          .prepare("UPDATE inbox SET assistant_question=? WHERE message_id=?")
+          .run(questionId, job.messageId);
       for (const [index, text] of parts.entries()) {
         this.requestDelivery({
           id: `result:${job.messageId}:${index}`,
@@ -1058,6 +1059,7 @@ export class Store {
       LEFT JOIN tasks t ON t.route_id=i.route_id AND t.root=i.conversation
       WHERE i.route_id=? AND i.sender_id=? AND i.sender_type='user' AND i.state='completed' AND i.anchor IS NOT NULL
       AND (p.workspace_id IS NOT NULL OR t.workspace_id IS NOT NULL)
+      AND (p.dispatch IS NULL OR i.rowid>=(SELECT rowid FROM inbox WHERE message_id=p.dispatch))
       GROUP BY COALESCE(p.workspace_id,t.workspace_id) ORDER BY last DESC`)
       .all(route, owner)
       .map((r) => String(r.id));
@@ -1094,12 +1096,16 @@ export class Store {
   }
   assistantQuestions(job: Job, agent: string) {
     return this.db
-      .prepare(`SELECT message_id,text FROM inbox i
-      WHERE route_id=? AND conversation=? AND sender_id=? AND sender_type='user'
-      AND agent_id=? AND state='completed' AND media_kind IS NULL AND length(text)<=1000
-      AND rowid<(SELECT rowid FROM inbox WHERE message_id=?)
-      AND NOT EXISTS(SELECT 1 FROM inbox part WHERE part.merged_into=i.message_id)
-      ORDER BY rowid DESC LIMIT 6`)
+      .prepare(`WITH eligible AS (
+        SELECT rowid AS seq,message_id,text,assistant_question FROM inbox i
+        WHERE route_id=? AND conversation=? AND sender_id=? AND sender_type='user'
+        AND agent_id=? AND state='completed' AND media_kind IS NULL AND length(text)<=1000
+        AND rowid<(SELECT rowid FROM inbox WHERE message_id=?)
+        AND NOT EXISTS(SELECT 1 FROM inbox part WHERE part.merged_into=i.message_id)
+      ), recent AS (SELECT * FROM eligible ORDER BY seq DESC LIMIT 6)
+      SELECT message_id,text FROM eligible WHERE message_id IN (SELECT message_id FROM recent)
+        OR message_id=(SELECT assistant_question FROM recent WHERE assistant_question IS NOT NULL ORDER BY seq DESC LIMIT 1)
+      ORDER BY seq DESC`)
       .all(job.routeId, job.conversation, job.senderId, agent, job.messageId)
       .map((r) => ({ id: String(r.message_id), text: String(r.text) }));
   }
@@ -1111,6 +1117,7 @@ export class Store {
       LEFT JOIN outbox o ON o.id='result:'||i.message_id||':0' AND o.route_id=p.route_id AND o.conversation=p.root
         AND i.state='completed' AND o.state='sent' AND o.reply_to=i.message_id
       WHERE p.route_id=? AND p.owner=? AND p.origin IS NULL AND i.sender_type='user' AND i.sender_id=p.owner
+      AND i.rowid>=(SELECT rowid FROM inbox WHERE message_id=p.dispatch)
       AND i.state NOT IN ('superseded','routed') ORDER BY i.rowid DESC LIMIT 30`)
       .all(route, owner) as Array<{
       workspace: string;
@@ -1131,6 +1138,81 @@ export class Store {
       this.saveChoices(job, scope, options);
       this.notify(job, "directory:" + policy, text);
       this.setJob(job.messageId, "routed", null, null);
+    });
+  }
+  // Move only the current turn. Keep the Feishu message, thread and progress
+  // card intact, so a crash cannot duplicate the request or publish a proposal.
+  handoff(job: Job, target: WorkspaceOption, questionId?: string) {
+    this.transaction(() => {
+      if (!job.agentId || !job.anchor || this.hasPendingSuccessor(job)) return;
+      const current = this.getJob(job.messageId);
+      if (
+        !current ||
+        !["running", "permission"].includes(current.state) ||
+        current.agentId !== job.agentId ||
+        current.anchor !== job.anchor
+      )
+        return;
+      const assistant = this.assistant(job.agentId);
+      if (
+        assistant?.route !== job.routeId ||
+        assistant.owner !== job.senderId ||
+        job.senderType !== "user" ||
+        this.session(job.routeId, job.conversation) !== job.agentId ||
+        this.workspacePin(job.routeId, job.conversation)
+      )
+        throw new Error("invalid_assistant_handoff");
+      this.db
+        .prepare("UPDATE conversations SET agent_id=NULL WHERE route_id=? AND key=? AND agent_id=?")
+        .run(job.routeId, job.conversation, job.agentId);
+      this.db
+        .prepare("INSERT INTO workspace_pins VALUES(?,?,?,?,?,NULL,?,?)")
+        .run(
+          job.routeId,
+          job.conversation,
+          job.senderId,
+          target.projectId,
+          target.workspaceId,
+          job.messageId,
+          job.messageId,
+        );
+      this.db
+        .prepare(`UPDATE inbox SET state='queued',agent_id=NULL,anchor=NULL,error=NULL,
+        dispatch_after=NULL,retry_count=0,assistant_question=?,auto_route_key=? WHERE message_id=?`)
+        .run(questionId ?? null, target.key, job.messageId);
+      this.db
+        .prepare(`UPDATE task_feedback SET progress_since=NULL,progress_workspace=NULL,progress_activity=NULL,
+        progress_detail=NULL,last_seq=NULL,issue=NULL,issue_at=NULL,active_at=NULL WHERE message_id=?`)
+        .run(job.messageId);
+      this.saveChoices(job, "");
+    });
+  }
+  // Before the first worker binding there is no external submission. Leave
+  // the assistant available for a correction, without replaying the failed turn.
+  cancelHandoff(job: Job, code: string) {
+    return this.transaction(() => {
+      const assistant = this.db
+        .prepare("SELECT agent_id FROM private_assistants WHERE route_id=? AND owner=?")
+        .get(job.routeId, job.senderId);
+      if (
+        !assistant ||
+        this.session(job.routeId, job.conversation) ||
+        this.getJob(job.messageId)?.state !== "queued" ||
+        !this.db
+          .prepare(
+            "DELETE FROM workspace_pins WHERE route_id=? AND root=? AND dispatch=? AND owner=? AND origin IS NULL",
+          )
+          .run(job.routeId, job.conversation, job.messageId, job.senderId).changes
+      )
+        return false;
+      this.bind(job.routeId, job.conversation, String(assistant.agent_id));
+      this.setJob(job.messageId, "failed", null, null, code);
+      this.notify(
+        job,
+        "destination_unavailable",
+        "暂时无法连接到对应的工作区，这次请求没有提交。请稍后重试或补充任务名称。",
+      );
+      return true;
     });
   }
   pinWorkspace(job: Job, scope: string, pin: WorkspacePin, task?: TaskTarget) {

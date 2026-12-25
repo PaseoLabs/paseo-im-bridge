@@ -21,6 +21,8 @@ import { interruption, interruptionLabels, preflightInterruption } from "./recov
 import { publicProgressPrefix } from "./progress.js";
 import { allowsFeedback } from "./feedback.js";
 import {
+  automaticRouting,
+  choiceKey,
   permitted,
   routeWorkspace,
   routingPolicy,
@@ -431,7 +433,7 @@ export class Worker {
           choice?.text ?? result.text,
           route.chatType === "group" ? 24_000 : 8000,
         );
-        if (!parts.length) {
+        if (!parts.length && !choice?.handoff) {
           this.fail(job, "empty_final_response");
           return;
         }
@@ -442,6 +444,10 @@ export class Worker {
           (assistant.route !== job.routeId || assistant.workspace !== actor.workspaceId)
         )
           throw new DestinationUnavailableError("agent_not_authorized");
+        if (choice?.handoff) {
+          this.store.handoff(job, choice.handoff, choice.questionId);
+          return;
+        }
         this.store.complete(job, parts, actor, choice?.options, choice?.questionId);
       } else if (result.state === "permission") {
         this.store.setJob(job.messageId, "permission", job.agentId, job.anchor);
@@ -524,7 +530,7 @@ export class Worker {
       job.senderType === "user" &&
       inputs.length === 1 &&
       !job.mediaKind &&
-      workspaceIntent(job.text);
+      workspaceIntent(job.text, route);
     if (
       intent &&
       (atRoot ||
@@ -539,7 +545,8 @@ export class Worker {
       task = this.store.task(route.id, job.conversation);
     }
     if (!this.pinAllowed(route, job)) {
-      this.fail(job, "workspace_access_revoked");
+      if (job.autoRouteKey) this.unavailable(job, "workspace_access_revoked");
+      else this.fail(job, "workspace_access_revoked");
       return;
     }
     const unboundReply = !pin && !task && !known && (review || !atRoot);
@@ -553,7 +560,28 @@ export class Worker {
     try {
       let target: TaskTarget | undefined;
       let promptText = batchText(inputs);
-      if (pin && pin.dispatch === job.messageId && pin.request !== job.messageId) {
+      if (job.autoRouteKey) {
+        if (
+          !automaticRouting(route) ||
+          route.agent?.kind !== "existing" ||
+          !pin ||
+          pin.dispatch !== job.messageId
+        )
+          throw new DestinationUnavailableError("agent_not_authorized");
+        const workspace = (await this.catalog(route)).find(
+          (w) => w.id === pin.workspaceId && w.projectId === pin.projectId,
+        );
+        if (!workspace || choiceKey(routingPolicy(route), workspace) !== job.autoRouteKey)
+          throw new DestinationUnavailableError("agent_unavailable");
+        const request = assistantRequest(
+          this.store,
+          job,
+          job.assistantQuestion,
+          route.agent.agentId,
+        );
+        if (!request) throw new DestinationUnavailableError("agent_not_authorized");
+        promptText = request;
+      } else if (pin && pin.dispatch === job.messageId && pin.request !== job.messageId) {
         const original = this.store.getJob(pin.request);
         if (
           !original ||
@@ -675,6 +703,7 @@ export class Worker {
           await this.catalog(route),
           job,
           this.store,
+          route,
         );
       }
       const anchor = await this.agents.anchor(agentId, job.messageId);
@@ -791,7 +820,13 @@ export class Worker {
       } else {
         const reason = preflightInterruption(error);
         if (reason) this.store.deferDispatch(job, reason);
-        else if (route.assistant && !pin && !(error instanceof TurnAccessChanged)) {
+        else if (
+          job.autoRouteKey &&
+          !this.store.session(route.id, job.conversation) &&
+          !(error instanceof TurnAccessChanged)
+        ) {
+          this.unavailable(job, "workspace_unavailable");
+        } else if (route.assistant && !pin && !(error instanceof TurnAccessChanged)) {
           this.fail(job, "assistant_unavailable");
           this.store.notify(
             job,
@@ -1098,6 +1133,7 @@ export class Worker {
     for (const result of results) if (result.status === "rejected") throw result.reason;
   }
   private unavailable(job: Job, code: string): void {
+    if (job.autoRouteKey && this.store.cancelHandoff(job, code)) return;
     const agentId = job.agentId ?? this.store.session(job.routeId, job.conversation) ?? null;
     this.store.setJob(job.messageId, "failed", agentId, job.anchor, code);
     if (this.store.task(job.routeId, job.conversation)) {
