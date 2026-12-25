@@ -448,7 +448,14 @@ export class Worker {
           this.store.handoff(job, choice.handoff, choice.questionId);
           return;
         }
-        this.store.complete(job, parts, actor, choice?.options, choice?.questionId);
+        this.store.complete(
+          job,
+          parts,
+          actor,
+          choice?.options,
+          choice?.questionId,
+          choice?.buttons,
+        );
       } else if (result.state === "permission") {
         this.store.setJob(job.messageId, "permission", job.agentId, job.anchor);
         this.store.notify(
@@ -935,17 +942,37 @@ export class Worker {
             else if (this.config.hideProgressDetails || route.tasks?.progress === false)
               delivery.text = delivery.text.split("\n", 1)[0]!;
           }
+          const picker = delivery.id === "result:" + delivery.replyTo + ":pick";
+          if (picker) {
+            const request = this.store.getJob(delivery.replyTo);
+            const options = request && this.store.cardOptions(request);
+            if (
+              !automaticRouting(route) ||
+              !options?.length ||
+              !options.every((w) => w.label && permitted(route, w.projectId))
+            ) {
+              this.store.retireOutput(delivery);
+              return;
+            }
+            delivery.choiceLabels = options.map((w) => w.label!);
+          }
           if (
-            delivery.id === "result:" + delivery.replyTo + ":0" &&
+            (picker || delivery.id === "result:" + delivery.replyTo + ":0") &&
             (!delivery.resultFormat || delivery.resultFormat === "interactive")
           ) {
-            const progress = this.store.delivery("progress:live:" + delivery.replyTo);
+            const progress =
+              this.store.delivery("progress:live:" + delivery.replyTo) ??
+              (!picker && this.store.getJob(delivery.replyTo)?.autoRouteKey
+                ? this.store.delivery("result:" + delivery.replyTo + ":pick")
+                : undefined);
             if (
               progress?.state === "sent" &&
               progress.messageId &&
               progress.messageId !== delivery.replyTo &&
               progress.conversation === delivery.conversation &&
-              progress.source.kind === "bridge" &&
+              (progress.source.kind === "bridge" ||
+                (progress.id === "result:" + delivery.replyTo + ":pick" &&
+                  !progress.resultFormat)) &&
               progress.routeId === delivery.routeId &&
               progress.replyTo === delivery.replyTo
             ) {

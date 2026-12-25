@@ -6,7 +6,9 @@ import { join } from "node:path";
 import { config } from "./helpers.js";
 import { configSchema } from "../server/config.js";
 import { Paseo } from "../server/paseo.js";
-import { Store } from "../server/store.js";
+import { TaskFeedback } from "../server/feedback.js";
+import { handleChoice } from "../server/choice-card.js";
+import { Store, type Delivery } from "../server/store.js";
 import { Worker } from "../server/worker.js";
 import { assistantHome } from "../server/assistant.js";
 import { workspaceIntent, shortId, confirmation } from "../server/workspaces.js";
@@ -73,6 +75,7 @@ function fixture(t: TestContext, groups = false, assistant?: "managed" | "existi
   ];
   const sends: { agent: string; text: string }[] = [];
   const replies: string[] = [];
+  const deliveries: Delivery[] = [];
   let created = 0;
   const response = { text: "finished" };
   const client = {
@@ -125,8 +128,9 @@ function fixture(t: TestContext, groups = false, assistant?: "managed" | "existi
       port,
       {
         send: async (_r, d) => {
+          deliveries.push(d);
           replies.push(d.text);
-          return "out-" + d.id;
+          return d.progressCardId ?? "out-" + d.id;
         },
       },
       () => {},
@@ -161,6 +165,7 @@ function fixture(t: TestContext, groups = false, assistant?: "managed" | "existi
     entries,
     sends,
     replies,
+    deliveries,
     agents,
     worker,
     message,
@@ -881,4 +886,128 @@ test("a recent clarification keeps the original question in scope beyond the las
   assert.ok(f.sends.at(-1)?.text.includes(shortId("root")));
   assert.equal(f.db.getJob("last")?.state, "queued");
   assert.equal(f.db.workspacePin("im", "root")?.workspaceId, "b");
+});
+
+function clickEvent(request = "root", index = 1) {
+  return {
+    app_id: "cli_0123456789abcdef",
+    tenant_key: "tenant-a",
+    operator: { open_id: "ou_one", tenant_key: "tenant-a" },
+    context: { open_chat_id: "oc_a", open_message_id: "out-result:" + request + ":pick" },
+    action: { tag: "button", value: { action: "im_bridge.choose", request, index } },
+  };
+}
+
+test("one button resumes the original question once after restart and replaces the picker with the final answer", async (t) => {
+  const f = automatic(t);
+  await f.message("q", "迁移有哪些注意事项");
+  f.response.text = JSON.stringify({
+    propose: [shortId("a"), shortId("b")],
+    question: shortId("q"),
+  });
+  await f.message("ask", "核实一下", "q");
+  assert.deepEqual(f.deliveries.at(-1)?.choiceLabels, [
+    "control · Redis metrics",
+    "control · Redis memory",
+  ]);
+  f.restart();
+  const click = clickEvent("ask");
+  assert.equal(handleChoice(f.cfg, f.db, click).toast.type, "success");
+  assert.equal(handleChoice(f.cfg, f.db, clickEvent("ask", 0)).toast.type, "info");
+  assert.equal(f.db.workspacePin("im", "q")?.workspaceId, "b");
+  assert.equal(
+    f.db.pendingFeedback().find((item) => item.id === "ask")?.card,
+    click.context.open_message_id,
+  );
+  f.response.text = "核实结果";
+  const w = f.worker();
+  await w.tick();
+  await w.tick();
+  assert.equal(f.sends.length, 3);
+  assert.match(f.sends.at(-1)!.text, /迁移有哪些注意事项[\s\S]*核实一下/);
+  assert.equal(f.replies.at(-1), "核实结果");
+  assert.equal(f.deliveries.at(-1)?.progressCardId, click.context.open_message_id);
+  assert.equal(handleChoice(f.cfg, f.db, click).toast.type, "info");
+});
+
+test("card selection is bound to the app, tenant, owner, chat, actual delivery, latest request and expiry", async (t) => {
+  const f = automatic(t);
+  f.response.text = JSON.stringify({ propose: [shortId("a"), shortId("b")] });
+  await f.message("root", "核实");
+  const event = clickEvent();
+  for (const input of [
+    { ...event, app_id: "wrong" },
+    { ...event, tenant_key: "wrong" },
+    { ...event, operator: { open_id: "ou_two" } },
+    { ...event, operator: { ...event.operator, tenant_key: "wrong" } },
+    { ...event, context: { ...event.context, open_chat_id: "oc_wrong" } },
+    { ...event, context: { ...event.context, open_message_id: "other" } },
+    clickEvent("root", 2),
+    clickEvent("root", -1),
+    clickEvent("other"),
+    { ...event, action: { ...event.action, value: { ...event.action.value, workspaceId: "c" } } },
+  ])
+    assert.equal(handleChoice(f.cfg, f.db, input).toast.type, "info");
+  const now = Date.now();
+  t.mock.method(Date, "now", () => now + 610000);
+  assert.equal(handleChoice(f.cfg, f.db, event).toast.type, "info");
+  t.mock.restoreAll();
+  f.accept("next", "改个问题", "root");
+  assert.equal(handleChoice(f.cfg, f.db, event).toast.type, "info");
+  assert.equal(f.db.workspacePin("im", "root"), undefined);
+});
+
+test("a selection cannot bypass revoked or renamed workspaces", async (t) => {
+  const f = automatic(t);
+  f.response.text = JSON.stringify({ propose: [shortId("a"), shortId("b")] });
+  await f.message("root", "检查 Redis");
+  f.policy.projectIds = ["q"];
+  assert.equal(handleChoice(f.cfg, f.db, clickEvent()).toast.type, "info");
+  f.policy.projectIds = ["p"];
+  f.entries[1]!.title = "unrelated";
+  assert.equal(handleChoice(f.cfg, f.db, clickEvent()).toast.type, "success");
+  await f.worker().tick();
+  assert.equal(f.db.getJob("root")?.state, "failed");
+  assert.equal(f.sends.length, 1);
+});
+
+test("the same progress card can show choices then the selected worker's result", async (t) => {
+  const f = automatic(t);
+  f.response.text = JSON.stringify({ propose: [shortId("a"), shortId("b")] });
+  f.accept("root", "查一下");
+  const w = f.worker();
+  await w.tick();
+  f.db.notify(f.db.getJob("root")!, "progress:live", "working");
+  await w.deliverTick();
+  await w.tick();
+  const card = "out-progress:live:root";
+  assert.equal(f.deliveries.at(-1)?.progressCardId, card);
+  const updates: string[] = [];
+  const feedback = new TaskFeedback(
+    f.cfg,
+    f.db,
+    {
+      react: async (_id, kind) => {
+        updates.push(kind);
+        return "r";
+      },
+      removeReaction: async () => {},
+      updateProgress: async (_id, text) => {
+        updates.push(text);
+      },
+    },
+    () => {},
+  );
+  await feedback.tick();
+  assert.deepEqual(updates, []);
+  const event = clickEvent();
+  event.context.open_message_id = card;
+  assert.equal(handleChoice(f.cfg, f.db, event).toast.type, "success");
+  f.response.text = "result";
+  await w.tick();
+  await w.tick();
+  await feedback.tick();
+  assert.equal(f.deliveries.at(-1)?.progressCardId, card);
+  assert.equal(f.db.delivery("result:root:0")?.state, "sent");
+  assert.deepEqual(updates, ["DONE"]);
 });

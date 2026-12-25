@@ -1101,3 +1101,87 @@ test("a private confirmation can start a separate task inside its original Feish
   item.chat_id = "other";
   await assert.rejects(transport.validateReply(route, "confirm", "confirm"), DeliveryError);
 });
+
+test("private choices are callback buttons on new replies and replacement cards, even with progress details", async (t) => {
+  const cfg = config("/unused");
+  const route = cfg.routes[0]!;
+  route.chatType = "p2p";
+  const transport = new Feishu(cfg, "unused", () => {}, emptyStore);
+  t.mock.method(transport, "validateReply", async () => {});
+  const contents: string[] = [];
+  t.mock.method(transport.client.im.v1.message, "reply", async ({ data }) => {
+    assert.equal(data.msg_type, "interactive");
+    contents.push(data.content);
+    return { code: 0, data: { message_id: "om_pick", chat_id: route.chatId } };
+  });
+  t.mock.method(transport.client.im.v1.message, "patch", async ({ data }) => {
+    contents.push(data.content);
+    return { code: 0 };
+  });
+  const picker = {
+    ...delivery,
+    id: "result:om_reply:pick",
+    choiceLabels: ["A · <at id=all>", "B · 迁移"],
+    progressSummary: { elapsedMs: 14000, details: "old" },
+  };
+  await transport.send(route, picker, "uuid");
+  await transport.send(route, { ...picker, progressCardId: "om_card" }, "uuid2");
+  assert.equal(contents.length, 2);
+  assert.equal(contents[0], contents[1]);
+  const card = JSON.parse(contents[0]!);
+  assert.equal(card.schema, "2.0");
+  assert.equal(card.config.update_multi, true);
+  const buttons = card.body.elements.filter((e: { tag: string }) => e.tag === "button");
+  assert.equal(buttons.length, 2);
+  assert.equal(buttons[0].text.tag, "plain_text");
+  assert.deepEqual(buttons[1].behaviors, [
+    { type: "callback", value: { action: "im_bridge.choose", request: "om_reply", index: 1 } },
+  ]);
+  assert.doesNotMatch(contents[0]!, /agent-a|workspace-agent|old/);
+});
+
+test("the installed WebSocket event dispatcher delivers flattened v2 card callbacks and returns the ACK", async (t) => {
+  const { localRequire } = await import("../server/sdk.js");
+  const sdk: typeof import("@larksuiteoapi/node-sdk") = localRequire("@larksuiteoapi/node-sdk");
+  const cfg = config("/unused");
+  const transport = new Feishu(cfg, "unused", () => {}, emptyStore);
+  t.mock.method(transport.client, "request", async () => ({ code: 0, bot: { open_id: "ou_bot" } }));
+  let dispatcher: import("@larksuiteoapi/node-sdk").EventDispatcher | undefined;
+  t.mock.method(
+    sdk.WSClient.prototype,
+    "start",
+    async function (this: { onReady: () => void }, { eventDispatcher }) {
+      dispatcher = eventDispatcher;
+      this.onReady();
+    },
+  );
+  const header = {
+    app_id: cfg.feishu.appId,
+    tenant_key: cfg.feishu.tenantKey,
+    event_type: "card.action.trigger",
+  };
+  const event = {
+    operator: { open_id: "ou_person" },
+    context: { open_chat_id: "oc_a", open_message_id: "om_card" },
+    action: { tag: "button", value: { action: "im_bridge.choose", request: "om_reply", index: 1 } },
+  };
+  const ack = { toast: { type: "success", content: "已选择" } };
+  let received: unknown;
+  await transport.start(
+    () => assert.fail("not an inbound chat message"),
+    undefined,
+    (input) => {
+      received = input;
+      return ack;
+    },
+  );
+  try {
+    assert.ok(dispatcher);
+    const result = await dispatcher.invoke({ schema: "2.0", header, event }, { needCheck: false });
+    assert.deepEqual(result, ack);
+    assert.equal(Reflect.get(received as object, "app_id"), cfg.feishu.appId);
+    assert.deepEqual(Reflect.get(received as object, "action"), event.action);
+  } finally {
+    transport.close();
+  }
+});

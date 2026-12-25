@@ -1,4 +1,5 @@
 import type { Config, Secrets } from "./config.js";
+import { handleChoice } from "./choice-card.js";
 import { memoryIntent } from "./assistant.js";
 import { workspaceIntent } from "./workspaces.js";
 import { allowedTaskSender } from "./config.js";
@@ -172,7 +173,15 @@ export async function startService(
       deliveries.add(delivery);
       updateFeedback();
     };
-    await messages.start((event) => {
+    const onChoice = (event: unknown) => {
+      const result = handleChoice(config, durable, event);
+      if (result.toast.type === "success") {
+        log("workspace_choice_accepted", {});
+        dispatchInput();
+      }
+      return result;
+    };
+    const onMessage = (event: unknown) => {
       const normalized = normalizeEvent(
         event,
         config,
@@ -266,7 +275,8 @@ export async function startService(
         dispatchInput();
         if (!stopping && (incoming.privateReceipt || task || route.tasks)) updateFeedback();
       }
-    }, signal);
+    };
+    await messages.start(onMessage, signal, onChoice);
     signal.throwIfAborted();
     context = {
       config,

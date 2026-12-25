@@ -12,6 +12,7 @@ export interface WorkspacePin {
   dispatch: string;
 }
 export interface WorkspaceOption {
+  label?: string;
   workspaceId: string;
   projectId: string;
   key: string;

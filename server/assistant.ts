@@ -220,7 +220,7 @@ export function assistantContext(
     role +
     "Use this fresh snapshot over older messages. Only listed workspaces are available. " +
     (automatic
-      ? "Answer ordinary conversation directly. For project questions needing evidence or work, choose the single best authorized workspace using the actual subject, aliases and follow-up context. Route only at the owner's request. One candidate delegates immediately. Never ask for confirmation, codes, or workspace selection. If the owner asks to proceed with a previously discussed task, route it now using the relevant original question handle. Only propose multiple candidates (up to three) if genuinely ambiguous. "
+      ? "Answer ordinary conversation directly. For project questions needing evidence or work, choose the single best authorized workspace using the actual subject, aliases and follow-up context. Route only at the owner's request. One candidate delegates immediately. Never ask for confirmation, codes, or workspace selection. If the owner asks to proceed with a previously discussed task, route it now using the relevant original question handle. If genuinely ambiguous, return two or three candidates in propose so the bridge can display buttons. Never ask the owner to type a selection. "
       : "For questions answer directly. For a text request or follow-up needing project execution, propose up to three likely workspaces. The bridge asks the owner for confirmation. ") +
     'For routing return only JSON like {"propose":["#01234567"]}. ' +
     'When the request refers to an earlier question, include its handle from questions (newest first), e.g. {"propose":["#01234567"],"question":"#abc12345"}. ' +
@@ -263,7 +263,13 @@ export async function proposal(
   store: Store,
   load: () => Promise<Workspace[]>,
 ): Promise<
-  | { text: string; options?: WorkspaceOption[]; questionId?: string; handoff?: WorkspaceOption }
+  | {
+      text: string;
+      options?: WorkspaceOption[];
+      questionId?: string;
+      handoff?: WorkspaceOption;
+      buttons?: WorkspaceOption[];
+    }
   | undefined
 > {
   const value = result.trim().replace(/^```(?:json)?\s*([\s\S]*?)\s*```$/i, "$1");
@@ -328,7 +334,11 @@ export async function proposal(
       );
       return "「" + [w.project, w.title, duplicate && w.branch].filter(Boolean).join(" · ") + "」";
     });
-    return { text: "你指的是" + names.join("还是") + "？", ...(questionId ? { questionId } : {}) };
+    return {
+      text: "你指的是" + names.join("还是") + "？",
+      buttons: options.map((option, i) => ({ ...option, label: names[i]!.slice(1, -1) })),
+      ...(questionId ? { questionId } : {}),
+    };
   }
   const lines = candidates.map(
     (w, i) =>

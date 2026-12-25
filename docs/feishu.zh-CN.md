@@ -51,7 +51,7 @@ paseo plugin logs im-bridge
 在 [飞书开发者后台](https://open.feishu.cn/app) 创建**企业自建应用**：
 
 1. 开启机器人能力，把应用可用范围限制到参与者；发布并由企业管理员批准。
-2. 事件订阅选择**长连接**，订阅 `im.message.receive_v1`。不需要公网回调或 webhook 签名服务。
+2. 事件订阅选择**长连接**，订阅 `im.message.receive_v1`。要使用[点选卡片](https://open.feishu.cn/document/feishu-cards/configuring-card-interactions)，在「回调配置」中也选择长连接，订阅「卡片回传交互」`card.action.trigger`。
 3. 开通以下最小运行权限：
    - `im:message:send_as_bot`：以应用机器人身份发送消息。
    - `im:message.group_at_msg:readonly`：接收人类 @ 机器人的群消息。
@@ -152,7 +152,7 @@ paseo plugin logs im-bridge
 
 首次普通私聊时，插件在 Paseo 中创建专属工作区和 Agent。重载后继续复用，空闲时不调用模型。已有专属 Agent 时，可改用 `"assistant": "existing"`，同时填写 `"agent": {"kind":"existing","agentId":"REPLACE"}`。原有会话历史会保留。请使用独立工作区，避免与其他用户或路由共用。
 
-在私聊主助手的 `workspaceRouting` 中设置 `"autoRoute": true`，可以直接说「帮我核实迁移注意事项」。主助手判断目标明确时，插件会将当前文字和必要时同话题内的一条原问题交给已授权工作区的专属 Agent。接着在原话题追问即可。目标有歧义时，补充任务名称或关键词。自动路由不会代你批准工具权限。
+在私聊主助手的 `workspaceRouting` 中设置 `"autoRoute": true`，可以直接说「帮我核实迁移注意事项」。主助手判断目标明确时，插件会将当前文字和必要时同话题内的一条原问题交给已授权工作区的专属 Agent。接着在原话题追问即可。目标有歧义时，在 10 分钟内点一下卡片上的任务即可。只有发起人能点选。也可以直接补充说明，原话题收到新消息后旧卡片失效。自动路由不会代你批准工具权限。
 
 默认保留手动确认。按提示在 10 分钟内回复「确认 1234abcd 1」，末位是候选序号。两种模式都可以用「继续 #编号」指定工作区。任务执行期间，单独发「助手，汇总一下最近的进展」可以直接询问主助手。
 

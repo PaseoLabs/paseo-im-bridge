@@ -144,6 +144,12 @@ export class TaskFeedback {
       this.store.finishFeedback(id);
       return;
     }
+    // A picker can replace an existing progress card. Leave it untouched
+    // until the owner chooses, sends another message or the choice expires.
+    if (item.state === "completed" && item.latest) {
+      const job = this.store.getJob(id);
+      if (job && this.store.cardOptions(job) && this.store.resultState(id) !== "uncertain") return;
+    }
     const state = status(this.store, item, this.connected());
     const { label, terminal } = state;
     const direct = target.chatType === "p2p";
@@ -156,7 +162,10 @@ export class TaskFeedback {
       ["queued", "dispatching", "running"].includes(item.state);
     let pending = ["queued", "sending"].includes(item.cardState ?? "");
     // An answer can own this card even when a later part fails or a follow-up arrives.
-    const first = card && this.store.delivery("result:" + id + ":0");
+    const first =
+      card &&
+      (this.store.delivery("result:" + id + ":0") ??
+        (item.state === "completed" ? this.store.delivery("result:" + id + ":pick") : undefined));
     const mayHaveEdited = first && (direct || first.resultFormat === "interactive");
     const answering =
       first &&

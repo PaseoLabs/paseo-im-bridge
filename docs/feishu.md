@@ -13,7 +13,7 @@ Choose the service domain where your organization registered the app.
 | [Feishu](https://open.feishu.cn/app) | `feishu` (default) |
 | [Lark](https://open.larksuite.com/app) | `lark` |
 
-Create an internal app, enable the bot, and limit its availability to your intended users. Select a long connection for event delivery and subscribe to `im.message.receive_v1`. Enable the scopes for the features you use. Publish your changes and get administrator approval.
+Create an internal app, enable the bot, and limit its availability to your intended users. Select a long connection for event delivery and subscribe to `im.message.receive_v1`. For [interactive choices](https://open.feishu.cn/document/feishu-cards/configuring-card-interactions), also select a long connection under **Callbacks** and subscribe to `card.action.trigger`. Enable the scopes for the features you use. Publish your changes and get administrator approval.
 
 | Capability | App scope |
 | --- | --- |
@@ -120,7 +120,7 @@ Enable this optional feature on a single-owner private route with no other bots 
 
 The first ordinary message creates a dedicated Paseo workspace and agent. Reloads reuse them. Idle time requires no model calls. To select a dedicated agent yourself, use `"assistant": "existing"` and add `"agent": {"kind":"existing","agentId":"REPLACE"}`. Its existing history stays available. Use a separate workspace and never share that agent with another route or person.
 
-Set `"autoRoute": true` inside the private assistant’s `workspaceRouting` to delegate a clear request without a confirmation code. The selected workspace’s dedicated agent receives the current text and, when needed, one earlier question from the same thread. Follow-ups in that thread stay with the agent. If the destination is ambiguous, reply with a task name or keyword. Tool approvals remain separate.
+Set `"autoRoute": true` inside the private assistant’s `workspaceRouting` to delegate a clear request without a confirmation code. The selected workspace’s dedicated agent receives the current text and, when needed, one earlier question from the same thread. Follow-ups in that thread stay with the agent. If the destination is ambiguous, tap a task on the card within ten minutes. Only the sender can choose. A newer message in that thread invalidates the card. You can also clarify in a reply. Tool approvals remain separate.
 
 By default, reply with the displayed code and choice, for example `/confirm 1234abcd 1`, within ten minutes. Both modes support `/resume #12345678` to target a workspace. Send `/assistant summarize the latest results` as a new message to reach the assistant while a task is running.
 

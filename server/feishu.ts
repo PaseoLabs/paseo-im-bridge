@@ -3,6 +3,7 @@ import { Readable } from "node:stream";
 import { basename } from "node:path";
 
 import type * as Lark from "@larksuiteoapi/node-sdk";
+import { choiceCard } from "./choice-card.js";
 import { localRequire } from "./sdk.js";
 import { allowedTaskSender, type Config, type Route } from "./config.js";
 import type { Delivery, Job, Store } from "./store.js";
@@ -95,7 +96,13 @@ function resultMessage(
     (route.chatType === "group" && !delivery.progressCardId ? "post" : "interactive");
   if (format === "text") return { msg_type: format, content: reviewContent(delivery.text, []) };
   if (format === "interactive")
-    return { msg_type: format, content: messageContent(delivery.text, [], source, true) };
+    return {
+      msg_type: format,
+      content:
+        delivery.choiceLabels && delivery.replyTo
+          ? choiceCard(delivery.replyTo, delivery.choiceLabels)
+          : messageContent(delivery.text, [], source, true),
+    };
   // Feishu requires md in its own paragraph. A literal at-tag must never notify a member.
   const tag = /<\s*at\b/i.test(delivery.text) ? "text" : "md";
   return {
@@ -311,7 +318,11 @@ export class Feishu implements MessagePort {
       httpInstance: this.http as unknown as Lark.HttpInstance,
     });
   }
-  async start(accept: (event: unknown) => void, signal?: AbortSignal): Promise<void> {
+  async start(
+    accept: (event: unknown) => void,
+    signal?: AbortSignal,
+    onChoice?: (event: unknown) => unknown,
+  ): Promise<void> {
     const identity = await this.client.request<{ code?: number; bot?: { open_id?: string } }>({
       method: "GET",
       url: "/open-apis/bot/v3/info",
@@ -361,6 +372,15 @@ export class Feishu implements MessagePort {
         onReconnected: () => this.log("feishu_connected", {}),
       });
       const eventDispatcher = new lark.EventDispatcher({ logger }).register({
+        "card.action.trigger": (event: unknown) => {
+          if (this.stopped || !onChoice) return;
+          try {
+            return onChoice(event);
+          } catch {
+            this.log("feishu_choice_failed", {});
+            return { toast: { type: "error", content: "暂时无法处理，请稍后重试。" } };
+          }
+        },
         "im.message.receive_v1": (event) => {
           if (this.stopped) throw new Error("bridge_stopping");
           // Exceptions must reach the SDK: an intake failure must not receive a successful ACK.
@@ -843,7 +863,7 @@ export class Feishu implements MessagePort {
           !this.config.hideProgressDetails &&
           route.tasks?.progress !== false &&
           delivery.progressSummary;
-        if (summary) {
+        if (summary && !delivery.choiceLabels) {
           const folded = messageContent(delivery.text, [], delivery.source, true, summary);
           if (Buffer.byteLength(folded) < 28_000) {
             try {

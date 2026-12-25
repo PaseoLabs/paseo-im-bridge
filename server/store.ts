@@ -56,6 +56,7 @@ export interface Delivery {
   proactiveEpoch?: number;
   resultFormat?: "interactive" | "post" | "text";
   progressCardId?: string;
+  choiceLabels?: string[];
   progressSummary?: { elapsedMs: number; details: string };
   writeUnconfirmed?: true;
   error?: string;
@@ -745,6 +746,7 @@ export class Store {
     agent: AgentIdentity,
     options?: WorkspaceOption[],
     questionId?: string,
+    buttons?: WorkspaceOption[],
   ): void {
     this.transaction(() => {
       if (
@@ -752,6 +754,7 @@ export class Store {
         this.hasPendingSuccessor(job)
       )
         return;
+      if (buttons) this.saveChoices(job, "card:" + job.conversation, buttons);
       if (options) this.saveChoices(job, "", options);
       if (questionId)
         this.db
@@ -759,7 +762,7 @@ export class Store {
           .run(questionId, job.messageId);
       for (const [index, text] of parts.entries()) {
         this.requestDelivery({
-          id: `result:${job.messageId}:${index}`,
+          id: `result:${job.messageId}:${buttons ? "pick" : index}`,
           routeId: job.routeId,
           conversation: job.conversation,
           replyTo: job.messageId,
@@ -1076,6 +1079,10 @@ export class Store {
       options: JSON.parse(String(row.options)) as WorkspaceOption[],
     };
   }
+  cardOptions(job: Job) {
+    const saved = this.workspaceChoices(job, "card:" + job.conversation);
+    return saved?.request === job.messageId ? saved.options : undefined;
+  }
   private saveChoices(job: Job, scope: string, options?: WorkspaceOption[]) {
     this.db
       .prepare(
@@ -1142,13 +1149,36 @@ export class Store {
   }
   // Move only the current turn. Keep the Feishu message, thread and progress
   // card intact, so a crash cannot duplicate the request or publish a proposal.
-  handoff(job: Job, target: WorkspaceOption, questionId?: string) {
-    this.transaction(() => {
+  handoff(job: Job, target: WorkspaceOption, questionId?: string, cardId?: string) {
+    return this.transaction(() => {
       if (!job.agentId || !job.anchor || this.hasPendingSuccessor(job)) return;
       const current = this.getJob(job.messageId);
+      if (cardId !== undefined) {
+        const receipt = this.delivery("result:" + job.messageId + ":pick");
+        if (
+          !cardId ||
+          receipt?.state !== "sent" ||
+          receipt.messageId !== cardId ||
+          receipt.routeId !== job.routeId ||
+          receipt.conversation !== job.conversation ||
+          receipt.replyTo !== job.messageId ||
+          receipt.source.kind !== "agent" ||
+          receipt.source.agent.agentId !== job.agentId ||
+          this.outputFence(job.routeId, job.conversation, job.messageId, job.agentId) ||
+          !this.cardOptions(job)?.some(
+            (w) =>
+              w.workspaceId === target.workspaceId &&
+              w.projectId === target.projectId &&
+              w.key === target.key,
+          )
+        )
+          return;
+      }
       if (
         !current ||
-        !["running", "permission"].includes(current.state) ||
+        !(cardId
+          ? current.state === "completed"
+          : ["running", "permission"].includes(current.state)) ||
         current.agentId !== job.agentId ||
         current.anchor !== job.anchor
       )
@@ -1184,7 +1214,14 @@ export class Store {
         .prepare(`UPDATE task_feedback SET progress_since=NULL,progress_workspace=NULL,progress_activity=NULL,
         progress_detail=NULL,last_seq=NULL,issue=NULL,issue_at=NULL,active_at=NULL WHERE message_id=?`)
         .run(job.messageId);
+      if (cardId) {
+        this.saveChoices(job, "card:" + job.conversation);
+        this.db
+          .prepare("INSERT OR IGNORE INTO task_feedback(message_id) VALUES (?)")
+          .run(job.messageId);
+      }
       this.saveChoices(job, "");
+      return true;
     });
   }
   // Before the first worker binding there is no external submission. Leave
@@ -1273,8 +1310,12 @@ export class Store {
       FROM task_feedback f JOIN inbox i ON i.message_id=f.message_id
       LEFT JOIN tasks t ON t.route_id=i.route_id AND t.root=i.conversation
       LEFT JOIN workspace_pins pin ON pin.route_id=i.route_id AND pin.root=i.conversation
-      LEFT JOIN outbox p ON p.id='progress:live:'||i.message_id AND p.route_id=i.route_id
-        AND p.conversation=i.conversation AND p.reply_to=i.message_id AND json_extract(p.source,'$.kind')='bridge'
+      LEFT JOIN outbox p ON p.id=CASE WHEN i.auto_route_key IS NOT NULL AND EXISTS(
+        SELECT 1 FROM outbox card WHERE card.id='result:'||i.message_id||':pick'
+        AND card.state='sent' AND card.result_format IS NULL) THEN 'result:'||i.message_id||':pick'
+        ELSE 'progress:live:'||i.message_id END AND p.route_id=i.route_id
+        AND p.conversation=i.conversation AND p.reply_to=i.message_id
+        AND (json_extract(p.source,'$.kind')='bridge' OR p.id='result:'||i.message_id||':pick')
       ORDER BY f.rowid`)
       .all() as Array<{
       id: string;
@@ -1318,6 +1359,7 @@ export class Store {
     if (rows.some((r) => r.state === "superseded")) return "obsolete";
     if (!rows.length) return "uncertain";
     if (rows.some((r) => r.state !== "sent" || !r.message_id)) return "pending";
+    if (rows.length === 1 && rows[0]?.id === "result:" + id + ":pick") return "obsolete";
     return rows.some((r) => String(r.id).startsWith("result:")) ? "sent" : "stopped";
   }
   matchProgress(
@@ -1387,9 +1429,9 @@ export class Store {
   }
   closeProgress(id: string, card: string): void {
     this.db
-      .prepare(`UPDATE outbox SET error='progress_card_closed' WHERE id=? AND state='sent'
+      .prepare(`UPDATE outbox SET error='progress_card_closed' WHERE id IN (?,?) AND state='sent'
       AND message_id=? AND reply_to=?`)
-      .run("progress:live:" + id, card, id);
+      .run("progress:live:" + id, "result:" + id + ":pick", card, id);
   }
   patchRetry(id: string, state: string, attempts: number, terminal = false): void {
     // Only a terminal edit needs durable exponential backoff. Live frames replace each other.
@@ -1483,7 +1525,7 @@ export class Store {
       }
       if (threadId)
         this.rememberThread(delivery.routeId, threadId, delivery.conversation ?? messageId);
-      if (delivery.source.kind === "agent") {
+      if (delivery.source.kind === "agent" && id !== "result:" + delivery.replyTo + ":pick") {
         this.bind(
           delivery.routeId,
           delivery.conversation ?? messageId,
