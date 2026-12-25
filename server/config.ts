@@ -38,6 +38,7 @@ const routeSchema = z
         z
           .object({
             autoRoute: z.boolean().optional(),
+            historyRoutes: z.array(id).max(16).optional(),
             projectIds: z.union([z.literal("all"), z.array(id).min(1)]),
             projectAliases: z
               .record(
@@ -201,6 +202,28 @@ export const configSchema = z
           });
       }
       if (route.workspaceRouting) {
+        const policy = route.workspaceRouting;
+        if (
+          policy !== true &&
+          policy.historyRoutes?.length &&
+          (!policy.autoRoute ||
+            policy.historyRoutes.some(
+              (sourceId) =>
+                !config.routes.some(
+                  (source) =>
+                    source.id === sourceId &&
+                    source.chatType === "group" &&
+                    source.tasks &&
+                    source.userIds.includes(route.userIds[0]!),
+                ),
+            ))
+        )
+          ctx.addIssue({
+            code: "custom",
+            message:
+              "Answer history needs automatic private routing and task groups that authorize the same owner",
+            path: ["routes", route.id, "workspaceRouting", "historyRoutes"],
+          });
         const valid =
           route.workspaceRouting === true
             ? route.chatType === "group" && !!route.tasks

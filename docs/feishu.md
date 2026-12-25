@@ -122,6 +122,10 @@ The first ordinary message creates a dedicated Paseo workspace and agent. Reload
 
 Set `"autoRoute": true` inside the private assistant’s `workspaceRouting` to delegate a clear request without a confirmation code. The selected workspace’s dedicated agent receives the current text and, when needed, one earlier question from the same thread. Follow-ups in that thread stay with the agent. If the destination is ambiguous, tap a task on the card within ten minutes. Only the sender can choose. A newer message in that thread invalidates the card. You can also clarify in a reply. Tool approvals remain separate.
 
+With automatic routing, start a new question with a familiar workspace title to reach its private agent directly. The title must identify one workspace you’ve used in private or have eligible answers in.
+
+To include past answers, add `"historyRoutes": ["team-review"]` to the same policy, using your task group’s route ID. This is off by default. The private agent can receive up to four relevant excerpts from answers to your own text questions in that project and workspace. Both routes must authorize you. Only single-message answers with a delivery receipt qualify. Removing the setting stops new excerpts. Prior prompts remain in the agent’s history.
+
 By default, reply with the displayed code and choice, for example `/confirm 1234abcd 1`, within ten minutes. Both modes support `/resume #12345678` to target a workspace. Send `/assistant summarize the latest results` as a new message to reach the assistant while a task is running.
 
 | Command | Saved information |

@@ -1011,3 +1011,133 @@ test("the same progress card can show choices then the selected worker's result"
   assert.equal(f.db.delivery("result:root:0")?.state, "sent");
   assert.deepEqual(updates, ["DONE"]);
 });
+
+function recallFixture(t: TestContext) {
+  const f = automatic(t);
+  f.entries[1]!.title = "星河迁移会话";
+  const source = configSchema.parse({ ...config("/tmp/test"), routes: [{ ...group, id: "team" }] })
+    .routes[0]!;
+  f.cfg.routes.push(source);
+  f.policy.historyRoutes = ["team"];
+  const add = (
+    messageId: string,
+    senderId: string,
+    answer: string,
+    sent = true,
+    workspaceId = "b",
+  ) => {
+    const input = {
+      messageId,
+      routeId: "team",
+      conversation: "thread",
+      senderId,
+      senderType: "user" as const,
+      text: "迁移回切注意事项",
+    };
+    f.db.accept(input, true, messageId === "thread");
+    if (messageId === "thread") {
+      f.db.chooseProject(f.db.getJob(messageId)!, { project, pr: null });
+      f.db.recordWorkspace(f.db.getJob(messageId)!, {
+        agentId: "group-agent",
+        workspaceId: "b",
+        workspaceName: "old",
+        serverId: "server-a",
+        agentName: "original",
+      });
+    }
+    f.db.setJob(messageId, "running", "group-agent", "anchor");
+    f.db.complete(f.db.getJob(messageId)!, [answer], {
+      agentId: "group-agent",
+      workspaceId,
+      workspaceName: "old",
+      serverId: "server-a",
+      agentName: "original",
+    });
+    if (sent) f.db.sent("result:" + messageId + ":0", "out-" + messageId);
+    else f.db.deliveryFailed("result:" + messageId + ":0", "unknown", "missing_ack");
+  };
+  add("thread", "ou_two", "OTHER_USER");
+  add("own", "ou_one", "MIGRATION_FACT 开放写入后先回补，验证一致再回切。");
+  add("wrong", "ou_one", "WRONG_WORKSPACE", true, "a");
+  add("failed", "ou_one", "UNCONFIRMED", false);
+  return f;
+}
+
+test("a named private question uses one workspace turn with only the sender's acknowledged answers", async (t) => {
+  const f = recallFixture(t);
+  await f.message("m", "星河迁移有哪些注意事项？");
+  assert.equal(f.sends.length, 1);
+  const worker = f.sends[0]!;
+  assert.equal(f.agents.get(worker.agent)?.workspaceId, "b");
+  assert.match(worker.text, /MIGRATION_FACT/);
+  assert.doesNotMatch(worker.text, /OTHER_USER|WRONG_WORKSPACE|UNCONFIRMED|propose|group-agent/);
+  assert.deepEqual(f.replies, ["finished"]);
+  f.restart();
+  await f.message("follow", "如果不支持增量呢？", "m");
+  assert.equal(f.sends[1]!.agent, worker.agent);
+  assert.doesNotMatch(f.sends[1]!.text, /propose/);
+  await f.message("new", "助手，汇总最近的进展");
+  assert.notEqual(f.sends[2]?.agent, worker.agent);
+  assert.doesNotMatch(f.sends[2]!.text, /MIGRATION_FACT/);
+});
+
+test("history stays scoped to the selected workspace, current owner access and configured groups", async (t) => {
+  const f = recallFixture(t);
+  await f.message("m", "继续 " + shortId("b") + "，迁移回切要注意什么？");
+  assert.match(f.sends[0]!.text, /MIGRATION_FACT/);
+  f.cfg.routes[1]!.userIds = ["ou_two"];
+  await f.message("follow", "回切需要注意什么？", "m");
+  assert.doesNotMatch(f.sends.at(-1)!.text, /MIGRATION_FACT/);
+  f.cfg.routes[1]!.userIds = ["ou_one"];
+  await f.message("other", "继续 " + shortId("a") + "，回切需要注意什么？");
+  assert.doesNotMatch(f.sends.at(-1)!.text, /MIGRATION_FACT/);
+  delete f.policy.historyRoutes;
+  await f.message("off", "迁移需要注意什么？", "m");
+  assert.doesNotMatch(f.sends.at(-1)!.text, /MIGRATION_FACT/);
+});
+
+test("similar titles, an explicit assistant request and unrelated chat do not skip the assistant", async (t) => {
+  const f = recallFixture(t);
+  f.entries.push(entry("dup", "星河迁移工作区"));
+  await f.message("dup", "星河迁移怎么做？");
+  f.entries.splice(
+    f.entries.findIndex((e) => e.id === "dup"),
+    1,
+  );
+  await f.message("assistant", "助手，星河迁移有哪些注意事项？");
+  await f.message("different", "星河迁移和 Redis metrics 有什么区别？");
+  await f.message("chat", "早上好");
+  assert.equal(f.sends.length, 4);
+  assert.equal(new Set(f.sends.map((s) => s.agent)).size, 1);
+  for (const s of f.sends) assert.doesNotMatch(s.text, /MIGRATION_FACT/);
+});
+
+test("a second queued question does not block a named task or create a second session", async (t) => {
+  const f = recallFixture(t);
+  f.accept("m", "星河迁移有哪些注意事项？");
+  f.accept("next", "全量迁移怎么回切？", "m");
+  const w = f.worker();
+  await w.tick();
+  await w.tick();
+  await w.tick();
+  assert.equal(f.sends.length, 2);
+  assert.equal(f.sends[0]!.agent, f.sends[1]!.agent);
+  assert.equal(f.agents.get(f.sends[0]!.agent)?.workspaceId, "b");
+  assert.equal(f.db.getJob("next")?.state, "completed");
+  assert.match(f.sends[0]!.text, /MIGRATION_FACT/);
+  assert.doesNotMatch(f.sends[1]!.text, /MIGRATION_FACT/);
+  f.accept("other-thread", "星河迁移怎么回切？");
+  await w.tick();
+  await w.tick();
+  assert.match(f.sends[2]!.text, /MIGRATION_FACT/);
+});
+
+test("history routes must authorize the same owner and cannot name an arbitrary chat", (t) => {
+  const f = recallFixture(t);
+  assert.ok(configSchema.safeParse(f.cfg).success);
+  f.policy.historyRoutes = ["im"];
+  assert.equal(configSchema.safeParse(f.cfg).success, false);
+  f.policy.historyRoutes = ["team"];
+  f.cfg.routes[1]!.userIds = ["ou_two"];
+  assert.equal(configSchema.safeParse(f.cfg).success, false);
+});

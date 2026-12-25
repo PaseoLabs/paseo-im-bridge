@@ -29,6 +29,7 @@ import {
   workspaceIntent,
   type Workspace,
 } from "./workspaces.js";
+import { answerContext, knownQuestion, isQuestion } from "./recall.js";
 import { selectTarget, type TaskTarget } from "./tasks.js";
 import { agentPrompt, stopCommand } from "./inbound.js";
 import { DestinationUnavailableError, type AgentIdentity } from "./source.js";
@@ -136,6 +137,8 @@ type Lane = { queued?: Job; active: Job[] };
 export class Worker {
   private readonly working = new Set<string>();
   private readonly verifying = new Set<string>();
+  // Only cache IDs after dispatch succeeds. Eviction lets an old topic refresh its context.
+  private readonly sentExcerpts = new Set<string>();
   constructor(
     private readonly config: Config,
     private readonly store: Store,
@@ -461,7 +464,9 @@ export class Worker {
         this.store.notify(
           job,
           "permission",
-          `任务正在等待权限确认，请在 Paseo 中处理。Agent: ${job.agentId}。飞书回复不会自动批准工具权限。`,
+          route.chatType === "p2p"
+            ? "需要你在 Paseo 中批准工具请求，处理后会继续。"
+            : `任务正在等待权限确认，请在 Paseo 中处理。Agent: ${job.agentId}。飞书回复不会自动批准工具权限。`,
         );
       } else if (result.state === "unknown" || result.state === "failed") {
         this.store.setJob(job.messageId, result.state, job.agentId, job.anchor, result.code);
@@ -567,6 +572,47 @@ export class Worker {
     try {
       let target: TaskTarget | undefined;
       let promptText = batchText(inputs);
+      let catalog: Workspace[] | undefined;
+      if (
+        !known &&
+        !pin &&
+        !intent &&
+        atRoot &&
+        !stop &&
+        !job.mediaKind &&
+        inputs.length === 1 &&
+        job.senderType === "user" &&
+        automaticRouting(route) &&
+        isQuestion(job.text)
+      ) {
+        catalog = await this.catalog(route);
+        const direct = knownQuestion(
+          this.config,
+          route,
+          job.senderId,
+          job.text,
+          catalog,
+          this.store,
+        );
+        if (direct) {
+          if (
+            this.store
+              .pendingInputs(job)
+              .some((next) => next.senderId === job.senderId && stopCommand(next))
+          )
+            return;
+          job = { ...job, autoRouteKey: choiceKey(routingPolicy(route), direct) };
+          pin = {
+            workspaceId: direct.id,
+            projectId: direct.projectId,
+            owner: job.senderId,
+            origin: null,
+            request: job.messageId,
+            dispatch: job.messageId,
+          };
+          this.store.pinWorkspace(job, "", pin);
+        }
+      }
       if (job.autoRouteKey) {
         if (
           !automaticRouting(route) ||
@@ -575,8 +621,9 @@ export class Worker {
           pin.dispatch !== job.messageId
         )
           throw new DestinationUnavailableError("agent_not_authorized");
-        const workspace = (await this.catalog(route)).find(
-          (w) => w.id === pin.workspaceId && w.projectId === pin.projectId,
+        const { workspaceId, projectId } = pin;
+        const workspace = (catalog ?? (await this.catalog(route))).find(
+          (w) => w.id === workspaceId && w.projectId === projectId,
         );
         if (!workspace || choiceKey(routingPolicy(route), workspace) !== job.autoRouteKey)
           throw new DestinationUnavailableError("agent_unavailable");
@@ -702,16 +749,29 @@ export class Worker {
         return;
       }
       let context = "";
+      let recall: ReturnType<typeof answerContext>;
       if (route.assistant && !pin) {
         if (route.agent?.kind !== "existing" || agentId !== route.agent.agentId)
           throw new DestinationUnavailableError("agent_not_authorized");
         context = assistantContext(
           assistantHome(this.config, route),
-          await this.catalog(route),
+          catalog ?? (await this.catalog(route)),
           job,
           this.store,
           route,
         );
+      } else if (pin && !job.mediaKind && automaticRouting(route)) {
+        recall = answerContext(
+          this.config,
+          route,
+          job.senderId,
+          pin,
+          promptText,
+          this.store,
+          job.conversation,
+          this.sentExcerpts,
+        );
+        context = recall?.text ?? "";
       }
       const anchor = await this.agents.anchor(agentId, job.messageId);
       let media: PrivateMedia | undefined;
@@ -806,6 +866,11 @@ export class Worker {
         return;
       }
       this.store.finishDispatch(dispatch, "running", ack === "queued");
+      for (const key of recall?.keys ?? []) {
+        this.sentExcerpts.add(key);
+        if (this.sentExcerpts.size > 512)
+          this.sentExcerpts.delete(this.sentExcerpts.values().next().value!);
+      }
       if (mediaNotice) this.store.notify(job, "media_omitted", mediaNotice);
     } catch (error) {
       // Errors after the durable dispatch boundary are storage faults, not evidence for a replay.

@@ -1055,6 +1055,36 @@ export class Store {
       agentId: string;
     }>;
   }
+  // A participant owns their questions, not the whole group thread. Only use
+  // single-part answers with a matching sender, workspace and delivery receipt.
+  deliveredAnswers(
+    route: string,
+    owner: string,
+    server: string,
+    project: string,
+    workspace: string,
+  ) {
+    return this.db
+      .prepare(`SELECT o.id, i.text AS question, o.text AS answer, o.created_at AS created
+      FROM tasks t JOIN conversations c ON c.route_id=t.route_id AND c.key=t.root
+      JOIN inbox i ON i.route_id=t.route_id AND i.conversation=t.root AND i.agent_id=c.agent_id
+      JOIN outbox o ON o.route_id=i.route_id AND o.conversation=i.conversation AND o.reply_to=i.message_id
+        AND o.id='result:'||i.message_id||':0'
+      WHERE t.route_id=? AND t.project_id=? AND t.workspace_id=? AND i.sender_id=?
+        AND i.sender_type='user' AND i.media_kind IS NULL AND i.state='completed' AND i.anchor IS NOT NULL
+        AND o.state='sent' AND o.message_id IS NOT NULL AND o.write_unconfirmed=0
+        AND json_extract(o.source,'$.kind')='agent' AND json_extract(o.source,'$.agent.serverId')=?
+        AND json_extract(o.source,'$.agent.agentId')=c.agent_id
+        AND json_extract(o.source,'$.agent.workspaceId')=t.workspace_id
+        AND NOT EXISTS(SELECT 1 FROM outbox part WHERE part.id='result:'||i.message_id||':1')
+      ORDER BY i.rowid DESC LIMIT 20`)
+      .all(route, project, workspace, owner, server) as Array<{
+      id: string;
+      question: string;
+      answer: string;
+      created: number;
+    }>;
+  }
   recentWorkspaces(route: string, owner: string) {
     return this.db
       .prepare(`SELECT COALESCE(p.workspace_id,t.workspace_id) AS id,MAX(i.rowid) AS last
@@ -1268,6 +1298,10 @@ export class Store {
           pin.dispatch,
         );
       if (task) this.chooseProject(job, task);
+      if (job.autoRouteKey)
+        this.db
+          .prepare("UPDATE inbox SET auto_route_key=? WHERE message_id=?")
+          .run(job.autoRouteKey, job.messageId);
       this.db
         .prepare("DELETE FROM workspace_choices WHERE route_id=? AND owner=? AND scope=?")
         .run(job.routeId, job.senderId, scope);
