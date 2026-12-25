@@ -1,0 +1,575 @@
+import { createHash, randomUUID } from "node:crypto";
+import { readFile } from "node:fs/promises";
+import { homedir } from "node:os";
+import { isAbsolute, join } from "node:path";
+import { createHostClient } from "./host.js";
+import type { HostClient, HostAgent } from "./host.js";
+import type { Config, Route } from "./config.js";
+import { interruption, preflightInterruption } from "./recovery.js";
+import { toolActivity } from "./progress.js";
+import { Store } from "./store.js";
+import { taskTitle, type TaskTarget } from "./tasks.js";
+import { DeliveryError } from "./worker.js";
+import type { AgentPort, Observation, Log, PrivateMedia, TaskFile, TurnAccess } from "./worker.js";
+import {
+  anchorSchema,
+  cooperativeDeliveryEnd,
+  ownedPrompt,
+  selectResponse,
+  TurnAccessChanged,
+  type TurnAnchor,
+} from "./timeline.js";
+import { DestinationUnavailableError, type AgentIdentity } from "./source.js";
+
+interface Subscription {
+  readonly ready: Promise<void>;
+  release(): Promise<void>;
+}
+function stateAccess(agent: HostAgent): Exclude<TurnAccess, "steer"> {
+  if (agent.pendingPermissions.length) return "permission";
+  return !agent.activeTurn && (agent.status === "idle" || agent.status === "closed")
+    ? "idle"
+    : "wait";
+}
+function stableAgentId(namespace: string): string {
+  const hex = createHash("sha256").update(namespace).digest("hex");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-5${hex.slice(13, 16)}-a${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
+}
+export class Paseo implements AgentPort {
+  private client: HostClient | undefined;
+  private readonly subscriptions = new Map<string, Subscription>();
+  private observationFault = false;
+  constructor(
+    private readonly config: Config,
+    private readonly store: Store,
+    private readonly log: Log,
+    private readonly password?: string,
+  ) {}
+  async connect(): Promise<void> {
+    if (this.client?.isConnected) {
+      this.verified();
+      return;
+    }
+    await this.close();
+    // Reconnect is bridge-owned. No RPC may queue while an unverified new server is handshaking.
+    this.client = createHostClient(this.config.paseo.url, {
+      clientId: `feishu-${this.config.feishu.appId}`,
+      clientType: "mcp",
+      ...(this.password ? { password: this.password } : {}),
+      reconnect: { enabled: false },
+      connectTimeoutMs: 15000,
+      logger: {
+        debug: () => {},
+        info: () => {},
+        warn: () => this.log("paseo_sdk_warning", {}),
+        error: () => this.log("paseo_sdk_error", {}),
+      },
+    });
+    await this.client.connect();
+    this.verified();
+  }
+  capabilities(): { connected: boolean } {
+    const info = this.client?.getLastServerInfoMessage();
+    return {
+      connected: Boolean(
+        this.client?.isConnected &&
+        !this.observationFault &&
+        info?.serverId === this.config.paseo.serverId,
+      ),
+    };
+  }
+  private verified(): HostClient {
+    const client = this.client;
+    if (!client?.isConnected || this.observationFault)
+      throw new Error("paseo_connection_not_verified");
+    const info = client.getLastServerInfoMessage();
+    if (info?.serverId !== this.config.paseo.serverId)
+      throw new Error("paseo_server_identity_mismatch");
+    return client;
+  }
+  async close(): Promise<void> {
+    const client = this.client;
+    this.client = undefined;
+    this.subscriptions.clear();
+    if (client) await client.close();
+  }
+  private async watch(agentId: string): Promise<void> {
+    const client = this.verified();
+    let subscription = this.subscriptions.get(agentId);
+    if (!subscription) {
+      subscription = client.subscribeAgentTimeline(agentId, (message) => {
+        if (message.type === "agent.timeline.error") {
+          if (this.subscriptions.get(agentId) === subscription) this.subscriptions.delete(agentId);
+          return;
+        }
+        if (message.type !== "agent_stream" || message.payload.agentId !== agentId) return;
+        const event = message.payload.event;
+        if (
+          (event.type === "turn_completed" ||
+            event.type === "turn_failed" ||
+            event.type === "turn_canceled") &&
+          event.turnId
+        ) {
+          try {
+            this.verified();
+            this.store.recordTerminal(
+              agentId,
+              event.turnId,
+              event.type === "turn_completed"
+                ? "completed"
+                : event.type === "turn_failed"
+                  ? (interruption(event.code) ?? "failed")
+                  : "canceled",
+            );
+          } catch {
+            this.observationFault = true;
+            this.log("paseo_terminal_persistence_failed", { agentId });
+          }
+        }
+      });
+      this.subscriptions.set(agentId, subscription);
+    }
+    try {
+      await subscription.ready;
+    } catch (error) {
+      if (this.subscriptions.get(agentId) === subscription) this.subscriptions.delete(agentId);
+      throw error;
+    }
+    if (this.subscriptions.get(agentId) !== subscription)
+      throw new Error("timeline_connection_lost");
+  }
+  async describe(agentId: string, projectId?: string): Promise<AgentIdentity> {
+    const { workspace, identity } = await this.resolveWorkspace(agentId);
+    if (projectId && (workspace.projectId !== projectId || workspace.workspaceKind !== "worktree"))
+      throw new DestinationUnavailableError("agent_not_authorized");
+    return identity;
+  }
+  async describeTaskWorkspace(agentId: string, workspaceId: string, projectId: string) {
+    const { workspace, identity, directory } = await this.localWorkspace(agentId, workspaceId);
+    if (workspace.projectId !== projectId || workspace.workspaceKind !== "worktree")
+      throw new DestinationUnavailableError("agent_not_authorized");
+    return { identity, directory };
+  }
+  async localWorkspace(agentId: string, workspaceId: string) {
+    const endpoint = new URL(this.config.paseo.url);
+    const client = this.verified();
+    if (
+      !["127.0.0.1", "[::1]", "localhost"].includes(endpoint.hostname) ||
+      (
+        await readFile(
+          join(process.env.PASEO_HOME || join(homedir(), ".paseo"), "server-id"),
+          "utf8",
+        )
+      ).trim() !== this.config.paseo.serverId
+    )
+      throw new DestinationUnavailableError("agent_not_authorized");
+    const { workspace, identity } = await this.resolveWorkspace(agentId, client);
+    if (
+      workspace.id !== workspaceId ||
+      !workspace.workspaceDirectory ||
+      !isAbsolute(workspace.workspaceDirectory)
+    )
+      throw new DestinationUnavailableError("agent_not_authorized");
+    return { workspace, identity, directory: workspace.workspaceDirectory };
+  }
+  private async resolveWorkspace(agentId: string, client = this.verified()) {
+    const found = await client.fetchAgent(agentId);
+    if (!found || found.agent.id !== agentId || found.agent.archivedAt || !found.agent.workspaceId)
+      throw new DestinationUnavailableError("agent_unavailable");
+    let cursor: string | undefined;
+    const visited = new Set<string>();
+    do {
+      const workspaces = await client.fetchWorkspaces({
+        includeBackground: true,
+        filter: {
+          idPrefix: found.agent.workspaceId,
+          includeBackground: true,
+          includeInternal: true,
+        },
+        page: { limit: 100, ...(cursor ? { cursor } : {}) },
+      });
+      const workspace = workspaces.entries.find((entry) => entry.id === found.agent.workspaceId);
+      if (workspace) {
+        if (workspace.archivingAt) throw new DestinationUnavailableError("agent_unavailable");
+        if (this.verified() !== client) throw new Error("paseo_connection_changed");
+        const identity: AgentIdentity = {
+          serverId: this.config.paseo.serverId,
+          agentId,
+          agentName: found.agent.title || agentId,
+          workspaceId: workspace.id,
+          workspaceName: workspace.title || workspace.name,
+        };
+        return { identity, workspace };
+      }
+      const next = workspaces.pageInfo?.hasMore ? workspaces.pageInfo.nextCursor : null;
+      if (!next) break;
+      if (visited.has(next)) throw new Error("workspace_pagination_stalled");
+      visited.add(next);
+      cursor = next;
+    } while (cursor);
+    throw new DestinationUnavailableError("agent_unavailable");
+  }
+  async ensure(
+    route: Route,
+    conversation: string,
+    knownId?: string,
+    target?: TaskTarget,
+  ): Promise<string> {
+    const client = this.verified();
+    const key = JSON.stringify([
+      this.config.feishu.appId,
+      this.config.feishu.tenantKey,
+      route.id,
+      conversation,
+    ]);
+    if (target) {
+      const agentId = stableAgentId(key);
+      const attempt = this.store.task(route.id, conversation)?.workspaceAttempt ?? 0;
+      const workspaceKey = attempt ? `${key}:workspace:${attempt}` : key;
+      const workspaceId =
+        "wks_" + createHash("sha256").update(workspaceKey).digest("hex").slice(0, 16);
+      if (knownId && knownId !== agentId)
+        throw new DestinationUnavailableError("agent_identity_collision");
+      let agent = (await client.fetchAgent(agentId))?.agent;
+      if (!agent && !knownId && route.tasks) {
+        const title = await taskTitle(this.store.getJob(conversation)?.text ?? "", target);
+        const source = { kind: "worktree" as const, projectId: target.project.projectId };
+        const created = await client.createWorkspace({
+          workspaceId,
+          title,
+          idempotencyKey: "feishu-workspace:" + agentId + (attempt ? ":" + attempt : ""),
+          source: target.pr
+            ? {
+                ...source,
+                action: "checkout",
+                checkoutSource: { kind: "change_request", forge: "github", number: target.pr },
+              }
+            : { ...source, action: "branch-off", branchName: "feishu/" + agentId },
+        });
+        if (
+          created.error ||
+          !created.workspace ||
+          created.workspace.id !== workspaceId ||
+          created.workspace.projectId !== target.project.projectId
+        )
+          throw new DestinationUnavailableError("workspace_create_failed");
+        agent = await client.createAgent({
+          agentId,
+          workspaceId,
+          cwd: created.workspace.workspaceDirectory,
+          title,
+          provider: route.tasks.provider,
+          modeId: route.tasks.modeId,
+          idempotencyKey: "feishu:" + agentId,
+          labels: { feishuBridge: this.config.feishu.appId, feishuConversation: key },
+        });
+      }
+      if (!agent || agent.archivedAt) throw new DestinationUnavailableError("agent_unavailable");
+      if (
+        agent.id !== agentId ||
+        agent.workspaceId !== workspaceId ||
+        agent.labels.feishuConversation !== key ||
+        agent.labels.feishuBridge !== this.config.feishu.appId
+      )
+        throw new DestinationUnavailableError("agent_identity_collision");
+      return agentId;
+    }
+    const defaultId =
+      route.agent?.kind === "existing"
+        ? route.agent.agentId
+        : route.agent
+          ? stableAgentId(key)
+          : undefined;
+    const registeredSender =
+      knownId !== undefined &&
+      (route.reviewers || route.senders.some((sender) => sender.agentId === knownId));
+    if (knownId && knownId !== defaultId && !registeredSender)
+      throw new DestinationUnavailableError("agent_not_authorized");
+    const agentId = knownId ?? defaultId;
+    if (!agentId) throw new DestinationUnavailableError("agent_not_authorized");
+    let found = await client.fetchAgent(agentId);
+    if (!found && !knownId && route.agent?.kind === "per-thread") {
+      const agent = await client.createAgent({
+        agentId,
+        provider: route.agent.provider,
+        cwd: route.agent.cwd,
+        modeId: route.agent.modeId,
+        title: `Feishu ${route.id}`,
+        idempotencyKey: `feishu:${agentId}`,
+        labels: { feishuBridge: this.config.feishu.appId, feishuConversation: key },
+      });
+      found = { agent, project: null };
+    }
+    if (!found || found.agent.archivedAt)
+      throw new DestinationUnavailableError("agent_unavailable");
+    if (route.reviewers) return agentId;
+    if (
+      route.agent?.kind === "per-thread" &&
+      !registeredSender &&
+      (found.agent.labels.feishuBridge !== this.config.feishu.appId ||
+        found.agent.labels.feishuConversation !== key)
+    )
+      throw new DestinationUnavailableError("agent_identity_collision");
+    // Existing documented fetch path loads a closed persisted session without submitting a prompt.
+    const loaded = await client.fetchAgentTimeline(agentId, { limit: 1 });
+    if (loaded.error) throw new Error("agent_initialization_failed");
+    return agentId;
+  }
+  async anchor(agentId: string, messageId: string): Promise<string> {
+    await this.watch(agentId);
+    const client = this.verified();
+    const page = await client.fetchAgentTimeline(agentId, { direction: "tail", limit: 1 });
+    if (
+      page.error ||
+      !page.epoch ||
+      page.agentId !== agentId ||
+      page.agent?.id !== agentId ||
+      page.agent.archivedAt
+    )
+      throw new Error("timeline_anchor_unavailable");
+    // The daemon builds the agent snapshot before querying timeline rows. Require
+    // idleness after that cursor too, so a foreign turn cannot straddle our cut.
+    if (
+      stateAccess(page.agent) !== "idle" ||
+      page.hasNewer ||
+      page.gap ||
+      page.staleCursor ||
+      page.reset ||
+      (await this.turnAccess(agentId, null)) !== "idle" ||
+      this.verified() !== client
+    )
+      throw new TurnAccessChanged();
+    const anchor: TurnAnchor = {
+      agentId,
+      messageId,
+      epoch: page.epoch,
+      seq: page.window.nextSeq - 1,
+      since: Date.now(),
+      idleBoundary: true,
+    };
+    return JSON.stringify(anchorSchema.parse(anchor));
+  }
+  private async history(client: HostClient, agentId: string, anchor: TurnAnchor) {
+    // An idle boundary predates the start of the turn that the non-interrupting queue
+    // will deliver to. A legacy boundary might cut an active turn in half.
+    const page = await client.fetchAgentTimeline(
+      agentId,
+      anchor.idleBoundary
+        ? {
+            direction: "after",
+            cursor: { epoch: anchor.epoch, seq: anchor.seq },
+            limit: 0,
+            wholeTurns: true,
+          }
+        : { direction: "tail", limit: 0 },
+    );
+    if (
+      page.error ||
+      page.agentId !== agentId ||
+      page.agent?.id !== agentId ||
+      page.agent.archivedAt ||
+      this.verified() !== client
+    )
+      throw new Error("timeline_observation_unavailable");
+    if (
+      (!anchor.idleBoundary && (page.hasOlder || page.window.minSeq > 1)) ||
+      page.window.minSeq > anchor.seq + 1
+    )
+      return { ...page, agent: page.agent, gap: true };
+    return { ...page, agent: page.agent };
+  }
+  private async liveOwner(agentId: string, anchor: TurnAnchor) {
+    const client = this.verified();
+    const page = await this.history(client, agentId, anchor);
+    const { agent } = page;
+    const access = stateAccess(agent);
+    if (access === "idle") return { access: await this.idleQueue(client, agentId) };
+    if (
+      access !== "wait" ||
+      agent.status !== "running" ||
+      !agent.activeTurn ||
+      !agent.capabilities.supportsToolInvocations ||
+      !agent.capabilities.supportsMcpServers
+    )
+      return { access };
+    const own = ownedPrompt(page, anchor);
+    if (
+      !("turnId" in own) ||
+      own.turnId !== agent.activeTurn.turnId ||
+      this.store.terminal(agentId, own.turnId)
+    )
+      return { access };
+    const latest = (await client.fetchAgent(agentId))?.agent;
+    if (!latest || latest.id !== agentId || latest.archivedAt || this.verified() !== client)
+      throw new Error("live_agent_unavailable");
+    if (latest.pendingPermissions.length) return { access: "permission" as const };
+    if (
+      latest.status !== "running" ||
+      latest.activeTurn?.turnId !== own.turnId ||
+      latest.provider !== agent.provider ||
+      !latest.capabilities.supportsToolInvocations ||
+      !latest.capabilities.supportsMcpServers
+    )
+      return { access: "wait" as const };
+    return { access: "steer" as const, page, turnId: own.turnId };
+  }
+  private async idleQueue(client: HostClient, agentId: string): Promise<"idle" | "wait"> {
+    const features = client.getLastServerInfoMessage()?.features;
+    if (!features?.nonAgentMessageQueue || !features.agentMessageQueue) return "wait";
+    const queue = await client.listAgentQueue(agentId);
+    return !queue.held && !queue.items.length ? "idle" : "wait";
+  }
+  async turnAccess(agentId: string, ownerAnchor: string | null): Promise<TurnAccess> {
+    if (ownerAnchor) {
+      const anchor = anchorSchema.parse(JSON.parse(ownerAnchor));
+      if (anchor.agentId !== agentId) return "wait";
+      return (await this.liveOwner(agentId, anchor)).access;
+    }
+    const client = this.verified();
+    const found = await client.fetchAgent(agentId);
+    if (!found || found.agent.id !== agentId || found.agent.archivedAt)
+      throw new DestinationUnavailableError("agent_unavailable");
+    const access = stateAccess(found.agent);
+    return access === "idle" ? this.idleQueue(client, agentId) : access;
+  }
+  async correctionAnchor(
+    agentId: string,
+    messageId: string,
+    ownerAnchor: string,
+  ): Promise<string | null> {
+    const anchor = anchorSchema.parse(JSON.parse(ownerAnchor));
+    if (anchor.agentId !== agentId) return null;
+    await this.watch(agentId);
+    const live = await this.liveOwner(agentId, anchor);
+    if (
+      live.access !== "steer" ||
+      (anchor.cooperative &&
+        cooperativeDeliveryEnd(live.page, anchor.cooperative, anchor.messageId) === undefined)
+    )
+      return null;
+    return JSON.stringify({
+      ...anchor,
+      messageId,
+      since: Date.now(),
+      cooperative: {
+        rootId: anchor.cooperative?.rootId ?? anchor.messageId,
+        turnId: live.turnId,
+        afterSeq: live.page.window.nextSeq - 1,
+        receipt: randomUUID(),
+      },
+    } satisfies TurnAnchor);
+  }
+  async uploadFile(file: TaskFile) {
+    const client = this.verified();
+    const uploaded = await client.uploadFile(file).catch(() => null);
+    if (
+      !uploaded?.file ||
+      uploaded.error ||
+      uploaded.file.size !== file.bytes.length ||
+      this.verified() !== client
+    )
+      throw new DeliveryError("permanent", "upload_unavailable");
+    return uploaded.file;
+  }
+  async send(
+    agentId: string,
+    messageId: string,
+    text: string,
+    images?: PrivateMedia["images"],
+    files?: Awaited<ReturnType<Paseo["uploadFile"]>>[],
+  ): Promise<void | "queued"> {
+    let client: HostClient;
+    try {
+      client = this.verified();
+      if ((await this.turnAccess(agentId, null)) !== "idle" || this.verified() !== client)
+        throw new TurnAccessChanged();
+    } catch (error) {
+      // No send RPC has been issued, unlike a rejected transport/ACK below.
+      throw new TurnAccessChanged(preflightInterruption(error));
+    }
+    // Even if an unrelated turn starts after preflight, queue admission cannot
+    // steer, deny its permissions or replace it. The unguarded stop/steer RPCs can.
+    const result = await client.sendAgentMessage(agentId, text, {
+      messageId,
+      activeTurnBehavior: "queue",
+      ...(images?.length ? { images } : {}),
+      ...(files?.length ? { attachments: files } : {}),
+    });
+    if (result.messageId && result.messageId !== messageId)
+      throw new Error("unexpected_queue_receipt");
+    return result.deliveryStatus;
+  }
+  async observe(agentId: string, encodedAnchor: string, stop = false): Promise<Observation> {
+    const anchor = anchorSchema.parse(JSON.parse(encodedAnchor));
+    if (anchor.agentId !== agentId)
+      return { state: "unknown", code: "stored_agent_identity_mismatch" };
+    await this.watch(agentId);
+    const client = this.verified();
+    let successfulTerminalObserved = false;
+    const readResponse = async (): Promise<Observation> => {
+      const page = await this.history(client, agentId, anchor);
+      const agent = page.agent;
+      const observed = selectResponse(
+        page,
+        anchor,
+        {
+          status: agent.status,
+          activeTurnId: agent.activeTurn?.turnId ?? null,
+          pendingPermissions: agent.pendingPermissions.length > 0,
+        },
+        (turnId) => {
+          const terminal = this.store.terminal(agentId, turnId);
+          if (terminal === "completed") successfulTerminalObserved = true;
+          return terminal;
+        },
+        Date.now(),
+        stop,
+      );
+      if (observed.state === "running" || observed.state === "permission") {
+        const own = ownedPrompt(page, anchor);
+        if ("turnId" in own) {
+          this.store.observeActivity(
+            anchor.messageId,
+            page.window.nextSeq,
+            observed.state === "permission" ? "permission" : null,
+          );
+          // Corrections share a turn. Attribute only work after the agent actually read this input.
+          const after = anchor.cooperative
+            ? cooperativeDeliveryEnd(page, anchor.cooperative, anchor.messageId)
+            : own.promptEnd;
+          if (agent.activeTurn?.turnId === own.turnId && after !== undefined) {
+            const boundary = page.entries.find(
+              (e) => e.turnId === own.turnId && e.seqEnd === after,
+            );
+            const since = Date.parse(boundary?.timestamp ?? "");
+            this.store.matchProgress(
+              anchor.messageId,
+              Number.isFinite(since) ? Math.max(since, anchor.since) : null,
+              agent.workspaceId,
+              toolActivity(page.entries, own.turnId, after),
+            );
+          }
+        }
+      }
+      return observed;
+    };
+    let result = await readResponse();
+    if (
+      !anchor.cooperative &&
+      result.state === "unknown" &&
+      result.code === "submitted_prompt_not_identifiable" &&
+      client.getLastServerInfoMessage()?.features?.agentMessageQueue
+    ) {
+      const queue = await client.listAgentQueue(agentId);
+      if (queue.items.some((item) => item.id === anchor.messageId)) {
+        this.store.observeActivity(anchor.messageId, null, "queued");
+        return { state: "running" };
+      }
+      // Admission may have moved it from the queue into history between snapshots.
+      result = await readResponse();
+    }
+    // Completion may arrive while an older history RPC is in flight. Only a subsequent snapshot
+    // can contain the final answer; never finalize the pre-completion page using a newer terminal.
+    return successfulTerminalObserved ? readResponse() : result;
+  }
+}

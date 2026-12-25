@@ -1,0 +1,73 @@
+{
+  "stateDir": "./state",
+  "port": 18767,
+  "feishu": {
+    "appId": "cli_0000000000000000",
+    "appSecretEnv": "FEISHU_APP_SECRET",
+    "tenantKey": "REPLACE_WITH_VERIFIED_TENANT_KEY",
+    "domain": "feishu"
+  },
+  "paseo": {
+    "url": "ws://127.0.0.1:6767/ws",
+    "serverId": "REPLACE_WITH_VERIFIED_SERVER_ID"
+  },
+  "routes": [
+    {
+      "id": "personal",
+      "chatId": "oc_REPLACE_WITH_PRIVATE_CHAT_ID",
+      "chatType": "p2p",
+      "userIds": [
+        "ou_REPLACE_WITH_AUTHORIZED_SENDER"
+      ],
+      "agent": {
+        "kind": "existing",
+        "agentId": "REPLACE_WITH_SELECTED_PASEO_AGENT_ID"
+      }
+    },
+    {
+      "id": "team-dev",
+      "chatId": "oc_REPLACE_WITH_VERIFIED_GROUP_ID",
+      "chatType": "group",
+      "userIds": [
+        "ou_REPLACE_WITH_AUTHORIZED_SENDER"
+      ],
+      "botIds": [],
+      "mentionUserIds": [
+        "ou_REPLACE_WITH_VERIFIED_OWNER"
+      ],
+      "senders": [
+        {
+          "agentId": "REPLACE_WITH_VERIFIED_SENDING_AGENT_ID",
+          "tokenEnv": "FEISHU_TEAM_TOKEN"
+        }
+      ],
+      "agent": {
+        "kind": "existing",
+        "agentId": "REPLACE_WITH_SELECTED_PASEO_AGENT_ID"
+      }
+    },
+    {
+      "id": "team-review",
+      "chatId": "oc_REPLACE_WITH_TEST_GROUP_ID",
+      "chatType": "group",
+      "reviewers": {},
+      "userIds": [
+        "ou_REPLACE_WITH_TASK_INITIATOR"
+      ],
+      "viewerTokenFile": "team-review-viewer.token",
+      "tasks": {
+        "provider": "codex",
+        "reactions": true,
+        "progress": true,
+        "modeId": "auto",
+        "projects": [
+          {
+            "name": "paseo",
+            "projectId": "prj_REPLACE",
+            "repository": "getpaseo/paseo"
+          }
+        ]
+      }
+    }
+  ]
+}

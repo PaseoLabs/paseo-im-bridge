@@ -1,0 +1,16 @@
+node_modules/
+dist/
+.env
+.env.*
+config.local.json
+state/
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+*.log
+*.env
+*.token
+config.json
+compatibility.json
+backups/
+.DS_Store

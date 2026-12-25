@@ -1,0 +1,190 @@
+import {
+  useRpc,
+  useSettings,
+  type PluginClientContext,
+  type PluginSurfaceProps,
+} from "@getpaseo/plugin/client";
+import { useQuery } from "@tanstack/react-query";
+import { View, Text, Pressable, Switch } from "react-native";
+import { preferences, statusRpc } from "./shared/status.js";
+
+const faults: Record<string, string> = {
+  check_config: "请在主机检查 config.json，然后重载插件。",
+  wrong_paseo_host: "配置指向另一台 Paseo 主机，未启动连接。",
+  bridge_already_running: "已有实例占用状态库。请停用旧服务。",
+  port_in_use: "兼容端口正被占用。请检查旧服务。",
+  private_env_required: "请将 bridge.env 的权限设为 600。",
+  app_identity_mismatch: "凭据文件与配置中的飞书应用不一致。",
+  missing_credential: "请检查主机的 bridge.env 和渠道凭据。",
+  startup_failed: "请检查主机连接、飞书凭据和兼容配置。",
+};
+const labels: Record<string, string> = {
+  unknown: "待核对",
+  failed: "失败",
+  queued: "重试中",
+  permission: "待审批",
+  waiting_project: "待选项目",
+};
+
+export function BridgeSettings({ theme, layout, host, navigation }: PluginSurfaceProps) {
+  const c = theme.colors,
+    base = theme.fontSize?.base ?? 14,
+    sm = theme.fontSize?.sm ?? 12;
+  const title = { fontSize: base, color: c.foreground, fontWeight: "600" as const };
+  const muted = { fontSize: sm, color: c.foregroundMuted };
+  const line = {
+    flexDirection: "row" as const,
+    alignItems: "center" as const,
+    justifyContent: "space-between" as const,
+    gap: 10,
+  };
+  const card = {
+    padding: layout.compact ? 12 : 18,
+    gap: 12,
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: c.border,
+    backgroundColor: c.surface1,
+  };
+  const status = useRpc(statusRpc);
+  const query = useQuery({
+    queryKey: ["im-bridge", host.id],
+    queryFn: () => status({}),
+    refetchInterval: 5000,
+    retry: false,
+  });
+  const settings = useSettings(preferences);
+  return (
+    <View style={{ gap: 16, backgroundColor: c.surface0 }}>
+      <View style={line}>
+        <Text style={{ ...title, fontSize: theme.fontSize?.lg ?? 16 }}>消息渠道</Text>
+        <Pressable
+          accessibilityRole="button"
+          onPress={() => void query.refetch()}
+          disabled={query.isFetching}
+          hitSlop={8}
+        >
+          <Text style={{ fontSize: base, color: c.accent }}>
+            {query.isFetching ? "刷新中…" : "刷新"}
+          </Text>
+        </Pressable>
+      </View>
+      {query.isError && (
+        <Text style={{ ...muted, color: c.statusDanger }}>
+          无法读取主机状态。请检查连接并刷新。
+        </Text>
+      )}
+      {!query.isError &&
+        query.data?.channels.map((channel) => (
+          <View key={channel.channel} style={card}>
+            <View style={line}>
+              <Text style={title}>
+                {channel.channel === "feishu" ? "飞书 / Lark" : channel.channel}
+              </Text>
+              <Text
+                style={{ fontSize: sm, color: channel.ready ? c.statusSuccess : c.statusWarning }}
+              >
+                {channel.ready
+                  ? "已连接"
+                  : channel.state === "stopped"
+                    ? "未启动"
+                    : channel.state === "starting"
+                      ? "连接中"
+                      : "等待重连"}
+              </Text>
+            </View>
+            {!!channel.fault && (
+              <Text selectable style={muted}>
+                {faults[channel.fault] ?? channel.fault}
+              </Text>
+            )}
+            {channel.routes.map((route) => (
+              <View
+                key={route.id}
+                style={{ borderTopWidth: 1, borderTopColor: c.border, paddingTop: 12, gap: 7 }}
+              >
+                <View style={{ ...line, flexWrap: "wrap" }}>
+                  <Text selectable style={title}>
+                    {route.id}
+                  </Text>
+                  <Text style={muted}>
+                    {route.type === "p2p"
+                      ? "私聊"
+                      : route.projects
+                        ? "群话题 · " + route.projects + " 个项目"
+                        : "群聊"}
+                  </Text>
+                </View>
+                {channel.state === "running" && (
+                  <Text style={muted}>
+                    执行中 {route.active}　排队 {route.queued}　需关注 {route.attention}
+                  </Text>
+                )}
+                {route.issues.map((issue, i) => (
+                  <View key={i} style={line}>
+                    <Text selectable style={{ ...muted, flex: 1 }}>
+                      {issue.direction === "outbox" ? "发出" : "接收"} ·{" "}
+                      {labels[issue.state] ?? issue.state} {issue.code}
+                    </Text>
+                    {issue.agent && navigation && (
+                      <Pressable
+                        accessibilityRole="button"
+                        hitSlop={6}
+                        onPress={() =>
+                          navigation.openAgent({ agentId: issue.agent!, serverId: host.id })
+                        }
+                      >
+                        <Text style={{ ...muted, color: c.accent }}>打开会话</Text>
+                      </Pressable>
+                    )}
+                  </View>
+                ))}
+                {route.attention > route.issues.length && (
+                  <Text style={muted}>另有 {route.attention - route.issues.length} 条记录</Text>
+                )}
+              </View>
+            ))}
+            <Text style={muted}>
+              本机 CLI / MCP 兼容接口{channel.compatibilityHttp ? "已启用" : "未启用"}
+            </Text>
+          </View>
+        ))}
+      <View style={card}>
+        <View style={line}>
+          <View style={{ flex: 1, gap: 5 }}>
+            <Text style={title}>仅显示任务状态</Text>
+            <Text style={muted}>
+              隐藏进度卡中的阶段说明、步骤和工具活动。关闭后仍遵循各群的隐私设置。
+            </Text>
+          </View>
+          {settings.status === "ready" && (
+            <Switch
+              accessibilityLabel="仅显示任务状态"
+              value={settings.values.hideProgressDetails}
+              disabled={settings.saving}
+              onValueChange={(v) =>
+                void settings.save({ hideProgressDetails: v }, settings.revision)
+              }
+            />
+          )}
+        </View>
+        {(settings.status === "invalid" || settings.status === "error" || settings.saveError) && (
+          <Pressable accessibilityRole="button" onPress={() => void settings.reload()}>
+            <Text style={{ ...muted, color: c.statusWarning }}>
+              设置不可用或已变更，点此重新读取
+            </Text>
+          </Pressable>
+        )}
+      </View>
+    </View>
+  );
+}
+
+export default function contribute(client: PluginClientContext) {
+  return client.addSettingsScreen({
+    id: "connections",
+    title: "消息渠道",
+    icon: "MessagesSquare",
+    Component: BridgeSettings,
+  });
+}

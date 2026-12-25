@@ -1,0 +1,149 @@
+import type { ChannelSnapshot } from "../shared/status.js";
+import type { Config } from "./config.js";
+import type { Log } from "./worker.js";
+import { pluginOptions } from "./plugin-config.js";
+import { startService, type BridgeService } from "./service.js";
+import type { Action } from "./actions.js";
+import { executeAction } from "./actions.js";
+
+export type RuntimeState = "starting" | "running" | "retrying" | "stopped";
+export interface ChannelRuntime {
+  readonly id: string;
+  snapshot(): ChannelSnapshot;
+  start(): void;
+  close(): Promise<void>;
+}
+
+// The host must finish loading plugins before its external WebSocket accepts connections.
+export class FeishuRuntime implements ChannelRuntime {
+  readonly id = "feishu";
+  private readonly stop = new AbortController();
+  private current?: BridgeService;
+  private timer?: NodeJS.Timeout;
+  private launching?: Promise<void>;
+  private readonly calls = new Set<Promise<void>>();
+  private failures = 0;
+  state: RuntimeState = "starting";
+  fault = "";
+  compatibilityHttp = false;
+  constructor(
+    readonly config: Config,
+    private path: string,
+    private log: Log,
+  ) {}
+
+  start() {
+    if (this.launching || this.stop.signal.aborted || this.current) return;
+    clearTimeout(this.timer);
+    this.launching = this.open().finally(() => {
+      delete this.launching;
+    });
+  }
+
+  private async open() {
+    try {
+      const options = pluginOptions(this.path, this.config);
+      this.compatibilityHttp = options.compatibilityHttp;
+      const service = await startService(this.config, this.log, {
+        ...options,
+        signal: this.stop.signal,
+      });
+      if (this.stop.signal.aborted) {
+        await service.close();
+        return;
+      }
+      this.current = service;
+      this.state = "running";
+      this.fault = "";
+    } catch (error) {
+      if (this.stop.signal.aborted) return;
+      this.state = "retrying";
+      this.fault =
+        error instanceof Error && "code" in error && error.code === "EADDRINUSE"
+          ? "port_in_use"
+          : error instanceof Error && /^[a-z][a-z0-9_]{1,70}$/.test(error.message)
+            ? error.message
+            : "startup_failed";
+      const delay = Math.min(60000, 2000 * 2 ** Math.min(5, this.failures++));
+      this.log("channel_waiting", { channel: this.id, reason: this.fault, delay });
+      this.timer = setTimeout(() => this.start(), delay);
+    }
+  }
+
+  snapshot() {
+    const ctx = this.current?.context;
+    return {
+      channel: this.id,
+      state: this.state,
+      fault: this.fault,
+      ready: ctx?.ready() ?? false,
+      compatibilityHttp: this.compatibilityHttp,
+      routes: this.config.routes.map((route) => {
+        const counts = ctx?.store.counts(route.id) ?? {};
+        const issues = ctx?.store.attention(route.id) ?? [];
+        return {
+          id: route.id,
+          type: route.chatType,
+          projects: route.tasks?.projects.length ?? 0,
+          active: (counts["inbox.running"] ?? 0) + (counts["inbox.dispatching"] ?? 0),
+          queued: (counts["inbox.queued"] ?? 0) + (counts["outbox.queued"] ?? 0),
+          attention: issues.length,
+          issues: issues.slice(0, 5).map((item) => ({
+            state: String(item.state),
+            direction: String(item.direction),
+            code: String(item.error ?? ""),
+            agent: item.agentId ? String(item.agentId) : null,
+          })),
+        };
+      }),
+    };
+  }
+
+  async invoke(agentId: string, group: string | undefined, action: Action, signal: AbortSignal) {
+    const ctx = this.current?.context;
+    if (!ctx || this.stop.signal.aborted || signal.aborted)
+      return { isError: true, text: "IM Bridge unavailable" };
+    const groups = this.config.routes.filter((r) => r.reviewers !== undefined);
+    const id = group ?? (groups.length === 1 ? groups[0]?.id : undefined);
+    const route = this.config.routes.find(
+      (r) =>
+        r.id === id &&
+        (r.reviewers !== undefined ||
+          (action.kind === "updates" &&
+            r.chatType === "p2p" &&
+            r.agent?.kind === "existing" &&
+            r.agent.agentId === agentId)),
+    );
+    if (!route || !/^[A-Za-z0-9_-]{1,256}$/.test(agentId))
+      return { isError: true, text: "Choose an authorized Feishu route." };
+    const unknown = {
+      isError: true,
+      text:
+        action.kind === "updates"
+          ? "Update check unconfirmed. Do not publish. Retry with the same cursor."
+          : "Request unconfirmed. Check delivery with the same idempotency key before retrying.",
+    };
+    let result = unknown;
+    const call = executeAction(ctx, { route, agentId, plugin: true }, action, (code, body) => {
+      result = { isError: code >= 400, text: JSON.stringify(body) };
+    });
+    this.calls.add(call);
+    try {
+      await call;
+      return result;
+    } catch {
+      return unknown;
+    } finally {
+      this.calls.delete(call);
+    }
+  }
+
+  async close() {
+    this.state = "stopped";
+    clearTimeout(this.timer);
+    this.stop.abort();
+    await this.launching;
+    await this.current?.close(this.calls);
+    delete this.current;
+  }
+}

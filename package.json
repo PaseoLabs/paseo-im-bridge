@@ -1,0 +1,47 @@
+{
+  "name": "paseo-im-bridge",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "bin": {
+    "paseo-feishu-bridge": "dist/cli.js",
+    "paseo-im-bridge": "dist/cli.js"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test": "tsx --test test/*.test.ts",
+    "start": "node dist/cli.js",
+    "typecheck": "tsc -p tsconfig.plugin.json && tsc -p tsconfig.client.json",
+    "lint": "oxlint index.client.tsx index.server.ts shared server",
+    "format": "oxfmt index.client.tsx index.server.ts shared server test",
+    "format:check": "oxfmt --check index.client.tsx index.server.ts shared server test"
+  },
+  "dependencies": {
+    "@getpaseo/client": "0.22.4",
+    "@larksuiteoapi/node-sdk": "1.76.0",
+    "@modelcontextprotocol/sdk": "1.32.2",
+    "axios": "1.20.0",
+    "zod": "^4.3.6"
+  },
+  "devDependencies": {
+    "@getpaseo/plugin": "0.22.4",
+    "@tanstack/react-query": "^5.90.0",
+    "@types/node": "^22.19.0",
+    "@types/react": "^19.2.0",
+    "oxfmt": "0.46.0",
+    "oxlint": "^1.33.0",
+    "react": "19.2.0",
+    "react-native": "0.83.2",
+    "tsx": "^4.20.6",
+    "typescript": "^5.9.3"
+  },
+  "description": "Connect Feishu and Lark chats to Paseo agents and workspaces, with threaded replies and live progress.",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/PaseoLabs/paseo-im-bridge.git"
+  },
+  "license": "MIT"
+}

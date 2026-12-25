@@ -1,0 +1,608 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Paseo } from "../server/paseo.js";
+import { Store } from "../server/store.js";
+import { TurnAccessChanged, type TimelineEvidence, type TurnAnchor } from "../server/timeline.js";
+import { config, identity } from "./helpers.js";
+import { DestinationUnavailableError } from "../server/source.js";
+
+function history(text: string) {
+  const entries: TimelineEvidence["entries"] = [
+    {
+      provider: "codex",
+      item: { type: "user_message", text: "request", clientMessageId: "om_request" },
+      turnId: "turn-a",
+      timestamp: "2026-10-24T00:00:00Z",
+      seqStart: 11,
+      seqEnd: 11,
+      sourceSeqRanges: [{ startSeq: 11, endSeq: 11 }],
+      collapsed: [],
+    },
+    {
+      provider: "codex",
+      item: { type: "assistant_message", text },
+      turnId: "turn-a",
+      timestamp: "2026-10-24T00:00:01Z",
+      seqStart: 12,
+      seqEnd: 12,
+      sourceSeqRanges: [{ startSeq: 12, endSeq: 12 }],
+      collapsed: [],
+    },
+  ];
+  return {
+    agentId: "agent-a",
+    epoch: "epoch-a",
+    reset: false,
+    staleCursor: false,
+    gap: false,
+    hasNewer: false,
+    hasOlder: false,
+    window: { minSeq: 1, maxSeq: 12, nextSeq: 13 },
+    entries,
+    agent: {
+      id: "agent-a",
+      status: "running",
+      activeTurn: { turnId: "turn-a" },
+      pendingPermissions: [] as unknown[],
+      capabilities: { supportsToolInvocations: true, supportsMcpServers: true },
+    },
+  };
+}
+
+test("completion received during history fetch cannot promote interim text to the final answer", async (t) => {
+  for (const snapshot of ["interim", "absent", "blank"] as const)
+    for (const finalReadFails of [false, true]) {
+      await t.test(
+        `${snapshot}: ${finalReadFails ? "post-terminal read failure" : "post-terminal final history"}`,
+        async (t) => {
+          const dir = mkdtempSync(join(tmpdir(), "feishu-paseo-"));
+          const store = new Store(dir, "test");
+          t.after(() => {
+            store.close();
+            rmSync(dir, { recursive: true, force: true });
+          });
+          const adapter = new Paseo(config(dir), store, () => {});
+          let first = true;
+          // Replace only the transport. Exercise the real adapter and durable terminal lookup.
+          Reflect.set(adapter, "client", {
+            isConnected: true,
+            getLastServerInfoMessage: () => ({ serverId: "server-a" }),
+            subscribeAgentTimeline: () => ({ ready: Promise.resolve(), release: async () => {} }),
+            fetchAgentTimeline: async () => {
+              if (first) {
+                first = false;
+                const capturedBeforeCompletion = history(
+                  snapshot === "blank" ? "" : "interim progress, not the answer",
+                );
+                if (snapshot === "absent") capturedBeforeCompletion.entries.pop();
+                // A later stream frame is persisted before the waiting RPC continuation resumes.
+                store.recordTerminal("agent-a", "turn-a", "completed");
+                return capturedBeforeCompletion;
+              }
+              if (finalReadFails) throw new Error("history temporarily unavailable");
+              return history("actual completed answer");
+            },
+          });
+          const anchor = JSON.stringify({
+            agentId: "agent-a",
+            messageId: "om_request",
+            epoch: "epoch-a",
+            seq: 10,
+            since: Date.now(),
+          });
+          if (finalReadFails)
+            await assert.rejects(
+              adapter.observe("agent-a", anchor),
+              /history temporarily unavailable/,
+            );
+          else
+            assert.deepEqual(await adapter.observe("agent-a", anchor), {
+              state: "completed",
+              text: "actual completed answer",
+            });
+        },
+      );
+    }
+});
+
+test("registered sender reply never falls back or recreates an unavailable original Agent", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "feishu-target-")),
+    store = new Store(dir, "test"),
+    cfg = config(dir);
+  t.after(() => {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  cfg.routes[0]!.senders.push({ agentId: "agent-b", tokenEnv: "TOKEN_B" });
+  const adapter = new Paseo(cfg, store, () => {}),
+    fetched: string[] = [],
+    loaded: string[] = [];
+  let unavailable = false,
+    creates = 0;
+  Reflect.set(adapter, "client", {
+    isConnected: true,
+    getLastServerInfoMessage: () => ({ serverId: "server-a" }),
+    fetchAgent: async (id: string) => {
+      fetched.push(id);
+      return unavailable ? null : { agent: { id, archivedAt: null, labels: {} } };
+    },
+    fetchAgentTimeline: async (id: string) => {
+      loaded.push(id);
+      return {};
+    },
+    createAgent: async () => {
+      creates++;
+      throw new Error("must not create replacement");
+    },
+  });
+  assert.equal(await adapter.ensure(cfg.routes[0]!, "om_from_b", "agent-b"), "agent-b");
+  assert.deepEqual(fetched, ["agent-b"]);
+  assert.deepEqual(loaded, ["agent-b"]);
+  unavailable = true;
+  for (const kind of ["existing", "per-thread"] as const) {
+    if (kind === "per-thread")
+      cfg.routes[0]!.agent = { kind, provider: "codex", cwd: "/tmp", modeId: "auto" };
+    await assert.rejects(
+      adapter.ensure(cfg.routes[0]!, "om_from_b", "agent-b"),
+      (error) => error instanceof DestinationUnavailableError && error.code === "agent_unavailable",
+    );
+  }
+  await assert.rejects(
+    adapter.ensure(cfg.routes[0]!, "om_from_b", "unregistered"),
+    (error) =>
+      error instanceof DestinationUnavailableError && error.code === "agent_not_authorized",
+  );
+  assert.equal(creates, 0);
+  assert.deepEqual(loaded, ["agent-b"]);
+  assert.equal(fetched.includes("agent-a"), false);
+});
+
+test("source identity uses exact live daemon Agent and workspace, rejecting archived or missing metadata", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "feishu-identity-")),
+    store = new Store(dir, "test");
+  t.after(() => {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const adapter = new Paseo(config(dir), store, () => {});
+  const actor = identity("agent-b");
+  const agent = {
+    id: actor.agentId,
+    title: actor.agentName,
+    workspaceId: actor.workspaceId,
+    archivedAt: null as string | null,
+  };
+  const workspace = {
+    id: actor.workspaceId,
+    title: actor.workspaceName,
+    name: "fallback",
+    archivingAt: null as string | null,
+  };
+  Reflect.set(adapter, "client", {
+    isConnected: true,
+    getLastServerInfoMessage: () => ({ serverId: "server-a" }),
+    fetchAgent: async () => ({ agent }),
+    fetchWorkspaces: async () => ({
+      entries: [{ ...workspace, id: `${workspace.id}-other` }, workspace],
+    }),
+  });
+  assert.deepEqual(await adapter.describe("agent-b"), actor);
+  agent.archivedAt = "2026-01-01";
+  await assert.rejects(adapter.describe("agent-b"), DestinationUnavailableError);
+  agent.archivedAt = null;
+  workspace.archivingAt = "2026-01-01";
+  await assert.rejects(adapter.describe("agent-b"), DestinationUnavailableError);
+  workspace.archivingAt = null;
+  workspace.id = "another-workspace";
+  await assert.rejects(adapter.describe("agent-b"), DestinationUnavailableError);
+});
+
+test("workspace attribution follows pagination and requires an exact ID even if filtering is not applied", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "feishu-workspaces-")),
+    store = new Store(dir, "test");
+  t.after(() => {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const adapter = new Paseo(config(dir), store, () => {}),
+    actor = identity();
+  Reflect.set(adapter, "client", {
+    isConnected: true,
+    getLastServerInfoMessage: () => ({ serverId: "server-a" }),
+    fetchAgent: async () => ({
+      agent: {
+        id: actor.agentId,
+        title: actor.agentName,
+        workspaceId: actor.workspaceId,
+        archivedAt: null,
+      },
+    }),
+    fetchWorkspaces: async (options: { page: { cursor?: string } }) =>
+      options.page.cursor === "next"
+        ? {
+            entries: [
+              {
+                id: actor.workspaceId,
+                title: actor.workspaceName,
+                name: "fallback",
+                archivingAt: null,
+              },
+            ],
+            pageInfo: { hasMore: false, nextCursor: null },
+          }
+        : {
+            entries: [{ id: "another", name: "wrong", archivingAt: null }],
+            pageInfo: { hasMore: true, nextCursor: "next" },
+          },
+  });
+  assert.deepEqual(await adapter.describe(actor.agentId), actor);
+});
+
+test("a PR workspace uses the matched project, deterministic IDs and its returned worktree path", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "bridge-pr-")),
+    store = new Store(dir, "test"),
+    cfg = config(dir);
+  t.after(() => {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const route = cfg.routes[0]!;
+  const project = { name: "product", projectId: "prj_product", repository: "example/product" };
+  route.tasks = { provider: "codex", modeId: "auto", projects: [project] };
+  const adapter = new Paseo(cfg, store, () => {});
+  let workspaceId = "",
+    created = 0,
+    agent: Record<string, unknown> | undefined;
+  Reflect.set(adapter, "client", {
+    isConnected: true,
+    getLastServerInfoMessage: () => ({ serverId: "server-a" }),
+    fetchAgent: async () => (agent ? { agent } : null),
+    createWorkspace: async (input: { workspaceId: string; source: object }) => {
+      created++;
+      workspaceId = input.workspaceId;
+      assert.deepEqual(input.source, {
+        kind: "worktree",
+        projectId: "prj_product",
+        action: "checkout",
+        checkoutSource: { kind: "change_request", forge: "github", number: 72 },
+      });
+      return {
+        workspace: {
+          id: workspaceId,
+          projectId: project.projectId,
+          workspaceDirectory: "/host/worktree",
+        },
+      };
+    },
+    createAgent: async (input: {
+      agentId: string;
+      workspaceId: string;
+      cwd: string;
+      labels: object;
+    }) => {
+      assert.equal(input.cwd, "/host/worktree");
+      assert.equal(input.workspaceId, workspaceId);
+      agent = { id: input.agentId, workspaceId, labels: input.labels };
+      return agent;
+    },
+  });
+  const target = { project, pr: 72 };
+  const id = await adapter.ensure(route, "topic", undefined, target);
+  assert.equal(await adapter.ensure(route, "topic", undefined, target), id);
+  assert.equal(await adapter.ensure(route, "topic", id, target), id);
+  assert.equal(created, 1);
+});
+
+test("operator recovery keeps the topic but does not reuse its failed daemon receipt or replay ambiguous sends", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "bridge-recover-")),
+    store = new Store(dir, "test"),
+    cfg = config(dir);
+  t.after(() => {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const route = cfg.routes[0]!,
+    project = { name: "api", projectId: "prj_api", repository: "example/api" },
+    target = { project, pr: 7 };
+  route.tasks = { provider: "codex", modeId: "auto", projects: [project] };
+  store.accept(
+    {
+      messageId: "root",
+      conversation: "root",
+      routeId: route.id,
+      senderId: "ou_person",
+      senderType: "user",
+      text: "design",
+    },
+    false,
+    true,
+  );
+  store.chooseProject(store.getJob("root")!, target);
+  const attempts: Array<{ workspaceId: string; idempotencyKey: string }> = [];
+  let failed = true;
+  const adapter = new Paseo(cfg, store, () => {});
+  Reflect.set(adapter, "client", {
+    isConnected: true,
+    getLastServerInfoMessage: () => ({ serverId: "server-a" }),
+    fetchAgent: async () => null,
+    createWorkspace: async (input: (typeof attempts)[number]) => {
+      attempts.push(input);
+      return failed
+        ? { error: "forge failed" }
+        : {
+            workspace: {
+              id: input.workspaceId,
+              projectId: project.projectId,
+              workspaceDirectory: dir,
+            },
+          };
+    },
+    createAgent: async (input: { agentId: string; workspaceId: string; labels: object }) => ({
+      ...input,
+      id: input.agentId,
+    }),
+  });
+  await assert.rejects(adapter.ensure(route, "root", undefined, target), /workspace_create_failed/);
+  store.setJob("root", "unknown", "agent", "anchor", "dispatch_ack_unknown");
+  assert.equal(store.retryWorkspace("root"), false);
+  store.setJob("root", "failed", null, null, "workspace_create_failed");
+  assert.equal(store.retryWorkspace("root"), true);
+  assert.equal(store.retryWorkspace("root"), false);
+  failed = false;
+  await adapter.ensure(route, "root", undefined, target);
+  assert.notEqual(attempts[0]!.workspaceId, attempts[1]!.workspaceId);
+  assert.notEqual(attempts[0]!.idempotencyKey, attempts[1]!.idempotencyKey);
+  assert.equal(store.getJob("root")?.state, "queued");
+});
+
+test("cooperative access requires a live exclusively owned turn and a capable provider; never replaces on refusal", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "feishu-access-")),
+    store = new Store(dir, "test");
+  t.after(() => {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const adapter = new Paseo(config(dir), store, () => {});
+  const page = history("work"),
+    owner = JSON.stringify({
+      agentId: "agent-a",
+      messageId: "om_request",
+      seq: 10,
+      epoch: "epoch-a",
+      since: Date.now(),
+      idleBoundary: true,
+    });
+  Reflect.set(adapter, "client", {
+    isConnected: true,
+    getLastServerInfoMessage: () => ({
+      serverId: "server-a",
+      features: { nonAgentMessageQueue: true },
+    }),
+    fetchAgent: async () => ({ agent: page.agent }),
+    fetchAgentTimeline: async () => page,
+    subscribeAgentTimeline: () => ({ ready: Promise.resolve(), release: async () => {} }),
+    sendAgentMessage: () => assert.fail("must not use steer-or-replace"),
+    cancelAgent: () => assert.fail("unguarded stop"),
+  });
+  assert.equal(await adapter.turnAccess("agent-a", null), "wait");
+  assert.equal(await adapter.turnAccess("agent-a", owner), "steer");
+  const claimed = JSON.parse(
+    (await adapter.correctionAnchor("agent-a", "om_new", owner))!,
+  ) as TurnAnchor;
+  assert.equal(claimed.cooperative?.rootId, "om_request");
+  assert.equal(claimed.cooperative?.afterSeq, 12);
+  assert.equal(await adapter.correctionAnchor("agent-a", "om_next", JSON.stringify(claimed)), null);
+  page.entries.push({
+    ...page.entries[1]!,
+    seqStart: 13,
+    seqEnd: 13,
+    item: {
+      type: "tool_call",
+      name: "paseo.feishu_check_updates",
+      callId: "check",
+      status: "completed",
+      error: null,
+      detail: {
+        type: "unknown",
+        input: {},
+        output: {
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify({
+                receipt: claimed.cooperative!.receipt,
+                messages: [{ messageId: "om_new" }],
+              }),
+            },
+          ],
+        },
+      },
+    },
+  });
+  page.window = { minSeq: 1, maxSeq: 13, nextSeq: 14 };
+  const next = JSON.parse(
+    (await adapter.correctionAnchor("agent-a", "om_next", JSON.stringify(claimed)))!,
+  ) as TurnAnchor;
+  assert.equal(next.cooperative?.rootId, "om_request");
+  assert.equal(next.cooperative?.turnId, "turn-a");
+  assert.equal(next.cooperative?.afterSeq, 13);
+  assert.notEqual(next.cooperative?.receipt, claimed.cooperative?.receipt);
+  page.agent.pendingPermissions.push({});
+  assert.equal(await adapter.turnAccess("agent-a", owner), "permission");
+  assert.equal(await adapter.correctionAnchor("agent-a", "om_new", owner), null);
+  page.agent.pendingPermissions.pop();
+  page.agent.capabilities.supportsMcpServers = false;
+  assert.equal(await adapter.turnAccess("agent-a", owner), "wait");
+  await assert.rejects(adapter.send("agent-a", "om_new", "work"), TurnAccessChanged);
+  page.agent.capabilities.supportsMcpServers = true;
+  page.agent.activeTurn.turnId = "different";
+  assert.equal(await adapter.turnAccess("agent-a", owner), "wait");
+  page.agent.activeTurn.turnId = "turn-a";
+  page.entries.push({
+    ...page.entries[0]!,
+    item: { type: "user_message", text: "joined", clientMessageId: "not-from-this-topic" },
+  });
+  assert.equal(await adapter.turnAccess("agent-a", owner), "wait");
+  assert.equal(await adapter.correctionAnchor("agent-a", "om_new", owner), null);
+});
+
+test("idle admissions use the host user queue even if another turn races; old hosts never fall back to interrupt", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "feishu-queue-")),
+    store = new Store(dir, "test");
+  t.after(() => {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const adapter = new Paseo(config(dir), store, () => {});
+  let supported = false,
+    sends = 0;
+  const page = history("");
+  page.entries.length = 0;
+  Reflect.set(adapter, "client", {
+    isConnected: true,
+    getLastServerInfoMessage: () => ({
+      serverId: "server-a",
+      features: { nonAgentMessageQueue: supported, agentMessageQueue: supported },
+    }),
+    fetchAgent: async () => ({
+      agent: { id: "agent-a", status: "idle", activeTurn: null, pendingPermissions: [] },
+    }),
+    sendAgentMessage: async (agentId: string, text: string, options: unknown) => {
+      sends++;
+      assert.equal(agentId, "agent-a");
+      assert.equal(text, "work");
+      assert.deepEqual(options, { messageId: "om_request", activeTurnBehavior: "queue" });
+      return { deliveryStatus: "queued", messageId: "om_request" };
+    },
+    subscribeAgentTimeline: () => ({ ready: Promise.resolve(), release: async () => {} }),
+    fetchAgentTimeline: async () => page,
+    listAgentQueue: async () => ({ held: false, items: sends ? [{ id: "om_request" }] : [] }),
+  });
+  await assert.rejects(adapter.send("agent-a", "om_request", "work"), TurnAccessChanged);
+  assert.equal(sends, 0);
+  supported = true;
+  assert.equal(await adapter.send("agent-a", "om_request", "work"), "queued");
+  assert.equal(sends, 1);
+  assert.equal(await adapter.turnAccess("agent-a", null), "wait");
+  const oldAnchor = JSON.stringify({
+    agentId: "agent-a",
+    messageId: "om_request",
+    epoch: "epoch-a",
+    seq: 10,
+    since: 0,
+  });
+  assert.deepEqual(await adapter.observe("agent-a", oldAnchor), { state: "running" });
+});
+
+test("live tool activity follows only the verified prompt and starts over after a delivered correction", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "feishu-activity-")),
+    store = new Store(dir, "test");
+  t.after(() => {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const adapter = new Paseo(config(dir), store, () => {});
+  const page = history("private");
+  Reflect.set(adapter, "client", {
+    isConnected: true,
+    getLastServerInfoMessage: () => ({ serverId: "server-a" }),
+    subscribeAgentTimeline: () => ({ ready: Promise.resolve(), release: async () => {} }),
+    fetchAgentTimeline: async () => page,
+  });
+  const base = {
+    routeId: "team",
+    conversation: "om_request",
+    senderType: "user" as const,
+    senderId: "ou_person",
+    privateReceipt: true as const,
+    text: "question",
+  };
+  const anchor = {
+    agentId: "agent-a",
+    messageId: "om_request",
+    epoch: "epoch-a",
+    seq: 10,
+    since: 0,
+  };
+  const add = (seq: number, name: string, output: unknown = null) =>
+    page.entries.push({
+      ...page.entries[0]!,
+      seqStart: seq,
+      seqEnd: seq,
+      item: {
+        type: "tool_call",
+        name,
+        callId: String(seq),
+        status: "completed",
+        error: null,
+        detail: { type: "unknown", input: "secret", output },
+      },
+    });
+  store.accept({ ...base, messageId: "om_request" });
+  add(13, "web_search");
+  add(14, "web_search");
+  await adapter.observe("agent-a", JSON.stringify(anchor));
+  assert.equal(store.pendingFeedback()[0]?.activity, "查资料 ×2");
+  store.accept({ ...base, messageId: "om_new" });
+  const receipt = "a7c20dbf-1a74-4e8f-b1ac-3c5e2b50ffa7";
+  const correction = JSON.stringify({
+    ...anchor,
+    messageId: "om_new",
+    cooperative: { rootId: "om_request", turnId: "turn-a", afterSeq: 14, receipt },
+  });
+  add(15, "shell");
+  await adapter.observe("agent-a", correction);
+  assert.equal(store.pendingFeedback()[1]?.activity, null);
+  add(16, "paseo.feishu_check_updates", { receipt, messages: [{ messageId: "om_new" }] });
+  add(17, "apply_patch");
+  await adapter.observe("agent-a", correction);
+  assert.equal(store.pendingFeedback()[1]?.activity, "修改文件");
+  assert.equal(store.pendingFeedback()[0]?.activity, "查资料 ×2");
+});
+
+test("a failed or released timeline subscription is replaced without replaying the turn", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "feishu-resubscribe-")),
+    store = new Store(dir, "test");
+  t.after(() => {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const adapter = new Paseo(config(dir), store, () => {});
+  const listeners: Array<(event: unknown) => void> = [];
+  Reflect.set(adapter, "client", {
+    isConnected: true,
+    getLastServerInfoMessage: () => ({ serverId: "server-a" }),
+    subscribeAgentTimeline: (_id: string, listener: (event: unknown) => void) => {
+      listeners.push(listener);
+      return {
+        ready: listeners.length === 1 ? Promise.reject(Error("timeout")) : Promise.resolve(),
+        release: async () => {},
+      };
+    },
+    fetchAgentTimeline: async () => history("interim"),
+  });
+  const observe = () =>
+    adapter.observe(
+      "agent-a",
+      JSON.stringify({
+        agentId: "agent-a",
+        messageId: "om_request",
+        epoch: "epoch-a",
+        seq: 10,
+        since: 0,
+      }),
+    );
+  await assert.rejects(observe(), /timeout/);
+  await observe();
+  await observe();
+  assert.equal(listeners.length, 2);
+  const error = { type: "agent.timeline.error", payload: { agentId: "agent-a", error: "closed" } };
+  listeners[1]!(error);
+  await observe();
+  listeners[1]!(error);
+  await observe();
+  assert.equal(listeners.length, 3);
+});

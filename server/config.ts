@@ -1,0 +1,261 @@
+import { readFileSync, statSync } from "node:fs";
+import { resolve, dirname } from "node:path";
+import { z } from "zod";
+
+const id = z.string().min(1).max(256);
+const envName = z.string().regex(/^[A-Z][A-Z0-9_]*$/);
+const recipients = z.record(
+  z.string().trim().min(1).max(64),
+  z.string().regex(/^ou_[A-Za-z0-9_-]+$/),
+);
+const existing = z.object({ kind: z.literal("existing"), agentId: id }).strict();
+const perThread = z
+  .object({
+    kind: z.literal("per-thread"),
+    provider: id,
+    cwd: z.string().min(1),
+    modeId: id,
+  })
+  .strict();
+const routeSchema = z
+  .object({
+    id: z.string().regex(/^[a-zA-Z0-9_-]+$/),
+    chatId: id,
+    chatType: z.enum(["group", "p2p"]),
+    userIds: z.array(id).default([]),
+    botIds: z.array(id).default([]),
+    mentionUserIds: z.array(id).default([]),
+    senders: z.array(z.object({ agentId: id, tokenEnv: envName }).strict()).default([]),
+    agent: z.discriminatedUnion("kind", [existing, perThread]).optional(),
+    reviewers: recipients.optional(),
+    viewerTokenFile: id.optional(),
+    tasks: z
+      .object({
+        provider: id,
+        modeId: id,
+        reactions: z.boolean().optional(),
+        progress: z.boolean().optional(),
+        projects: z
+          .array(
+            z
+              .object({
+                name: z.string().regex(/^[\p{L}\p{N}_.-]{1,64}$/u),
+                aliases: z.array(z.string().trim().min(1).max(64)).optional(),
+                coordinationProject: id.optional(),
+                projectId: id,
+                repository: z.string().regex(/^[a-z0-9_.-]+\/[a-z0-9_.-]+$/i),
+              })
+              .strict(),
+          )
+          .min(1)
+          .max(50),
+        defaultProject: id.optional(),
+      })
+      .strict()
+      .optional(),
+    people: recipients.default({}),
+    allowGroupUserReplies: z.boolean().default(false),
+  })
+  .strict();
+export const configSchema = z
+  .object({
+    stateDir: z.string().min(1),
+    port: z.number().int().min(1024).max(65535).default(18767),
+    feishu: z
+      .object({
+        appId: z.string().regex(/^cli_[0-9a-fA-F]{16}$/),
+        appSecretEnv: envName,
+        tenantKey: id,
+        domain: z.enum(["feishu", "lark"]).default("feishu"),
+      })
+      .strict(),
+    paseo: z
+      .object({
+        url: z.url(),
+        serverId: id,
+        passwordEnv: envName.optional(),
+        pluginTokenFile: id.optional(),
+      })
+      .strict(),
+    routes: z.array(routeSchema).min(1),
+  })
+  .strict()
+  .superRefine((config, ctx) => {
+    for (const field of ["id", "chatId"] as const) {
+      if (new Set(config.routes.map((r) => r[field])).size !== config.routes.length)
+        ctx.addIssue({
+          code: "custom",
+          message: `routes require unique ${field}`,
+          path: ["routes"],
+        });
+    }
+    const senderKeys = config.routes.flatMap((route) =>
+      route.senders.map((sender) => sender.tokenEnv),
+    );
+    if (new Set(senderKeys).size !== senderKeys.length)
+      ctx.addIssue({
+        code: "custom",
+        message: "Each agent/route credential requires a unique tokenEnv",
+        path: ["routes"],
+      });
+    for (const route of config.routes) {
+      if (route.tasks) {
+        const { projects, defaultProject } = route.tasks;
+        if (
+          !route.reviewers ||
+          !route.userIds.length ||
+          (["name", "projectId", "repository"] as const).some(
+            (key) => new Set(projects.map((p) => p[key].toLowerCase())).size !== projects.length,
+          ) ||
+          projects.some(
+            (p) =>
+              p.coordinationProject &&
+              !projects.some(
+                (root) =>
+                  root !== p && root.name === p.coordinationProject && !root.coordinationProject,
+              ),
+          ) ||
+          (defaultProject && !projects.some((p) => p.name === defaultProject))
+        )
+          ctx.addIssue({
+            code: "custom",
+            message:
+              "Tasks require a group review route, authorized initiators and distinct registered projects",
+            path: ["routes"],
+          });
+      }
+      const people = Object.keys(route.people);
+      const reviewers = route.reviewers;
+      if (reviewers !== undefined) {
+        if (
+          route.chatType !== "group" ||
+          route.agent ||
+          route.senders.length ||
+          route.botIds.length ||
+          route.mentionUserIds.length
+        )
+          ctx.addIssue({
+            code: "custom",
+            message: "Review routes require a group with no legacy sender or default agent",
+            path: ["routes"],
+          });
+        if (people.some((name) => Object.hasOwn(reviewers, name)))
+          ctx.addIssue({
+            code: "custom",
+            message: "People and reviewers in a group must have distinct aliases",
+            path: ["routes"],
+          });
+      } else if (
+        !route.agent ||
+        !route.userIds.length ||
+        route.allowGroupUserReplies ||
+        people.length
+      ) {
+        ctx.addIssue({
+          code: "custom",
+          message: "Standard routes require an agent and an authorized user",
+          path: ["routes"],
+        });
+      }
+      if (new Set(route.senders.map((sender) => sender.agentId)).size !== route.senders.length)
+        ctx.addIssue({
+          code: "custom",
+          message: "A route cannot repeat a sender agentId",
+          path: ["routes"],
+        });
+    }
+    const url = new URL(config.paseo.url);
+    if (url.username || url.password || !["ws:", "wss:"].includes(url.protocol))
+      ctx.addIssue({
+        code: "custom",
+        message: "Paseo requires a credential-free ws/wss URL",
+        path: ["paseo", "url"],
+      });
+    if (url.protocol === "ws:" && !["localhost", "127.0.0.1", "[::1]"].includes(url.hostname))
+      ctx.addIssue({
+        code: "custom",
+        message: "Remote Paseo connections require wss",
+        path: ["paseo", "url"],
+      });
+  });
+export type Config = z.infer<typeof configSchema> & { hideProgressDetails?: boolean };
+export type Route = Config["routes"][number];
+export interface Secrets {
+  appSecret: string;
+  paseoPassword?: string;
+  tokens: Map<string, string>;
+  viewers?: Map<string, string>;
+}
+
+export function loadConfig(path: string): Config {
+  const config = configSchema.parse(JSON.parse(readFileSync(path, "utf8")));
+  const configDir = dirname(resolve(path));
+  config.stateDir = resolve(configDir, config.stateDir);
+  for (const route of config.routes) {
+    if (route.viewerTokenFile) route.viewerTokenFile = resolve(configDir, route.viewerTokenFile);
+    if (route.agent?.kind === "per-thread") route.agent.cwd = resolve(configDir, route.agent.cwd);
+  }
+  return config;
+}
+export function loadSecrets(config: Config, env: NodeJS.ProcessEnv = process.env): Secrets {
+  const required = (name: string): string => {
+    const value = env[name];
+    if (!value || value.trim() !== value) throw new Error("missing_credential");
+    return value;
+  };
+  const tokens = new Map(
+    config.routes.flatMap((route) =>
+      route.senders.map((sender) => [sender.tokenEnv, required(sender.tokenEnv)] as const),
+    ),
+  );
+  if (
+    [...tokens.values()].some((token) => token.length < 32) ||
+    new Set(tokens.values()).size !== tokens.size
+  )
+    throw new Error("Outbound tokens must be distinct and at least 32 characters");
+  const result: Secrets = { appSecret: required(config.feishu.appSecretEnv), tokens };
+  result.viewers = new Map();
+  const used = new Set(tokens.values());
+  for (const route of config.routes) {
+    if (!route.viewerTokenFile) continue;
+    const value = readTokenFile(route.viewerTokenFile);
+    if (used.has(value)) throw new Error("Viewer credentials must be distinct");
+    used.add(value);
+    result.viewers.set(route.id, value);
+  }
+  if (config.paseo.passwordEnv) result.paseoPassword = required(config.paseo.passwordEnv);
+  return result;
+}
+export function allowedSender(route: Route, id: string, kind: "user" | "bot"): boolean {
+  if (kind === "user")
+    return (
+      route.allowGroupUserReplies ||
+      route.userIds.includes(id) ||
+      Object.values(route.people).includes(id)
+    );
+  return route.reviewers ? Object.values(route.reviewers).includes(id) : route.botIds.includes(id);
+}
+export function allowedTaskSender(
+  route: Route,
+  sender: { senderType: string; senderId: string },
+  assigned: boolean,
+): boolean {
+  return Boolean(
+    route.tasks &&
+    sender.senderType === "user" &&
+    (route.userIds.includes(sender.senderId) ||
+      (assigned && Object.values(route.people).includes(sender.senderId))),
+  );
+}
+export function allowedMention(route: Route, id: string): boolean {
+  if (!route.reviewers) return route.mentionUserIds.includes(id);
+  return Object.values(route.reviewers).includes(id) || Object.values(route.people).includes(id);
+}
+export function readTokenFile(path: string): string {
+  const stat = statSync(path);
+  if (!stat.isFile() || (stat.mode & 0o077) !== 0)
+    throw new Error("Token file must be private (chmod 600)");
+  const token = readFileSync(path, "utf8").trim();
+  if (token.length < 32) throw new Error("Token must contain at least 32 characters");
+  return token;
+}

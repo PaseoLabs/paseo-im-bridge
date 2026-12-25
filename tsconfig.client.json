@@ -1,0 +1,19 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "rootDir": ".",
+    "jsx": "react-jsx",
+    "lib": [
+      "ES2023"
+    ],
+    "types": [
+      "react"
+    ],
+    "noEmit": true
+  },
+  "include": [
+    "shared/**/*.ts",
+    "index.client.tsx",
+    "client/**/*.tsx"
+  ]
+}
