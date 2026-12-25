@@ -606,3 +606,114 @@ test("a failed or released timeline subscription is replaced without replaying t
   await observe();
   assert.equal(listeners.length, 3);
 });
+
+function timelineFixture(t: import("node:test").TestContext) {
+  const dir = mkdtempSync(join(tmpdir(), "bridge-events-"));
+  const store = new Store(dir, "test");
+  t.after(() => {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const logs: string[] = [];
+  const port = new Paseo(config(dir), store, (code) => logs.push(code));
+  const released: string[] = [];
+  const listeners: Array<(type: string) => void> = [];
+  Reflect.set(port, "client", {
+    isConnected: true,
+    getLastServerInfoMessage: () => ({ serverId: "server-a" }),
+    subscribeAgentTimeline: (agentId: string, listener: (message: unknown) => void) => {
+      listeners.push((type) =>
+        listener({ type: "agent_stream", payload: { agentId, event: { type, turnId: "turn-a" } } }),
+      );
+      return {
+        ready: Promise.resolve(),
+        release: async () => {
+          released.push(agentId);
+        },
+      };
+    },
+    fetchAgentTimeline: async (id: string) => {
+      const page = history("confirmed " + id);
+      return { ...page, agentId: id, agent: { ...page.agent, id } };
+    },
+    close: async () => {},
+  });
+  const observe = (agentId: string) =>
+    port.observe(
+      agentId,
+      JSON.stringify({
+        agentId,
+        messageId: "om_request",
+        epoch: "epoch-a",
+        seq: 10,
+        since: Date.now(),
+      }),
+    );
+  return { store, port, listeners, logs, observe, released };
+}
+
+test("failed terminal persistence affects only the corresponding turn and never authorizes a stale success", async (t) => {
+  const f = timelineFixture(t);
+  await Promise.all([f.observe("agent-a"), f.observe("agent-b")]);
+  const original = f.store.recordTerminal.bind(f.store);
+  original("agent-a", "turn-a", "completed");
+  t.mock.method(f.store, "recordTerminal", (...args: Parameters<Store["recordTerminal"]>) => {
+    if (args[0] === "agent-a") throw Error("simulated write failure");
+    original(...args);
+  });
+  f.listeners[0]!("turn_failed");
+  f.listeners[1]!("turn_completed");
+  assert.equal(f.port.capabilities().connected, true);
+  assert.deepEqual(f.logs, ["paseo_terminal_persistence_failed"]);
+  assert.deepEqual(await f.observe("agent-a"), {
+    state: "unknown",
+    code: "terminal_persistence_failed",
+  });
+  assert.deepEqual(await f.observe("agent-b"), { state: "completed", text: "confirmed agent-b" });
+  t.mock.restoreAll();
+  assert.deepEqual(await f.observe("agent-a"), {
+    state: "unknown",
+    code: "conflicting_terminal_events",
+  });
+});
+
+test("a transient terminal write is retried before publishing a verified response", async (t) => {
+  const f = timelineFixture(t);
+  await f.observe("agent-a");
+  t.mock.method(
+    f.store,
+    "recordTerminal",
+    () => {
+      throw Error("temporary");
+    },
+    { times: 1 },
+  );
+  f.listeners[0]!("turn_completed");
+  assert.equal(f.store.terminal("agent-a", "turn-a"), undefined);
+  assert.deepEqual(await f.observe("agent-a"), { state: "completed", text: "confirmed agent-a" });
+  assert.equal(f.store.terminal("agent-a", "turn-a"), "completed");
+});
+
+test("idle subscriptions release once, active agents stay subscribed, and stale callbacks are ignored", async (t) => {
+  const f = timelineFixture(t);
+  let now = 1000;
+  t.mock.method(Date, "now", () => now);
+  await Promise.all([f.observe("agent-a"), f.observe("agent-b")]);
+  now += 59000;
+  f.port.releaseIdle(() => false);
+  assert.deepEqual(f.released, []);
+  now += 1001;
+  f.port.releaseIdle((id) => id === "agent-b");
+  f.port.releaseIdle((id) => id === "agent-b");
+  assert.deepEqual(f.released, ["agent-a"]);
+  await f.observe("agent-b");
+  await f.observe("agent-a");
+  assert.equal(f.listeners.length, 3);
+  f.listeners[0]!("turn_failed");
+  assert.equal(f.store.terminal("agent-a", "turn-a"), undefined);
+  f.listeners[2]!("turn_completed");
+  assert.deepEqual(await f.observe("agent-a"), { state: "completed", text: "confirmed agent-a" });
+  await f.port.close();
+  f.listeners[1]!("turn_canceled");
+  assert.equal(f.store.terminal("agent-b", "turn-a"), undefined);
+});

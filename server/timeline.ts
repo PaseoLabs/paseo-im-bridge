@@ -155,6 +155,7 @@ export function selectResponse(
   const end = terminal(own.turnId);
   if (end && ["failed", "canceled", "rate_limited", "busy", "network", "quota"].includes(end))
     return { state: "failed", code: `turn_${end}` };
+  if (end === "unconfirmed") return { state: "unknown", code: "terminal_persistence_failed" };
   if (end === "conflict") return { state: "unknown", code: "conflicting_terminal_events" };
   if (end !== "completed") {
     if (state.activeTurnId === own.turnId && state.pendingPermissions)

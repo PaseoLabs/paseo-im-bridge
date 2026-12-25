@@ -29,6 +29,7 @@ const routeSchema = z
     senders: z.array(z.object({ agentId: id, tokenEnv: envName }).strict()).default([]),
     agent: z.discriminatedUnion("kind", [existing, perThread]).optional(),
     reviewers: recipients.optional(),
+    proactiveWorkspaceIds: z.array(id.trim().min(1)).max(256).optional(),
     viewerTokenFile: id.optional(),
     assistant: z.enum(["managed", "existing"]).optional(),
     workspaceRouting: z
@@ -37,6 +38,20 @@ const routeSchema = z
         z
           .object({
             projectIds: z.union([z.literal("all"), z.array(id).min(1)]),
+            projectAliases: z
+              .record(
+                id,
+                z
+                  .array(
+                    z
+                      .string()
+                      .trim()
+                      .regex(/^[\p{L}\p{N}_.-]{1,32}$/u),
+                  )
+                  .min(1)
+                  .max(8),
+              )
+              .optional(),
             provider: id,
             modeId: id,
           })
@@ -150,6 +165,16 @@ export const configSchema = z
         path: ["routes"],
       });
     for (const route of config.routes) {
+      if (
+        route.proactiveWorkspaceIds &&
+        (!route.reviewers || route.proactiveWorkspaceIds.includes("*"))
+      ) {
+        ctx.addIssue({
+          code: "custom",
+          message: "Proactive sends require explicit workspace IDs on a group review route",
+          path: ["routes", route.id, "proactiveWorkspaceIds"],
+        });
+      }
       if (route.assistant) {
         const agentId = route.agent?.kind === "existing" ? route.agent.agentId : undefined;
         if (
@@ -336,6 +361,13 @@ export function allowedTaskSender(
     sender.senderType === "user" &&
     (route.userIds.includes(sender.senderId) ||
       (assigned && Object.values(route.people).includes(sender.senderId))),
+  );
+}
+export function allowsProactiveSend(route: Route, workspaceId: string) {
+  return (
+    route.chatType === "group" &&
+    !!route.reviewers &&
+    route.proactiveWorkspaceIds?.includes(workspaceId) === true
   );
 }
 export function allowedMention(route: Route, id: string): boolean {

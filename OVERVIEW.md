@@ -14,5 +14,5 @@ Use Paseo 0.22.4 or later, Node.js 22.13 or later and the default plugin ID `im-
 
 - Incoming messages and attachments reach the selected agent and may be sent to its model provider. Replies and enabled progress details are visible to members of the destination chat.
 - Senders can request work with the agent's existing permissions. Only connect trusted users and workspaces. Approval requests stay in Paseo.
-- Configuring a group with `reviewers`, even an empty map, exposes group sending tools and recipient aliases to interactive agents with workspaces on the host. The external CLI sender list does not restrict these tools.
+- Group posts initiated from Paseo are off by default. Set `proactiveWorkspaceIds` for each trusted group. Existing thread replies require a matching agent. The optional external CLI uses separate sender credentials.
 - The local SQLite database retains message text, delivery records and conversation mappings without automatic expiry. Deleting it also removes duplicate protection. The optional local HTTP interface is off by default.

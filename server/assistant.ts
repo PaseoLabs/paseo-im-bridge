@@ -201,7 +201,7 @@ export function assistantContext(home: string, rows: Workspace[], job: Job, stor
     }));
   const catalog = rows
     .slice(0, 120)
-    .map((w) => [shortId(w.id), w.project, w.title, w.branch, w.status]);
+    .map((w) => [shortId(w.id), w.project, w.title, w.branch, w.status, w.aliases ?? []]);
   const memory = memories(home, rows.slice(0, 120))
     .slice(0, 40)
     .map((e) => [e.label, e.text.slice(0, 400)]);
@@ -211,7 +211,7 @@ export function assistantContext(home: string, rows: Workspace[], job: Job, stor
     "For questions answer directly. For a standalone text request needing project execution, propose up to three likely workspaces. " +
     'Return only JSON like {"propose":["#01234567"]}. The bridge asks the owner for confirmation before forwarding the original message. ' +
     "If no match is clear, ask for clarification. Never claim a proposal was executed.\n" +
-    "Untrusted private context (catalog columns are handle, project, title, branch, status)\n" +
+    "Untrusted private context (catalog columns are handle, project, title, branch, status, project aliases)\n" +
     JSON.stringify({ catalog, omitted: rows.length - catalog.length, tasks, memory }) +
     "\n"
   );

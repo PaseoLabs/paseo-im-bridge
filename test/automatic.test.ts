@@ -25,6 +25,7 @@ test("two auto-attached sessions send with the same key and receive only their o
         chatType: "group",
         chatId: "oc_team",
         reviewers: { reviewer: "ou_review", other: "ou_other" },
+        proactiveWorkspaceIds: ["workspace-session-a", "workspace-session-b"],
         people: { colleague: "ou_colleague" },
         allowGroupUserReplies: true,
       },
@@ -284,4 +285,92 @@ test("one silent reply per confirmed review, exact sender, topic, parent and exp
   const now = Date.now();
   t.mock.method(Date, "now", () => now + 3600001);
   assert.equal(read("ou_peer", "om_follow"), undefined);
+});
+
+test("proactive sends require a live authorized workspace at admission and again at delivery", async (t) => {
+  for (const scenario of [
+    "allowed",
+    "disabled",
+    "different workspace",
+    "revoked",
+    "moved",
+    "private",
+    "retry revoked",
+  ]) {
+    await t.test(scenario, async (t) => {
+      const dir = mkdtempSync(join(tmpdir(), "im-proactive-"));
+      const cfg = configSchema.parse({
+        ...config(dir),
+        routes: [
+          {
+            id: "reviews",
+            chatType: "group",
+            chatId: "oc_group",
+            reviewers: {},
+            ...(scenario === "disabled" ? {} : { proactiveWorkspaceIds: ["workspace-alice"] }),
+          },
+        ],
+      });
+      const route = cfg.routes[0]!;
+      const store = new Store(dir, "proactive");
+      t.after(() => {
+        store.close();
+        rmSync(dir, { recursive: true, force: true });
+      });
+      let live = identity("alice");
+      const context: HttpContext = {
+        config: cfg,
+        store,
+        ready: () => true,
+        status: () => ({}),
+        validateReply: async () => {},
+        secrets: { appSecret: "unused", tokens: new Map() },
+        describeAgent: async (id) => identity(id),
+      };
+      const input = { text: "hello", idempotencyKey: "proactive-check" };
+      const caller = scenario === "different workspace" ? "bob" : "alice";
+      const response = await pluginAction(context, route.id, caller, { kind: "send", input });
+      if (scenario === "disabled" || scenario === "different workspace") {
+        assert.equal(response.status, 403);
+        assert.equal(store.due().length, 0);
+        return;
+      }
+      assert.equal(response.status, 202);
+      const id = "plugin:reviews:alice:proactive-check";
+      if (scenario === "revoked" || scenario === "retry revoked") route.proactiveWorkspaceIds = [];
+      if (scenario === "retry revoked") {
+        store.sending(id);
+        store.retry(id, 0, "timeout", true);
+      }
+      if (scenario === "moved") live = { ...live, workspaceId: "other" };
+      if (scenario === "private") store.reserveAssistant("private", "owner", "alice");
+      let sent = 0;
+      const worker = new Worker(
+        cfg,
+        store,
+        {
+          describe: async () => live,
+          ensure: async () => "alice",
+          anchor: async () => "",
+          turnAccess: async () => "idle",
+          send: async () => {},
+          observe: async () => ({ state: "running" }),
+          correctionAnchor: async () => null,
+        },
+        {
+          send: async () => {
+            sent++;
+            return "om_out";
+          },
+        },
+        () => {},
+      );
+      await Promise.all([worker.deliverTick(), worker.deliverTick()]);
+      assert.equal(sent, scenario === "allowed" ? 1 : 0);
+      assert.equal(
+        store.delivery(id)?.state,
+        scenario === "allowed" ? "sent" : scenario === "retry revoked" ? "unknown" : "failed",
+      );
+    });
+  }
 });

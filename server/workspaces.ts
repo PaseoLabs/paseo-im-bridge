@@ -25,6 +25,7 @@ export interface Workspace {
   branch: string;
   status: string;
   activity: number;
+  aliases?: string[];
 }
 type Entry = Awaited<ReturnType<HostClient["fetchWorkspaces"]>>["entries"][number];
 export function visible(entry: Entry) {
@@ -71,7 +72,12 @@ export async function workspaceCatalog(client: HostClient, route: Route): Promis
     for (const entry of page.entries) {
       if (!entry.projectId || !visible(entry) || !permitted(route, entry.projectId)) continue;
       const project = route.tasks?.projects.find((p) => p.projectId === entry.projectId);
+      const settings = route.workspaceRouting;
+      const aliases = settings && settings !== true ? settings.projectAliases : undefined;
       workspaces.set(entry.id, {
+        ...(aliases && Object.hasOwn(aliases, entry.projectId)
+          ? { aliases: aliases[entry.projectId]! }
+          : {}),
         id: entry.id,
         projectId: entry.projectId,
         project: safe(
@@ -160,6 +166,9 @@ export function choiceKey(policy: string, w: Workspace) {
     .update(JSON.stringify([policy, w.title, w.name, w.branch, w.project]))
     .digest("hex");
 }
+function normalized(s: string) {
+  return s.normalize("NFKC").toLowerCase().replace(/\s+/gu, "");
+}
 function matches(row: Workspace, query: string, route: Route, pr: number | null) {
   const project = route.tasks?.projects.find((p) => p.projectId === row.projectId);
   if (/^https?:\/\/github\.com\//i.test(query))
@@ -177,9 +186,8 @@ function matches(row: Workspace, query: string, route: Route, pr: number | null)
     ...(project?.aliases ?? []),
     ...(pr ? ["PR #" + pr] : []),
   ];
-  const normalize = (s: string) => s.normalize("NFKC").toLowerCase().replace(/\s+/gu, "");
-  const term = normalize(query);
-  return !!term && fields.some((f) => normalize(f).includes(term));
+  const term = normalized(query);
+  return !!term && fields.some((f) => normalized(f).includes(term));
 }
 
 export async function routeWorkspace(
@@ -280,7 +288,17 @@ export async function routeWorkspace(
     if (!last) return reply("还没有可继续的已完成任务。请用「继续 工作区名称」指定目标。");
     rows = rows.filter((w) => w.id === last);
   } else if (intent.query) {
-    rows = rows.filter((w) => matches(w, intent.query, route, originals.get(w.id)?.pr ?? null));
+    // Resolve a configured project prefix before fuzzy matching. An empty or
+    // revoked project must never redirect "alias subject" to a different project.
+    const settings = route.workspaceRouting;
+    const [prefix, ...terms] = intent.query.split(/\s+/u);
+    const aliases = settings && settings !== true ? settings.projectAliases : undefined;
+    const projects = Object.entries(aliases ?? {})
+      .filter(([, names]) => names.some((name) => normalized(name) === normalized(prefix!)))
+      .map(([id]) => id);
+    if (projects.length) rows = rows.filter((w) => projects.includes(w.projectId));
+    const query = projects.length ? terms.join(" ") : intent.query;
+    if (query) rows = rows.filter((w) => matches(w, query, route, originals.get(w.id)?.pr ?? null));
   }
   if (!rows.length) return reply("未找到可用的工作区。请发送「工作区列表」查看当前可选范围。");
   const resume = intent.kind === "resume" || intent.kind === "pick";

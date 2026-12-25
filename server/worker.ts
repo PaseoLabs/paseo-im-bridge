@@ -2,6 +2,7 @@ import type { HostClient } from "./host.js";
 import { createHash } from "node:crypto";
 import {
   allowedMention,
+  allowsProactiveSend,
   allowedSender,
   allowedTaskSender,
   type Config,
@@ -50,6 +51,7 @@ interface PrivateMessageReader {
 export type TurnAccess = "idle" | "steer" | "wait" | "permission";
 export interface AgentPort {
   workspaces?(route: Route): Promise<Workspace[]>;
+  releaseIdle?(inUse: (agentId: string) => boolean): void;
   ensure(
     route: Route,
     conversation: string,
@@ -202,6 +204,11 @@ export class Worker {
       )
         lane.queued = head;
     }
+    // A previous scan may still be preparing attachments or waiting for a send ACK.
+    this.agents.releaseIdle?.((agentId) => {
+      const key = JSON.stringify(["agent", agentId]);
+      return this.working.has(key) || !!lanes.get(key)?.active.length;
+    });
     const results = await Promise.allSettled(
       [...lanes].map(async ([key, lane]) => {
         if (this.working.has(key)) return;
@@ -917,18 +924,29 @@ export class Worker {
             }
           }
         }
-        if (delivery.id.startsWith("result:")) {
-          const job = delivery.replyTo && this.store.getJob(delivery.replyTo);
+        const proactive = delivery.id.startsWith("plugin:") && !delivery.replyTo;
+        if (proactive || delivery.id.startsWith("result:")) {
+          const job = delivery.replyTo ? this.store.getJob(delivery.replyTo) : undefined;
           const actor = delivery.source.kind === "agent" && delivery.source.agent;
           if (
-            !job ||
             !actor ||
-            job.conversation !== delivery.conversation ||
-            job.agentId !== actor.agentId ||
-            job.state !== "completed" ||
-            !this.authorizedJob(route, job)
+            (proactive
+              ? delivery.conversation !== null ||
+                actor.serverId !== this.config.paseo.serverId ||
+                !allowsProactiveSend(route, actor.workspaceId) ||
+                this.store.assistant(actor.agentId) ||
+                this.store.privateWorkspaceRoute(actor.agentId)
+              : !job ||
+                job.conversation !== delivery.conversation ||
+                job.agentId !== actor.agentId ||
+                job.state !== "completed" ||
+                !this.authorizedJob(route, job))
           ) {
-            this.store.deliveryFailed(delivery.id, "failed", "result_policy_revoked");
+            this.store.deliveryFailed(
+              delivery.id,
+              "failed",
+              proactive ? "workspace_not_authorized" : "result_policy_revoked",
+            );
             return;
           }
           // A slow verification spans multiple service ticks. Keep the row queued so
@@ -936,10 +954,18 @@ export class Worker {
           if (this.verifying.has(delivery.id)) return;
           this.verifying.add(delivery.id);
           try {
-            const live = await this.resultIdentity(job, actor.agentId);
-            if (live.serverId !== actor.serverId || live.workspaceId !== actor.workspaceId)
+            const live = job
+              ? await this.resultIdentity(job, actor.agentId)
+              : await this.agents.describe(actor.agentId);
+            if (
+              live.agentId !== actor.agentId ||
+              live.serverId !== actor.serverId ||
+              live.workspaceId !== actor.workspaceId ||
+              (proactive && !allowsProactiveSend(route, live.workspaceId))
+            )
               throw new DestinationUnavailableError("agent_not_authorized");
             if (
+              job &&
               delivery.progressCardId &&
               !this.config.hideProgressDetails &&
               route.tasks?.progress !== false
@@ -955,7 +981,12 @@ export class Worker {
             if (fenced() || this.store.delivery(delivery.id)?.state !== "queued") return;
             if (error instanceof DestinationUnavailableError)
               this.store.deliveryFailed(delivery.id, "failed", error.code);
-            else this.store.retry(delivery.id, 3000, "result_verification_unavailable");
+            else
+              this.store.retry(
+                delivery.id,
+                3000,
+                proactive ? "source_verification_unavailable" : "result_verification_unavailable",
+              );
             return;
           } finally {
             this.verifying.delete(delivery.id);

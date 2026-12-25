@@ -629,3 +629,41 @@ test("memory rejects symlinks and RPC failures cannot authorize creation", async
   assert.equal(f.created, 0);
   assert.equal(f.entries.length, 3);
 });
+
+test("private aliases scope fuzzy queries to the intended project and keep the original message", async (t) => {
+  const f = fixture(t, false, "managed");
+  const settings = f.route.workspaceRouting;
+  assert.ok(settings && settings !== true);
+  settings.projectAliases = { p: ["KBE", "企业版"], q: ["PrivateAlias"] };
+  await f.message("info", "告诉我项目简称");
+  assert.match(f.sends[0]!.text, /企业版/);
+  assert.doesNotMatch(f.sends[0]!.text, /PrivateAlias/);
+  await f.message("lookup", "工作区列表 企业版");
+  assert.match(f.replies.at(-1)!, /Redis metrics/);
+  settings.projectIds = "all";
+  f.entries[2]!.title = "KBE Redis memory";
+  await f.message("go", "继续 ｋｂｅ Redis memory，检查进度");
+  assert.equal(f.db.workspacePin("im", "go")?.workspaceId, "b");
+  assert.match(f.sends.at(-1)!.text, /继续 ｋｂｅ Redis memory，检查进度/);
+  settings.projectIds = ["q"];
+  await f.message("gone", "继续 KBE Redis memory");
+  assert.equal(f.db.workspacePin("im", "gone"), undefined);
+  assert.match(f.replies.at(-1)!, /未找到/);
+});
+
+test("shared aliases require selection and alias edits invalidate earlier candidates", async (t) => {
+  const f = fixture(t);
+  const settings = f.route.workspaceRouting;
+  assert.ok(settings && settings !== true);
+  settings.projectIds = "all";
+  settings.projectAliases = { p: ["data"], q: ["Data"] };
+  f.entries[2]!.title = "Redis memory";
+  await f.message("both", "继续 Data Redis memory");
+  assert.equal(f.sends.length, 0);
+  assert.match(f.replies[0]!, /选择 1/);
+  settings.projectAliases = { q: ["data"] };
+  await f.message("old", "选择 1");
+  assert.equal(f.sends.length, 0);
+  await f.message("new", "继续 data");
+  assert.equal(f.db.workspacePin("im", "new")?.workspaceId, "c");
+});

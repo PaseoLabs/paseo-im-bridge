@@ -683,9 +683,9 @@ test("a Word snapshot can only enter its plugin Agent’s verified local task to
   const noQuote = await post(text);
   assert.equal(noQuote.status, 409);
   assert.deepEqual(await noQuote.json(), { error: "task_reply_to_required" });
-  assert.equal((await post(text, "tasks", "another-agent")).status, 202);
+  assert.equal((await post(text, "tasks", "another-agent")).status, 403);
   store.setJob("om_other", "completed", actor.agentId, "anchor");
-  assert.equal((await post(text, "reviews")).status, 202);
+  assert.equal((await post(text, "reviews")).status, 403);
   assert.equal((await post({ ...text, replyTo: "om_correction" })).status, 202);
   store.accept(
     {

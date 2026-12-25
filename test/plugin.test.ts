@@ -1,3 +1,8 @@
+import type {
+  AgentToolContext,
+  AgentToolDefinition,
+  PluginServerContext,
+} from "@getpaseo/plugin/server";
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync, chmodSync } from "node:fs";
@@ -26,6 +31,7 @@ function fixture(t: TestContext) {
         chatType: "group",
         chatId: "oc_team",
         reviewers: {},
+        proactiveWorkspaceIds: ["workspace-agent-a"],
         people: { owner: "ou_person" },
       },
       { ...base.routes[0], id: "private", chatType: "p2p", chatId: "oc_private" },
@@ -93,21 +99,36 @@ test("plugin tools bind the real caller and retain receipts and topics across a 
     await delay(5);
     assert.equal(other.snapshot().fault, "bridge_already_running");
     await other.close();
-    let hook;
+    type OpenHook = (event: {
+      request: { purpose: string; workspaceId: string; tools: AgentToolDefinition[] };
+    }) => Promise<{ tools: AgentToolDefinition[] }>;
+    const hooks: OpenHook[] = [];
     registerFeishuTools(
       {
-        addHook: (name, fn) => {
+        addHook(name, fn) {
           assert.equal(name, "agent.open.before");
-          hook = fn;
+          hooks.push(fn as unknown as OpenHook);
+          return () => hooks.pop();
         },
-      },
+      } as PluginServerContext,
       first,
     );
+    const hook = hooks[0];
+    assert.ok(hook);
     const request = { purpose: "interactive", workspaceId: "workspace", tools: [] };
-    const { tools } = await hook({ request });
+    const restricted = await hook({ request });
+    assert.ok(!restricted.tools.some((tool) => tool.name === "feishu_send"));
+    assert.ok(restricted.tools.some((tool) => tool.name === "feishu_reply"));
+    assert.equal(JSON.stringify(restricted.tools).includes("owner"), false);
+    const { tools } = await hook({ request: { ...request, workspaceId: "workspace-agent-a" } });
     assert.equal(tools.length, 6);
     const tool = tools.find((item) => item.name === "feishu_send");
-    const result = await tool.execute(input, { agent: { id: "agent-a" }, signal });
+    assert.ok(tool);
+    const result = await tool.execute(input, {
+      agent: { id: "agent-a" },
+      signal,
+    } as AgentToolContext);
+    assert.ok(result.text);
     assert.equal(result.isError, false, result.text);
     assert.equal(JSON.parse(result.text).id, key);
     assert.equal(

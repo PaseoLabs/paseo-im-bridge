@@ -29,6 +29,8 @@ import {
 } from "./timeline.js";
 import { DestinationUnavailableError, type AgentIdentity } from "./source.js";
 
+type Terminal = Parameters<Store["recordTerminal"]>[2];
+const subscriptionIdleMs = 60_000;
 interface Subscription {
   readonly ready: Promise<void>;
   release(): Promise<void>;
@@ -58,8 +60,10 @@ async function lookupAgent(client: HostClient, agentId: string) {
 
 export class Paseo implements AgentPort {
   private client: HostClient | undefined;
-  private readonly subscriptions = new Map<string, Subscription>();
-  private observationFault = false;
+  private readonly subscriptions = new Map<string, { handle: Subscription; lastUse: number }>();
+  // Keep uncommitted evidence across a reconnect. A different event for the same
+  // turn must still produce a conflict, even if the first write failed.
+  private readonly unrecorded = new Map<string, Map<string, Set<Terminal>>>();
   constructor(
     private readonly config: Config,
     private readonly store: Store,
@@ -92,17 +96,12 @@ export class Paseo implements AgentPort {
   capabilities(): { connected: boolean } {
     const info = this.client?.getLastServerInfoMessage();
     return {
-      connected: Boolean(
-        this.client?.isConnected &&
-        !this.observationFault &&
-        info?.serverId === this.config.paseo.serverId,
-      ),
+      connected: Boolean(this.client?.isConnected && info?.serverId === this.config.paseo.serverId),
     };
   }
   private verified(): HostClient {
     const client = this.client;
-    if (!client?.isConnected || this.observationFault)
-      throw new Error("paseo_connection_not_verified");
+    if (!client?.isConnected) throw new Error("paseo_connection_not_verified");
     const info = client.getLastServerInfoMessage();
     if (info?.serverId !== this.config.paseo.serverId)
       throw new Error("paseo_server_identity_mismatch");
@@ -114,16 +113,65 @@ export class Paseo implements AgentPort {
     this.subscriptions.clear();
     if (client) await client.close();
   }
+  releaseIdle(inUse: (agentId: string) => boolean) {
+    const cutoff = Date.now() - subscriptionIdleMs;
+    for (const [agentId, watch] of this.subscriptions) {
+      if (watch.lastUse > cutoff || inUse(agentId)) continue;
+      this.subscriptions.delete(agentId);
+      void watch.handle
+        .release()
+        .catch(() => this.log("paseo_timeline_release_failed", { agentId }));
+    }
+    for (const id of this.unrecorded.keys()) {
+      if (!this.subscriptions.has(id) && !inUse(id)) this.unrecorded.delete(id);
+    }
+  }
+
+  private record(agentId: string, turnId: string, state: Terminal) {
+    try {
+      this.store.recordTerminal(agentId, turnId, state);
+    } catch {
+      const turns = this.unrecorded.get(agentId) ?? new Map<string, Set<Terminal>>();
+      const pending = turns.get(turnId) ?? new Set<Terminal>();
+      pending.add(state);
+      turns.set(turnId, pending);
+      this.unrecorded.set(agentId, turns);
+      this.log("paseo_terminal_persistence_failed", { agentId });
+    }
+  }
+
+  private terminal(agentId: string, turnId: string) {
+    const turns = this.unrecorded.get(agentId);
+    const pending = turns?.get(turnId);
+    if (turns && pending) {
+      try {
+        for (const state of pending) this.store.recordTerminal(agentId, turnId, state);
+      } catch {
+        return "unconfirmed";
+      }
+      turns.delete(turnId);
+      if (!turns.size) this.unrecorded.delete(agentId);
+    }
+    return this.store.terminal(agentId, turnId);
+  }
+
   private async watch(agentId: string): Promise<void> {
     const client = this.verified();
-    let subscription = this.subscriptions.get(agentId);
-    if (!subscription) {
-      subscription = client.subscribeAgentTimeline(agentId, (message) => {
+    let watch = this.subscriptions.get(agentId);
+    if (!watch) {
+      const handle = client.subscribeAgentTimeline(agentId, (message) => {
+        if (!watch || this.subscriptions.get(agentId) !== watch || this.client !== client) return;
         if (message.type === "agent.timeline.error") {
-          if (this.subscriptions.get(agentId) === subscription) this.subscriptions.delete(agentId);
+          // The SDK releases a failed subscription. Forget only this generation.
+          this.subscriptions.delete(agentId);
           return;
         }
-        if (message.type !== "agent_stream" || message.payload.agentId !== agentId) return;
+        if (
+          message.type !== "agent_stream" ||
+          message.payload.agentId !== agentId ||
+          !this.capabilities().connected
+        )
+          return;
         const event = message.payload.event;
         if (
           (event.type === "turn_completed" ||
@@ -131,33 +179,28 @@ export class Paseo implements AgentPort {
             event.type === "turn_canceled") &&
           event.turnId
         ) {
-          try {
-            this.verified();
-            this.store.recordTerminal(
-              agentId,
-              event.turnId,
-              event.type === "turn_completed"
-                ? "completed"
-                : event.type === "turn_failed"
-                  ? (interruption(event.code) ?? "failed")
-                  : "canceled",
-            );
-          } catch {
-            this.observationFault = true;
-            this.log("paseo_terminal_persistence_failed", { agentId });
-          }
+          this.record(
+            agentId,
+            event.turnId,
+            event.type === "turn_completed"
+              ? "completed"
+              : event.type === "turn_failed"
+                ? (interruption(event.code) ?? "failed")
+                : "canceled",
+          );
         }
       });
-      this.subscriptions.set(agentId, subscription);
+      watch = { handle, lastUse: Date.now() };
+      this.subscriptions.set(agentId, watch);
     }
+    watch.lastUse = Date.now();
     try {
-      await subscription.ready;
+      await watch.handle.ready;
     } catch (error) {
-      if (this.subscriptions.get(agentId) === subscription) this.subscriptions.delete(agentId);
+      if (this.subscriptions.get(agentId) === watch) this.subscriptions.delete(agentId);
       throw error;
     }
-    if (this.subscriptions.get(agentId) !== subscription)
-      throw new Error("timeline_connection_lost");
+    if (this.subscriptions.get(agentId) !== watch) throw new Error("timeline_connection_lost");
   }
   async describe(
     agentId: string,
@@ -205,7 +248,7 @@ export class Paseo implements AgentPort {
     return { workspace, identity, directory: workspace.workspaceDirectory };
   }
   private async resolveWorkspace(agentId: string, client = this.verified()) {
-    const found = await client.fetchAgent(agentId);
+    const found = await lookupAgent(client, agentId);
     if (!found || found.agent.id !== agentId || found.agent.archivedAt || !found.agent.workspaceId)
       throw new DestinationUnavailableError("agent_unavailable");
     let cursor: string | undefined;
@@ -604,7 +647,7 @@ export class Paseo implements AgentPort {
     if (
       !("turnId" in own) ||
       own.turnId !== agent.activeTurn.turnId ||
-      this.store.terminal(agentId, own.turnId)
+      this.terminal(agentId, own.turnId)
     )
       return { access };
     const latest = (await client.fetchAgent(agentId))?.agent;
@@ -726,7 +769,7 @@ export class Paseo implements AgentPort {
           pendingPermissions: agent.pendingPermissions.length > 0,
         },
         (turnId) => {
-          const terminal = this.store.terminal(agentId, turnId);
+          const terminal = this.terminal(agentId, turnId);
           if (terminal === "completed") successfulTerminalObserved = true;
           return terminal;
         },

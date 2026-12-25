@@ -1,5 +1,11 @@
 import { z } from "zod";
-import { allowedMention, type Config, type Route, type Secrets } from "./config.js";
+import {
+  allowsProactiveSend,
+  allowedMention,
+  type Config,
+  type Route,
+  type Secrets,
+} from "./config.js";
 import { Store, type Delivery } from "./store.js";
 import { DestinationUnavailableError, type AgentIdentity, type MessageSource } from "./source.js";
 import { DeliveryError, type Worker } from "./worker.js";
@@ -345,6 +351,16 @@ export async function executeAction(
       });
       return;
     }
+  }
+  if (
+    plugin &&
+    !previous &&
+    (source.agent.agentId !== caller.agentId ||
+      source.agent.serverId !== context.config.paseo.serverId ||
+      (conversation === null && !allowsProactiveSend(route, source.agent.workspaceId)))
+  ) {
+    response(403, { error: "workspace_not_authorized" });
+    return;
   }
   const registered = context.store.delivery(id);
   if (

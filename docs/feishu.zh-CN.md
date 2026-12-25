@@ -16,7 +16,7 @@
 
 **授权与数据。** 飞书消息会交给你选择的 Agent，内容和附件可能随请求发送给模型提供商。Agent 可使用其在主机上的实际权限。消息正文和会话映射会保存在本地 SQLite，当前没有自动过期。进度卡可能展示步骤标题和工具分类，可以在设置中打开「仅显示任务状态」。
 
-**群聊。** 配有 `reviewers` 的路由（包括空对象）会向此主机具备工作区的交互式 Agent 提供群发信工具和收件人别名。主动发信不受外部 CLI 的 `senders` 限制。仅在信任这些工作区时启用。原话题回复和附件另有归属校验。
+**升级提醒。** 新版默认关闭从 Paseo 主动发起群话题的能力，已有 `reviewers` 路由也适用。如需保留，请在升级时[按群授权工作区](#从-paseo-主动发起群话题)。原话题内的回复和附件仍按 Agent 归属校验。
 
 ## 安装和升级
 
@@ -108,6 +108,8 @@ paseo plugin logs im-bridge
   }
 }
 ```
+
+可在 `workspaceRouting` 内加入 `"projectAliases": {"prj_REPLACE": ["KBE", "企业版"]}`。发送「工作区列表 KBE」或「继续 KBE Redis，检查内存增长」。别名只在原有授权范围内缩小搜索范围。匹配多个工作区时会要求选择。修改别名后重载插件，重新查询候选项。
 
 明确授权整个主机时，可以用字符串 `"all"` 替换项目列表。这会包含将来新增项目的工作区，并允许在其中启动 Agent。先用单个测试项目验证。不要在多人共用的账号上开启。
 
@@ -221,7 +223,7 @@ paseo plugin logs im-bridge
 
 话题任务表显示项目、PR、工作区、待选项目或执行状态和飞书投递状态，点击「打开 Paseo」可进入负责 agent。下方消息表可核对最近投递、重试和错误码；只有出站 sent 且带消息 ID 表示飞书已确认接收。页面每五秒刷新，消息正文、访问凭据和工具日志不进入快照。
 
-## Paseo 会话自动接入飞书群
+## 从 Paseo 主动发起群话题
 
 在 `routes` 添加一个群聊。群内人员和评审 Agent 的 Open ID 都应从同一个飞书应用的视角核对。
 
@@ -231,12 +233,15 @@ paseo plugin logs im-bridge
   "chatId": "oc_REPLACE_WITH_GROUP_ID",
   "chatType": "group",
   "reviewers": { "reviewer-a": "ou_REPLACE_WITH_REVIEWER_ID" },
+  "proactiveWorkspaceIds": ["wks_REPLACE_WITH_TRUSTED_WORKSPACE_ID"],
   "people": { "同事姓名": "ou_REPLACE_WITH_COLLEAGUE_ID" },
   "userIds": ["ou_REPLACE_WITH_AUTHORIZED_USER_ID"]
 }
 ```
 
-`reviewers` 和 `people` 分别登记可以 @ 的飞书 Agent 和人员。空的 `reviewers` 允许向群内直接发文本。
+`proactiveWorkspaceIds` 填写完整的 Paseo 工作区 ID。省略或留空即关闭主动发群消息。只授权可信工作区。插件在入队和实际发送前都会核对来源，移除授权会拦截尚未发出的新话题。重载插件后重新打开会话，刷新可用工具。外部 CLI 和 MCP 仍使用独立的 `senders`。
+
+`reviewers` 和 `people` 分别登记可以 @ 的飞书 Agent 和人员。空的 `reviewers` 允许已获授权的工作区直接发文本。
 `people` 和可选的 `userIds` 授权指定成员回复。设为 `"allowGroupUserReplies": true` 可让该群所有成员通过引用已发出的请求回复。
 真人回复要求飞书应用有群聊 @ 事件权限。机器人回复要求 `im:message.group_at_msg.include_bot:readonly`。
 更新路由后重载插件。
@@ -293,7 +298,9 @@ node dist/cli.js status --url http://127.0.0.1:18767 \
 
 ## 故障与恢复
 
-- 设置页持续显示「等待重连」时检查插件日志。若出现 `paseo_terminal_persistence_failed`，先检查主机连接、磁盘和状态库，核对未完成任务的执行及投递情况，确认可安全中断后再重载插件。不要直接重新提交任务。
+出现 `paseo_terminal_persistence_failed` 时，检查本地存储和对应 Agent 的执行记录。插件会在核对该轮结果时重试写入。再次失败时将该轮标为结果未知，其他 Agent 继续运行。重新提交前先确认原任务是否完成。
+
+- 设置页持续显示「等待重连」时，检查插件日志和主机连接。重载前先核对未完成任务的执行及投递情况。
 
 - 把文字、图片或带图的富文本直接发给机器人，或在飞书选择「逐条转发」给机器人。不用 @，图文会发给私聊配置的现有 Paseo Agent；只对 `userIds` 中的真人启用图文转发。飞书的[消息资源接口](https://open.feishu.cn/document/server-docs/im-v1/message/get-2)不提供「合并转发」里的图片。合并转发时 Bridge 仍传递可读文字，遇到内嵌图片会提示逐条转发。
 - 引用自己在同一私聊里发过的独立消息时，Bridge 会核对引用关系和发送者，再把可读图文交给原有 Agent。连续引用时，最多沿已登记的引用关系回溯八层，中间消息须为同一人发出的可读文字。已有会话沿用原消息绑定；未知来源的机器人消息、跨聊天消息和未绑定的旧话题回复不会改投默认 Agent。私聊完全不响应时，先检查 `/health`，再检查是否有失败或未知的发件阻塞队列。

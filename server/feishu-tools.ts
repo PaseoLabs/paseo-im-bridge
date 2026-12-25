@@ -4,6 +4,7 @@ import {
   type PluginServerContext,
 } from "@getpaseo/plugin/server";
 import { z } from "zod";
+import { allowsProactiveSend } from "./config.js";
 import type { Action } from "./actions.js";
 import type { FeishuRuntime } from "./runtime.js";
 
@@ -15,12 +16,13 @@ export function registerFeishuTools(server: PluginServerContext, runtime: Feishu
     (r) => r.chatType === "p2p" && r.agent?.kind === "existing",
   );
   if (!routes.length && !hasPrivate) return () => {};
-  const groups = routes
-    .map(({ id, reviewers, people }) => {
-      const names = [...Object.keys(people), ...Object.keys(reviewers ?? {})];
-      return `${id}: ${names.join(", ") || "(no named recipients configured)"}`;
-    })
-    .join("; ");
+  const groups = (allowed: typeof routes) =>
+    allowed
+      .map(({ id, reviewers, people }) => {
+        const names = [...Object.keys(people), ...Object.keys(reviewers ?? {})];
+        return `${id}: ${names.join(", ") || "(no named recipients configured)"}`;
+      })
+      .join("; ");
 
   function call(context: AgentToolContext, group: string | undefined, action: Action) {
     return runtime.invoke(context.agent.id, group, action, context.signal);
@@ -39,24 +41,28 @@ export function registerFeishuTools(server: PluginServerContext, runtime: Feishu
     .min(1)
     .max(256)
     .describe("The Feishu messageId to quote from this session's thread.");
-  const send = defineAgentTool({
-    name: "feishu_send",
-    description: `Send an authorized message as the shared Feishu bot. Use this Bridge for Feishu sends. Specify the requested person or agent as recipient; if the alias is missing, report that instead of sending an unaddressed message. Groups and recipient aliases: ${groups}. Finish the turn after sending so future Feishu replies can reach this session.`,
-    input: z.object({
-      ...message,
-      recipient: z
-        .string()
-        .min(1)
-        .max(64)
-        .optional()
-        .describe("Configured person or agent alias to @mention."),
-      reviewer: z.string().max(64).optional().describe("Existing reviewer-only alias parameter."),
-      replyTo: replyTo.optional(),
-    }),
-    execute({ group, ...input }, context) {
-      return call(context, group, { kind: "send", input });
-    },
-  });
+  const send = (allowed: typeof routes) =>
+    defineAgentTool({
+      name: "feishu_send",
+      description: `Send an authorized message as the shared Feishu bot. Use this Bridge for Feishu sends. Specify the requested person or agent as recipient; if the alias is missing, report that instead of sending an unaddressed message. Groups and recipient aliases: ${groups(allowed)}. Finish the turn after sending so future Feishu replies can reach this session.`,
+      input: z.object({
+        ...message,
+        recipient: z
+          .string()
+          .min(1)
+          .max(64)
+          .optional()
+          .describe("Configured person or agent alias to @mention."),
+        reviewer: z.string().max(64).optional().describe("Existing reviewer-only alias parameter."),
+        replyTo: replyTo.optional(),
+      }),
+      execute({ group, ...input }, context) {
+        return call(context, group ?? (allowed.length === 1 ? allowed[0]?.id : undefined), {
+          kind: "send",
+          input,
+        });
+      },
+    });
   const reply = defineAgentTool({
     name: "feishu_reply",
     description:
@@ -70,7 +76,7 @@ export function registerFeishuTools(server: PluginServerContext, runtime: Feishu
         .min(1)
         .max(64)
         .optional()
-        .describe(`Only @ the original reviewer when asking for more work. Groups: ${groups}`),
+        .describe("Only @ the original reviewer when asking for more work."),
     }),
     execute({ group, ...input }, context) {
       return call(context, group, { kind: "send", input });
@@ -132,11 +138,14 @@ export function registerFeishuTools(server: PluginServerContext, runtime: Feishu
 
   return server.addHook("agent.open.before", async ({ request }) => {
     if (request.purpose === "interactive" && request.workspaceId) {
+      const workspaceId = request.workspaceId;
+      const allowed = routes.filter((route) => allowsProactiveSend(route, workspaceId));
       return {
         ...request,
         tools: [
           ...request.tools,
-          ...(routes.length ? [send, reply, word, file, status] : []),
+          ...(allowed.length ? [send(allowed)] : []),
+          ...(routes.length ? [reply, word, file, status] : []),
           updates,
         ],
       };

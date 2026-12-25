@@ -79,6 +79,8 @@ For a private chat, add this field to the `personal` route with a single authori
 }
 ```
 
+You can add `"projectAliases": {"prj_REPLACE": ["KBE", "Enterprise"]}` inside `workspaceRouting`. Try `/workspaces KBE` or `/resume KBE Redis, check memory usage`. A leading alias narrows the search to the mapped projects. It never grants access. Any remaining ambiguity requires a choice. Reload after edits and request fresh choices.
+
 Using `"all"` instead of the array explicitly grants access to current and future projects, including permission to start agents. A private conversation gets a dedicated agent in the selected workspace. It shares files with other sessions but does not import their transcripts.
 
 For a group task route, add `"workspaceRouting": true` alongside `tasks`. Mention the bot in a new thread. Results include only tasks you started in that group for projects still on the route. The group can see the returned titles and branches. Only the initiating user can direct the resumed thread.
@@ -136,7 +138,9 @@ The assistant receives up to 120 permitted workspaces, 40 entries and 12 recent 
 
 Use the `team-review` route in the example configuration. Set `chatId`, add authorized task initiators to `userIds`, and register each repository under `tasks.projects` with its project ID from `paseo project ls --json`. Use a unique route ID when changing the destination chat or agent.
 
-**Group sending access.** Setting `reviewers`, even to an empty object, exposes group sending tools and recipient aliases to interactive agents with workspaces on this host. Only enable this mode on a trusted host. The `senders` list applies to the optional external CLI and MCP interface. Replies and file uploads also require a matching thread binding.
+**Upgrade note.** New group posts from Paseo are disabled by default, including on existing routes with `reviewers`. To allow a workspace to start a thread, add `"proactiveWorkspaceIds": ["wks_REPLACE"]` beside `reviewers` on that group. Use the full Paseo workspace ID. List only workspaces whose agents you trust. Reopen sessions after reloading the plugin to refresh their tools.
+
+The plugin checks the caller when accepting a post and again before delivery. Removing a workspace blocks pending new posts. Existing thread replies and attachments still require the owning agent. External CLI and MCP credentials use the separate `senders` list.
 
 - Mention the bot with a project name or a GitHub pull request. A registered PR selects its own repository and worktree. The optional `gh` lookup uses the host's GitHub account to fetch a title.
 - Use `aliases` for component names and `coordinationProject` for work spanning related repositories. If the target is unclear, reply with a project or PR link in the same thread.
@@ -155,7 +159,8 @@ Step titles are visible to chat members. Turn on **仅显示任务状态** (Stat
 | --- | --- |
 | No reply | Check the app release, event subscription, tenant, chat and sender IDs. Look for `message_ignored` in the plugin log. |
 | Missing reactions or card updates | Verify reaction and message update permissions before resubmitting work. |
-| Waiting to reconnect | Check host connectivity. For `paseo_terminal_persistence_failed`, check storage and outstanding deliveries before reloading. |
+| Waiting to reconnect | Check host connectivity. |
+| `paseo_terminal_persistence_failed` | Check storage and the affected turn in Paseo. If the second write also fails, its result is unconfirmed. Check the original task before submitting it again. |
 | Workspace creation failed | Run `gh repo view` in the target checkout and check whether a worktree or agent already exists. |
 | Unknown delivery | Verify the original thread and the Paseo session before retrying. A missing acknowledgment can mean the operation already succeeded. |
 

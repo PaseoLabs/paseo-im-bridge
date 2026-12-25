@@ -1389,7 +1389,11 @@ export class Store {
   }
   deliveryFailed(id: string, state: "failed" | "unknown", code: string): void {
     this.transaction(() => {
-      if (state === "failed" && id.startsWith("result:") && this.delivery(id)?.writeUnconfirmed)
+      if (
+        state === "failed" &&
+        (id.startsWith("result:") || id.startsWith("plugin:")) &&
+        this.delivery(id)?.writeUnconfirmed
+      )
         state = "unknown";
       this.db.prepare("UPDATE outbox SET state=?,error=? WHERE id=?").run(state, code, id);
       if (state === "failed") this.discardResultTail(id);
