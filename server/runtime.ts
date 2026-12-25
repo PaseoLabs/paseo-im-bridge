@@ -104,6 +104,9 @@ export class FeishuRuntime implements ChannelRuntime {
     const ctx = this.current?.context;
     if (!ctx || this.stop.signal.aborted || signal.aborted)
       return { isError: true, text: "IM Bridge unavailable" };
+    const privateRoute = ctx.store.privateWorkspaceRoute(agentId);
+    if (privateRoute && (action.kind !== "updates" || group !== privateRoute))
+      return { isError: true, text: "This agent is scoped to a private Feishu workspace." };
     const groups = this.config.routes.filter((r) => r.reviewers !== undefined);
     const id = group ?? (groups.length === 1 ? groups[0]?.id : undefined);
     const route = this.config.routes.find(
@@ -113,7 +116,7 @@ export class FeishuRuntime implements ChannelRuntime {
           (action.kind === "updates" &&
             r.chatType === "p2p" &&
             r.agent?.kind === "existing" &&
-            r.agent.agentId === agentId)),
+            (r.agent.agentId === agentId || (r.workspaceRouting && privateRoute === r.id)))),
     );
     if (!route || !/^[A-Za-z0-9_-]{1,256}$/.test(agentId))
       return { isError: true, text: "Choose an authorized Feishu route." };

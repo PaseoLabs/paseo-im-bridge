@@ -808,7 +808,8 @@ export class Feishu implements MessagePort {
             }
           : delivery.id.startsWith("progress:")
             ? { msg_type: "interactive", content: progressCard(delivery.text), uuid }
-            : route.reviewers && !delivery.id.startsWith("result:")
+            : delivery.id.startsWith("directory:") ||
+                (route.reviewers && !delivery.id.startsWith("result:"))
               ? { msg_type: "text", content: reviewContent(delivery.text, delivery.mentions), uuid }
               : {
                   msg_type: "interactive",

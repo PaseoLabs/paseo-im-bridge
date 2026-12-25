@@ -11,6 +11,13 @@ import { Store, type Delivery, type Job } from "./store.js";
 import { interruption, interruptionLabels, preflightInterruption } from "./recovery.js";
 import { publicProgressPrefix } from "./progress.js";
 import { allowsFeedback } from "./feedback.js";
+import {
+  permitted,
+  routeWorkspace,
+  routingPolicy,
+  workspaceIntent,
+  type Workspace,
+} from "./workspaces.js";
 import { selectTarget, type TaskTarget } from "./tasks.js";
 import { agentPrompt, stopCommand } from "./inbound.js";
 import { DestinationUnavailableError, type AgentIdentity } from "./source.js";
@@ -35,13 +42,18 @@ interface PrivateMessageReader {
 }
 export type TurnAccess = "idle" | "steer" | "wait" | "permission";
 export interface AgentPort {
+  workspaces?(route: Route): Promise<Workspace[]>;
   ensure(
     route: Route,
     conversation: string,
     knownId?: string,
     target?: TaskTarget,
   ): Promise<string>;
-  describe(agentId: string, projectId?: string): Promise<AgentIdentity>;
+  describe(
+    agentId: string,
+    projectId?: string,
+    selected?: Pick<Workspace, "id" | "projectId">,
+  ): Promise<AgentIdentity>;
   anchor(agentId: string, messageId: string): Promise<string>;
   turnAccess(agentId: string, ownerAnchor: string | null): Promise<TurnAccess>;
   correctionAnchor(agentId: string, messageId: string, ownerAnchor: string): Promise<string | null>;
@@ -221,6 +233,14 @@ export class Worker {
       this.store.session(route.id, after.conversation) !== agentId
     )
       throw new DestinationUnavailableError("agent_not_authorized");
+    const pin = this.store.workspacePin(route.id, after.conversation);
+    if (
+      pin &&
+      (!permitted(route, pin.projectId) ||
+        !route.userIds.includes(pin.owner) ||
+        after.senderId !== pin.owner)
+    )
+      throw new DestinationUnavailableError("agent_not_authorized");
     const task = this.store.task(route.id, after.conversation);
     const project = task && route.tasks?.projects.find((p) => p.projectId === task.projectId);
     if (task && !project) throw new DestinationUnavailableError("agent_not_authorized");
@@ -291,7 +311,18 @@ export class Worker {
     }
   }
 
+  private pinAllowed(route: Route, job: Job) {
+    const pin = this.store.workspacePin(route.id, job.conversation);
+    return (
+      !pin ||
+      (permitted(route, pin.projectId) &&
+        route.userIds.includes(pin.owner) &&
+        job.senderType === "user" &&
+        pin.owner === job.senderId)
+    );
+  }
   private authorizedJob(route: Route, job: Job): boolean {
+    if (!this.pinAllowed(route, job)) return false;
     if (job.routeId !== route.id || !allowedSender(route, job.senderId, job.senderType))
       return false;
     const task = this.store.task(route.id, job.conversation);
@@ -315,7 +346,14 @@ export class Worker {
 
   private async resultIdentity(job: Job, agentId: string): Promise<AgentIdentity> {
     const task = this.store.task(job.routeId, job.conversation);
-    const identity = await this.agents.describe(agentId, task?.projectId ?? undefined);
+    const pin = this.store.workspacePin(job.routeId, job.conversation);
+    const identity = await this.agents.describe(
+      agentId,
+      task?.projectId ?? undefined,
+      pin ? { id: pin.workspaceId, projectId: pin.projectId } : undefined,
+    );
+    if (pin && pin.workspaceId !== identity.workspaceId)
+      throw new DestinationUnavailableError("agent_not_authorized");
     if (
       identity.agentId !== agentId ||
       identity.serverId !== this.config.paseo.serverId ||
@@ -406,7 +444,7 @@ export class Worker {
 
   private async dispatch(job: Job, lane: string): Promise<void> {
     const route = this.config.routes.find((r) => r.id === job.routeId)!;
-    const task = this.store.task(route.id, job.conversation);
+    let task = this.store.task(route.id, job.conversation);
     const review = route.reviewers !== undefined && !task;
     const known = this.store.session(route.id, job.conversation);
     const stop = stopCommand(job);
@@ -422,7 +460,36 @@ export class Worker {
     } else if (!route.reviewers && this.store.deliveryBlocked(route.id)) return;
     const inputs = this.store.batch(job);
     const atRoot = inputs[0]!.messageId === job.conversation;
-    const unboundReply = !task && !known && (review || !atRoot);
+    let pin = this.store.workspacePin(route.id, job.conversation);
+    const intent =
+      route.workspaceRouting &&
+      !known &&
+      !pin &&
+      (route.chatType === "p2p" || (task && !task.projectId)) &&
+      route.userIds.includes(job.senderId) &&
+      job.senderType === "user" &&
+      inputs.length === 1 &&
+      !job.mediaKind &&
+      workspaceIntent(job.text);
+    if (
+      intent &&
+      (atRoot ||
+        !!task ||
+        (intent.kind === "pick" && this.store.getJob(job.conversation)?.state === "routed"))
+    ) {
+      const answer = await routeWorkspace(route, job, this.store, intent, async () => {
+        if (!this.agents.workspaces) throw new Error("directory_unavailable");
+        return this.agents.workspaces(route);
+      });
+      if (answer === "answered") return;
+      pin = this.store.workspacePin(route.id, job.conversation);
+      task = this.store.task(route.id, job.conversation);
+    }
+    if (!this.pinAllowed(route, job)) {
+      this.fail(job, "workspace_access_revoked");
+      return;
+    }
+    const unboundReply = !pin && !task && !known && (review || !atRoot);
     if (
       unboundReply &&
       this.store.pendingDeliveries(route.id) > 0 &&
@@ -433,6 +500,17 @@ export class Worker {
     try {
       let target: TaskTarget | undefined;
       let promptText = batchText(inputs);
+      if (pin && pin.dispatch === job.messageId && pin.request !== job.messageId) {
+        const original = this.store.getJob(pin.request);
+        if (
+          !original ||
+          original.routeId !== route.id ||
+          original.senderId !== job.senderId ||
+          original.state !== "routed"
+        )
+          throw new DestinationUnavailableError("agent_not_authorized");
+        promptText = original.text;
+      }
       const taskMedia: Job[] = [];
       let quote: PrivateMedia | undefined;
       if (unboundReply) {
@@ -467,7 +545,7 @@ export class Worker {
             return;
           }
         }
-        if (!atRoot && (!known || task.choiceMessage === job.messageId)) {
+        if (!pin && !atRoot && (!known || task.choiceMessage === job.messageId)) {
           const original = this.store.originalTask(job.conversation);
           if (!original) {
             this.fail(job, "task_root_missing");
@@ -670,6 +748,19 @@ export class Worker {
           return;
         }
         const route = this.config.routes.find((r) => r.id === delivery.routeId);
+        if (delivery.id.startsWith("directory:")) {
+          const job = delivery.replyTo && this.store.getJob(delivery.replyTo);
+          if (
+            !job ||
+            !route?.workspaceRouting ||
+            job.routeId !== route.id ||
+            !route.userIds.includes(job.senderId) ||
+            delivery.id !== "directory:" + routingPolicy(route) + ":" + job.messageId
+          ) {
+            this.store.deliveryFailed(delivery.id, "failed", "outbound_policy_revoked");
+            return;
+          }
+        }
         if (delivery.source.kind === "legacy") {
           this.store.deliveryFailed(delivery.id, "failed", "legacy_source_unverified");
           return;
@@ -711,6 +802,7 @@ export class Worker {
               delivery.id !== "progress:live:" + job.messageId ||
               delivery.source.kind !== "bridge" ||
               !allowsFeedback(route, job.senderId, task?.projectId ?? null) ||
+              !this.pinAllowed(route, job) ||
               !["queued", "dispatching", "running", "permission"].includes(job.state) ||
               !this.store.currentFeedback(job.messageId, job.state)
             ) {
@@ -871,8 +963,12 @@ export class Worker {
             });
             return;
           }
-          // Never hold an answer behind a best-effort progress card or loop notice.
-          if (delivery.id.startsWith("progress:") || delivery.id.startsWith("bot_limit:"))
+          // An optional status notice must never hold a later answer behind it.
+          if (
+            delivery.id.startsWith("progress:") ||
+            delivery.id.startsWith("bot_limit:") ||
+            delivery.id.startsWith("directory:")
+          )
             this.store.deliveryFailed(
               delivery.id,
               failure.category === "ambiguous" ? "unknown" : "failed",

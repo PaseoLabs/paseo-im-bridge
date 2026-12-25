@@ -1,0 +1,322 @@
+import { createHash } from "node:crypto";
+import type { Route } from "./config.js";
+import type { Store, Job } from "./store.js";
+import type { HostClient } from "./host.js";
+
+export interface WorkspacePin {
+  owner: string;
+  projectId: string;
+  workspaceId: string;
+  origin: string | null;
+  request: string;
+  dispatch: string;
+}
+export interface WorkspaceOption {
+  workspaceId: string;
+  projectId: string;
+  key: string;
+}
+export interface Workspace {
+  id: string;
+  projectId: string;
+  project: string;
+  name: string;
+  title: string;
+  branch: string;
+  status: string;
+  activity: number;
+}
+type Entry = Awaited<ReturnType<HostClient["fetchWorkspaces"]>>["entries"][number];
+export function visible(entry: Entry) {
+  return !!entry.projectId && !entry.archivingAt && !entry.internal && !entry.background;
+}
+export function permitted(route: Route, projectId: string) {
+  const setting = route.workspaceRouting;
+  if (!setting) return false;
+  return setting === true
+    ? !!route.tasks?.projects.some((p) => p.projectId === projectId)
+    : setting.projectIds === "all" || setting.projectIds.includes(projectId);
+}
+export function routingPolicy(route: Route) {
+  return createHash("sha256")
+    .update(
+      JSON.stringify([
+        route.id,
+        route.chatId,
+        route.userIds,
+        route.workspaceRouting,
+        route.tasks?.projects,
+      ]),
+    )
+    .digest("hex")
+    .slice(0, 24);
+}
+function safe(s: string) {
+  return s
+    .replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}<>@]/gu, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 90);
+}
+export async function workspaceCatalog(client: HostClient, route: Route): Promise<Workspace[]> {
+  const workspaces = new Map<string, Workspace>();
+  const cursors = new Set<string>();
+  let cursor: string | undefined;
+  do {
+    const page = await client.fetchWorkspaces({
+      filter: { includeInternal: false, includeBackground: false },
+      page: { limit: 100, ...(cursor ? { cursor } : {}) },
+    });
+    for (const entry of page.entries) {
+      if (!entry.projectId || !visible(entry) || !permitted(route, entry.projectId)) continue;
+      const project = route.tasks?.projects.find((p) => p.projectId === entry.projectId);
+      workspaces.set(entry.id, {
+        id: entry.id,
+        projectId: entry.projectId,
+        project: safe(
+          project?.name || entry.projectCustomName || entry.projectDisplayName || "未命名项目",
+        ),
+        title: safe(entry.title || entry.name),
+        name: safe(entry.name),
+        branch: safe(entry.branch ?? ""),
+        status: entry.status,
+        activity: Date.parse(entry.activityAt ?? entry.updatedAt ?? "") || 0,
+      });
+    }
+    if (!page.pageInfo?.hasMore) break;
+    cursor = page.pageInfo.nextCursor ?? undefined;
+    if (!cursor || cursors.has(cursor) || cursors.size >= 100)
+      throw new Error("workspace_pagination_stalled");
+    cursors.add(cursor);
+  } while (cursor);
+  return [...workspaces.values()].sort(
+    (a, b) => b.activity - a.activity || a.id.localeCompare(b.id),
+  );
+}
+
+export function workspaceIntent(text: string) {
+  const value = text.trim();
+  if (
+    /^(?:\/projects|(?:列出|查看)?(?:我的)?项目列表|我的项目|(?:我有|有)哪些项目)[?？]?$/i.test(
+      value,
+    )
+  )
+    return { kind: "projects" } as const;
+  const list =
+    /^(?:\/workspaces\b|(?:查找|查看|列出)工作区|工作区列表|(?:我有|有)哪些工作区)[\s:：]*(.*?)[?？]?$/i.exec(
+      value,
+    );
+  if (list) return { kind: "list", query: list[1]! } as const;
+  if (/^(?:\/recent|最近(?:的)?任务|最近做了什么)[?？]?$/i.test(value))
+    return { kind: "recent" } as const;
+  const pick = /^(?:选择|\/choose)\s*(\d+)$/i.exec(value);
+  if (pick) return { kind: "pick", index: Number(pick[1]) - 1 } as const;
+  const followUp =
+    /^(?:昨天|之前|上次|刚才)(?:那个|的)?\s*(.{1,100}?)(?:的问题|的任务|的工作区)?[，,]\s*(?:请|帮我)?(?:继续|接着)/u.exec(
+      value,
+    );
+  if (followUp?.[1]?.trim()) return { kind: "resume", query: followUp[1].trim() } as const;
+  const resume = /^(?:\/resume\b|继续(?:处理|之前的|上次的|昨天的)?|接着处理)\s*(.*)$/is.exec(
+    value,
+  );
+  if (resume) {
+    const pr = resume[1]!.match(/^https?:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/\d+(?![\w-])/i);
+    const query =
+      pr?.[0] ??
+      resume[1]!
+        .replace(/^(?:昨天|上次|刚才)?(?:那个|这个)/, "")
+        .split(/[，,：:\n]/, 1)[0]!
+        .trim()
+        .replace(/(?:这个|那个)?(?:任务|工作区)$/, "")
+        .trim();
+    return { kind: "resume", query } as const;
+  }
+}
+
+const labels: Record<string, string> = {
+  running: "执行中",
+  needs_input: "等待输入",
+  attention: "需关注",
+  waiting: "等待中",
+  failed: "失败",
+  done: "已完成",
+};
+function shortId(id: string) {
+  return "#" + createHash("sha256").update(id).digest("hex").slice(0, 8);
+}
+function choiceKey(policy: string, w: Workspace) {
+  return createHash("sha256")
+    .update(JSON.stringify([policy, w.title, w.name, w.branch, w.project]))
+    .digest("hex");
+}
+function matches(row: Workspace, query: string, route: Route, pr: number | null) {
+  const project = route.tasks?.projects.find((p) => p.projectId === row.projectId);
+  if (/^https?:\/\/github\.com\//i.test(query))
+    return (
+      !!pr &&
+      query.toLowerCase().replace(/^http:/, "https:") ===
+        "https://github.com/" + project?.repository.toLowerCase() + "/pull/" + pr
+    );
+  if (/^#[a-f0-9]{8}$/i.test(query)) return shortId(row.id) === query.toLowerCase();
+  const fields = [
+    row.title,
+    row.name,
+    row.branch,
+    row.project,
+    ...(project?.aliases ?? []),
+    ...(pr ? ["PR #" + pr] : []),
+  ];
+  const normalize = (s: string) => s.normalize("NFKC").toLowerCase().replace(/\s+/gu, "");
+  const term = normalize(query);
+  return !!term && fields.some((f) => normalize(f).includes(term));
+}
+
+export async function routeWorkspace(
+  route: Route,
+  job: Job,
+  store: Store,
+  intent: NonNullable<ReturnType<typeof workspaceIntent>>,
+  load: () => Promise<Workspace[]>,
+) {
+  const isGroup = route.chatType === "group";
+  const scope = isGroup ? job.conversation : "";
+  const policy = routingPolicy(route);
+  const reply = (text: string, options?: WorkspaceOption[]) => {
+    store.workspaceAnswer(job, scope, policy, text, options);
+    return "answered" as const;
+  };
+  if (
+    intent.kind === "resume" &&
+    intent.query.toLowerCase().includes("github.com/") &&
+    (job.text.match(/https?:\/\/github\.com\//gi)?.length ?? 0) > 1
+  )
+    return reply("请只指定一个要继续的 PR。");
+  const history = isGroup ? store.workspaceHistory(route.id, job.senderId) : [];
+  const originals = new Map(history.map((h) => [h.workspaceId, h]));
+  if (
+    isGroup &&
+    job.conversation !== job.messageId &&
+    store.originalTask(job.conversation)?.senderId !== job.senderId
+  )
+    return reply("请由该话题的发起人选择工作区。");
+  let rows: Workspace[];
+  try {
+    rows = await load();
+  } catch {
+    return reply("暂时无法核对 Paseo 工作区，请稍后重试。");
+  }
+  rows = rows.filter(
+    (w) =>
+      permitted(route, w.projectId) && (!isGroup || originals.get(w.id)?.projectId === w.projectId),
+  );
+
+  if (intent.kind === "projects") {
+    const counts = new Map<string, { name: string; count: number }>();
+    for (const w of rows) {
+      const item = counts.get(w.projectId) ?? { name: w.project, count: 0 };
+      item.count++;
+      counts.set(w.projectId, item);
+    }
+    return reply(
+      counts.size
+        ? "可见项目（" +
+            counts.size +
+            "）\n" +
+            [...counts.values()]
+              .slice(0, 30)
+              .map((p) => p.name + " · " + p.count + " 个工作区")
+              .join("\n")
+        : "没有可见的活跃项目。",
+    );
+  }
+  let request = job.messageId;
+  if (intent.kind === "pick") {
+    const saved = store.workspaceChoices(job, scope);
+    const selected = saved?.options[intent.index];
+    if (
+      !saved ||
+      !selected ||
+      (!isGroup && job.conversation !== job.messageId && job.conversation !== saved.request)
+    )
+      return reply("没有对应的待选任务，请重新指定要继续的任务。");
+    request = saved.request;
+    rows = rows.filter(
+      (w) =>
+        w.id === selected.workspaceId &&
+        w.projectId === selected.projectId &&
+        selected.key === choiceKey(policy, w),
+    );
+  } else if (intent.kind === "recent") {
+    const recent = new Map(
+      store.recentWorkspaces(route.id, job.senderId).map((id, index) => [id, index]),
+    );
+    rows = rows
+      .filter((w) => recent.has(w.id))
+      .sort((a, b) => recent.get(a.id)! - recent.get(b.id)!);
+  } else if (
+    intent.kind === "resume" &&
+    (!intent.query || /^(上次|上一个|刚才的|上一条)$/.test(intent.query))
+  ) {
+    const last = store.recentWorkspaces(route.id, job.senderId)[0];
+    if (!last) return reply("还没有可继续的已完成任务。请用「继续 工作区名称」指定目标。");
+    rows = rows.filter((w) => w.id === last);
+  } else if (intent.query) {
+    rows = rows.filter((w) => matches(w, intent.query, route, originals.get(w.id)?.pr ?? null));
+  }
+  if (!rows.length) return reply("未找到可用的工作区。请发送「工作区列表」查看当前可选范围。");
+  const resume = intent.kind === "resume" || intent.kind === "pick";
+  if (!resume || rows.length > 1) {
+    const shown = rows.slice(0, 8);
+    const lines = shown.map(
+      (w, i) =>
+        i +
+        1 +
+        ". " +
+        w.project +
+        " · " +
+        w.title +
+        (w.branch ? " · " + w.branch : "") +
+        " · " +
+        (labels[w.status] ?? w.status) +
+        " · " +
+        shortId(w.id),
+    );
+    const suffix =
+      rows.length > shown.length
+        ? "\n还有 " + (rows.length - shown.length) + " 个，请用更具体的名称查找。"
+        : "";
+    return reply(
+      (resume
+        ? "找到多个工作区，请在 10 分钟内回复「选择 1」等序号。"
+        : "可见工作区（" + rows.length + "），发送「继续 #编号」接着处理。") +
+        "\n" +
+        lines.join("\n") +
+        suffix,
+      resume
+        ? shown.map((w) => ({
+            workspaceId: w.id,
+            projectId: w.projectId,
+            key: choiceKey(policy, w),
+          }))
+        : undefined,
+    );
+  }
+  const w = rows[0]!;
+  const old = originals.get(w.id);
+  const project = route.tasks?.projects.find((p) => p.projectId === w.projectId);
+  if (isGroup && (!old || !project)) return reply("该任务已不可用。");
+  store.pinWorkspace(
+    job,
+    scope,
+    {
+      owner: job.senderId,
+      workspaceId: w.id,
+      projectId: w.projectId,
+      origin: old?.origin ?? null,
+      request,
+      dispatch: job.messageId,
+    },
+    project && old ? { project, pr: old.pr } : undefined,
+  );
+  return "pinned" as const;
+}

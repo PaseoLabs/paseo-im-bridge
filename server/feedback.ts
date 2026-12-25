@@ -1,3 +1,4 @@
+import { permitted } from "./workspaces.js";
 import { allowedTaskSender, type Config, type Route } from "./config.js";
 import { interruption, interruptionLabels } from "./recovery.js";
 import { stopCommand } from "./inbound.js";
@@ -132,7 +133,14 @@ export class TaskFeedback {
   private async update(item: Item): Promise<void> {
     const { id, route, card, reaction } = item;
     const target = this.config.routes.find((r) => r.id === route);
-    if (!target || !allowsFeedback(target, item.sender, item.project)) {
+    if (
+      !target ||
+      (item.pinProject &&
+        (!permitted(target, item.pinProject) ||
+          item.pinOwner !== item.sender ||
+          !target.userIds.includes(item.sender))) ||
+      !allowsFeedback(target, item.sender, item.project)
+    ) {
       this.store.finishFeedback(id);
       return;
     }

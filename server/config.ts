@@ -29,6 +29,18 @@ const routeSchema = z
     agent: z.discriminatedUnion("kind", [existing, perThread]).optional(),
     reviewers: recipients.optional(),
     viewerTokenFile: id.optional(),
+    workspaceRouting: z
+      .union([
+        z.literal(true),
+        z
+          .object({
+            projectIds: z.union([z.literal("all"), z.array(id).min(1)]),
+            provider: id,
+            modeId: id,
+          })
+          .strict(),
+      ])
+      .optional(),
     tasks: z
       .object({
         provider: id,
@@ -99,6 +111,22 @@ export const configSchema = z
         path: ["routes"],
       });
     for (const route of config.routes) {
+      if (route.workspaceRouting) {
+        const valid =
+          route.workspaceRouting === true
+            ? route.chatType === "group" && !!route.tasks
+            : route.chatType === "p2p" &&
+              route.userIds.length === 1 &&
+              !route.botIds.length &&
+              route.agent?.kind === "existing";
+        if (!valid)
+          ctx.addIssue({
+            code: "custom",
+            message:
+              "Workspace routing requires a task group (true) or a single-owner private agent with an explicit project scope",
+            path: ["routes", route.id, "workspaceRouting"],
+          });
+      }
       if (route.tasks) {
         const { projects, defaultProject } = route.tasks;
         if (

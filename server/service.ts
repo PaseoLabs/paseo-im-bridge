@@ -1,4 +1,5 @@
 import type { Config, Secrets } from "./config.js";
+import { workspaceIntent } from "./workspaces.js";
 import { allowedTaskSender } from "./config.js";
 import { inspectFeishu } from "./diagnostics.js";
 import { taskProgress } from "./progress.js";
@@ -177,11 +178,26 @@ export async function startService(
       );
       if (!normalized) return;
       const { incoming, route } = normalized;
-      if (normalized.standalonePrivate && route.agent?.kind === "existing") {
+      const command =
+        route.workspaceRouting &&
+        incoming.senderType === "user" &&
+        !incoming.mediaKind &&
+        workspaceIntent(incoming.text);
+      if (
+        (!command || (command.kind === "resume" && !command.query)) &&
+        normalized.standalonePrivate &&
+        route.agent?.kind === "existing"
+      ) {
         incoming.conversation =
-          durable.openPrivateTopic(route.id, incoming.senderId, route.agent.agentId) ??
-          incoming.conversation;
+          durable.openPrivateTopic(
+            route.id,
+            incoming.senderId,
+            route.agent.agentId,
+            !!route.workspaceRouting,
+          ) ?? incoming.conversation;
       }
+      const pin = durable.workspacePin(route.id, incoming.conversation);
+      if (pin && (pin.owner !== incoming.senderId || incoming.senderType !== "user")) return;
       const task = durable.task(route.id, incoming.conversation);
       if (
         incoming.mediaKind &&
@@ -203,12 +219,14 @@ export async function startService(
         normalized.incoming,
         normalized.route.reviewers !== undefined,
         Boolean(route.tasks && incoming.conversation === incoming.messageId),
-        normalized.standalonePrivate ||
-          task ||
-          (route.tasks && incoming.messageId === incoming.conversation) ||
-          (incoming.privateReceipt && durable.session(route.id, incoming.conversation))
-          ? 1000
-          : 0,
+        command
+          ? 0
+          : normalized.standalonePrivate ||
+              task ||
+              (route.tasks && incoming.messageId === incoming.conversation) ||
+              (incoming.privateReceipt && durable.session(route.id, incoming.conversation))
+            ? 1000
+            : 0,
       );
       log("message_intake", {
         messageId: normalized.incoming.messageId,

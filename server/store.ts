@@ -1,6 +1,7 @@
 import { DatabaseSync } from "node:sqlite";
 import { chmodSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
+import type { WorkspacePin, WorkspaceOption } from "./workspaces.js";
 import type { TaskTarget } from "./tasks.js";
 import type { AgentIdentity, MessageSource, StoredSource } from "./source.js";
 import { retryDelay, type Interruption } from "./recovery.js";
@@ -59,7 +60,7 @@ export interface Delivery {
 }
 // A failed optional notice must not consume the queue capacity or block subsequent answers.
 const blockingFailure =
-  "state IN ('unknown','failed') AND id NOT LIKE 'progress:%' AND id NOT LIKE 'bot_limit:%'";
+  "state IN ('unknown','failed') AND id NOT LIKE 'progress:%' AND id NOT LIKE 'bot_limit:%' AND id NOT LIKE 'directory:%'";
 // The dashboard and offline operator commands must agree, including after a stop.
 const recoveryCommand = `CASE WHEN i.state='failed' AND i.sender_type='user' AND i.anchor IS NULL
   AND NOT EXISTS (SELECT 1 FROM inbox newer WHERE newer.route_id=i.route_id AND newer.conversation=i.conversation
@@ -122,6 +123,13 @@ export class Store {
         root TEXT NOT NULL, PRIMARY KEY(route_id,thread_id));
       CREATE TABLE IF NOT EXISTS tasks(route_id TEXT NOT NULL, root TEXT NOT NULL, project_id TEXT, project_name TEXT,
         pr INTEGER, choice_message TEXT, workspace_id TEXT, workspace_name TEXT, PRIMARY KEY(route_id,root));
+      CREATE TABLE IF NOT EXISTS workspace_pins(
+        route_id TEXT NOT NULL, root TEXT NOT NULL, owner TEXT NOT NULL, project_id TEXT NOT NULL,
+        workspace_id TEXT NOT NULL, origin TEXT, request TEXT NOT NULL, dispatch TEXT NOT NULL, PRIMARY KEY(route_id,root));
+      CREATE TABLE IF NOT EXISTS workspace_choices(
+        route_id TEXT NOT NULL, owner TEXT NOT NULL, scope TEXT NOT NULL, message_id TEXT NOT NULL,
+        options TEXT NOT NULL, expires INTEGER NOT NULL, PRIMARY KEY(route_id,owner,scope));
+      CREATE INDEX IF NOT EXISTS conversations_agent ON conversations(agent_id);
       CREATE INDEX IF NOT EXISTS outbox_reply ON outbox(reply_to);
       CREATE INDEX IF NOT EXISTS outbox_topic ON outbox(route_id,conversation,reply_to);
       CREATE INDEX IF NOT EXISTS inbox_topic_order ON inbox(route_id,conversation);
@@ -464,7 +472,12 @@ export class Store {
         .get(job.routeId, job.conversation, job.messageId),
     );
   }
-  openPrivateTopic(routeId: string, senderId: string, agentId: string): string | undefined {
+  openPrivateTopic(
+    routeId: string,
+    senderId: string,
+    agentId: string,
+    includePinned = false,
+  ): string | undefined {
     if (this.dispatchUncertain(agentId, false)) return;
     const roots = this.db
       .prepare(`SELECT DISTINCT i.conversation FROM inbox i
@@ -472,11 +485,12 @@ export class Store {
       WHERE i.route_id=? AND i.sender_type='user' AND i.sender_id=?
         AND i.state IN ('queued','dispatching','running','permission')
         AND (COALESCE(c.agent_id,i.agent_id)=? OR
+          (? AND EXISTS(SELECT 1 FROM workspace_pins p WHERE p.route_id=i.route_id AND p.root=i.conversation AND p.owner=i.sender_id)) OR
           (c.agent_id IS NULL AND i.agent_id IS NULL AND i.state='queued' AND
             (i.message_id=i.conversation OR EXISTS (SELECT 1 FROM inbox root
               WHERE root.message_id=i.conversation AND root.merged_into=i.message_id))))
       LIMIT 2`)
-      .all(routeId, senderId, agentId);
+      .all(routeId, senderId, agentId, Number(includePinned));
     return roots.length === 1 ? String(roots[0]!.conversation) : undefined;
   }
   batch(job: Job): Job[] {
@@ -922,6 +936,116 @@ export class Store {
         job.conversation,
       );
   }
+  workspacePin(route: string, root: string) {
+    return this.db
+      .prepare(
+        "SELECT owner,project_id AS projectId,workspace_id AS workspaceId,origin,request,dispatch FROM workspace_pins WHERE route_id=? AND root=?",
+      )
+      .get(route, root) as WorkspacePin | undefined;
+  }
+
+  privateWorkspaceRoute(agent: string): string | undefined {
+    const row = this.db
+      .prepare(`SELECT p.route_id FROM workspace_pins p JOIN conversations c ON c.route_id=p.route_id AND c.key=p.root
+      WHERE p.origin IS NULL AND c.agent_id=? LIMIT 1`)
+      .get(agent);
+    return row ? String(row.route_id) : undefined;
+  }
+  privateAgentUsed(route: string, owner: string, workspaceId: string) {
+    return !!this.db
+      .prepare(`SELECT 1 FROM workspace_pins p JOIN conversations c ON c.route_id=p.route_id AND c.key=p.root
+      WHERE p.route_id=? AND p.owner=? AND p.workspace_id=? AND c.agent_id IS NOT NULL LIMIT 1`)
+      .get(route, owner, workspaceId);
+  }
+  // The canonical group binding always belongs to the task's first thread.
+  workspaceHistory(route: string, owner: string) {
+    return this.db
+      .prepare(`SELECT t.root AS origin,t.project_id AS projectId,t.workspace_id AS workspaceId,t.pr,
+      c.agent_id AS agentId FROM tasks t JOIN conversations c ON c.route_id=t.route_id AND c.key=t.root
+      JOIN inbox i ON i.message_id=t.root AND i.route_id=t.route_id
+      LEFT JOIN workspace_pins p ON p.route_id=t.route_id AND p.root=t.root
+      WHERE t.route_id=? AND i.sender_type='user' AND i.sender_id=? AND p.root IS NULL
+      AND c.agent_id IS NOT NULL AND t.workspace_id IS NOT NULL`)
+      .all(route, owner) as Array<{
+      origin: string;
+      projectId: string;
+      workspaceId: string;
+      pr: number | null;
+      agentId: string;
+    }>;
+  }
+  recentWorkspaces(route: string, owner: string) {
+    return this.db
+      .prepare(`SELECT COALESCE(p.workspace_id,t.workspace_id) AS id,MAX(i.rowid) AS last
+      FROM inbox i LEFT JOIN workspace_pins p ON p.route_id=i.route_id AND p.root=i.conversation
+      LEFT JOIN tasks t ON t.route_id=i.route_id AND t.root=i.conversation
+      WHERE i.route_id=? AND i.sender_id=? AND i.sender_type='user' AND i.state='completed' AND i.anchor IS NOT NULL
+      AND (p.workspace_id IS NOT NULL OR t.workspace_id IS NOT NULL)
+      GROUP BY COALESCE(p.workspace_id,t.workspace_id) ORDER BY last DESC`)
+      .all(route, owner)
+      .map((r) => String(r.id));
+  }
+  workspaceChoices(job: Job, scope: string) {
+    const row = this.db
+      .prepare(
+        "SELECT message_id,options FROM workspace_choices WHERE route_id=? AND owner=? AND scope=? AND expires>?",
+      )
+      .get(job.routeId, job.senderId, scope, Date.now());
+    if (!row) return;
+    return {
+      request: String(row.message_id),
+      options: JSON.parse(String(row.options)) as WorkspaceOption[],
+    };
+  }
+  workspaceAnswer(
+    job: Job,
+    scope: string,
+    policy: string,
+    text: string,
+    options?: WorkspaceOption[],
+  ) {
+    this.transaction(() => {
+      this.db
+        .prepare(
+          "DELETE FROM workspace_choices WHERE expires<=? OR (route_id=? AND owner=? AND scope=?)",
+        )
+        .run(Date.now(), job.routeId, job.senderId, scope);
+      if (options?.length)
+        this.db
+          .prepare("INSERT INTO workspace_choices VALUES (?,?,?,?,?,?)")
+          .run(
+            job.routeId,
+            job.senderId,
+            scope,
+            job.messageId,
+            JSON.stringify(options),
+            Date.now() + 10 * 60_000,
+          );
+      this.notify(job, "directory:" + policy, text);
+      this.setJob(job.messageId, "routed", null, null);
+    });
+  }
+  pinWorkspace(job: Job, scope: string, pin: WorkspacePin, task?: TaskTarget) {
+    this.transaction(() => {
+      if (this.session(job.routeId, job.conversation)) throw new Error("workspace_already_bound");
+      this.db
+        .prepare("INSERT INTO workspace_pins VALUES(?,?,?,?,?,?,?,?)")
+        .run(
+          job.routeId,
+          job.conversation,
+          job.senderId,
+          pin.projectId,
+          pin.workspaceId,
+          pin.origin,
+          pin.request,
+          pin.dispatch,
+        );
+      if (task) this.chooseProject(job, task);
+      this.db
+        .prepare("DELETE FROM workspace_choices WHERE route_id=? AND owner=? AND scope=?")
+        .run(job.routeId, job.senderId, scope);
+    });
+  }
   askProject(job: Job, names: string[]): void {
     this.transaction(() => {
       this.notify(
@@ -952,12 +1076,13 @@ export class Store {
         f.patch_attempt AS attempts, f.patch_due AS due, f.patch_state AS patchState, f.reacted,
         COALESCE(f.active_at,i.created_at) AS activeAt, f.issue, f.issue_at AS issueAt,
         i.agent_id AS agent, COALESCE(t.workspace_id,f.progress_workspace) AS workspaceId, f.progress_since AS progressSince,
-        i.sender_id AS sender, f.progress_activity AS activity, t.project_id AS project, f.reaction_id AS reaction,
+        pin.owner AS pinOwner, pin.project_id AS pinProject, i.sender_id AS sender, f.progress_activity AS activity, t.project_id AS project, f.reaction_id AS reaction,
         NOT EXISTS(SELECT 1 FROM inbox j WHERE j.route_id=i.route_id AND j.conversation=i.conversation
           AND j.rowid>i.rowid) AS latest, CASE WHEN p.state='sent' AND p.error IS NOT 'progress_card_closed' AND p.message_id<>i.message_id
             THEN p.message_id END AS card, p.state AS cardState
       FROM task_feedback f JOIN inbox i ON i.message_id=f.message_id
       LEFT JOIN tasks t ON t.route_id=i.route_id AND t.root=i.conversation
+      LEFT JOIN workspace_pins pin ON pin.route_id=i.route_id AND pin.root=i.conversation
       LEFT JOIN outbox p ON p.id='progress:live:'||i.message_id AND p.route_id=i.route_id
         AND p.conversation=i.conversation AND p.reply_to=i.message_id AND json_extract(p.source,'$.kind')='bridge'
       ORDER BY f.rowid`)
@@ -968,6 +1093,8 @@ export class Store {
       error: string | null;
       created: number;
       nextAttempt: number | null;
+      pinOwner: string | null;
+      pinProject: string | null;
       sender: string;
       activity: string | null;
       project: string | null;

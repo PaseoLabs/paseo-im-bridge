@@ -63,6 +63,40 @@ node dist/cli.js doctor
 node --env-file="$HOME/.config/paseo-im-bridge/bridge.env" dist/cli.js inspect-feishu
 ```
 
+## Find and resume workspaces
+
+Workspace routing is off by default. Enable it on an existing route and reload the plugin. Start with one trusted user and one test project.
+
+For a private chat, add this field to the `personal` route with a single authorized user, an existing default agent and no additional bots. Use an ID from `paseo project ls --json`. Choose a provider and permission mode available on this host.
+
+```json
+{
+  "workspaceRouting": {
+    "projectIds": ["prj_REPLACE"],
+    "provider": "codex",
+    "modeId": "auto"
+  }
+}
+```
+
+Using `"all"` instead of the array explicitly grants access to current and future projects, including permission to start agents. A private conversation gets a dedicated agent in the selected workspace. It shares files with other sessions but does not import their transcripts.
+
+For a group task route, add `"workspaceRouting": true` alongside `tasks`. Mention the bot in a new thread. Results include only tasks you started in that group for projects still on the route. The group can see the returned titles and branches. Only the initiating user can direct the resumed thread.
+
+| Message | Action |
+| --- | --- |
+| `/projects` | Count visible active workspaces by project |
+| `/workspaces Redis` | Find up to eight matches by workspace, branch or project |
+| `/recent` | List previously used workspaces by the latest completed turn on this route |
+| `/resume Redis, check memory usage` | Continue a unique match or request a choice |
+| `/choose 2` | Pick the second original candidate within ten minutes. Stay in the same group thread. |
+| `/resume #12345678` | Use the short code shown in a listing |
+| `/resume` | Continue the most recent completed workspace task |
+
+Existing threads keep their bindings. In a new group thread, use `/resume` followed by a full GitHub PR link to find a previous task agent. Regular messages retain their existing routes.
+
+Lookups read metadata without starting an agent. Internal, background and archiving workspaces are excluded. Task bindings, request references and candidate IDs persist locally in SQLite. Removing permission or losing a target does not redirect the request. Disabling routing leaves existing records on disk.
+
 ## Group tasks
 
 Use the `team-review` route in the example configuration. Set `chatId`, add authorized task initiators to `userIds`, and register each repository under `tasks.projects` with its project ID from `paseo project ls --json`. Use a unique route ID when changing the destination chat or agent.

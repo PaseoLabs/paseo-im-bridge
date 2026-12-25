@@ -1,0 +1,430 @@
+import test, { type TestContext } from "node:test";
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { config } from "./helpers.js";
+import { configSchema } from "../server/config.js";
+import { Paseo } from "../server/paseo.js";
+import { Store } from "../server/store.js";
+import { Worker } from "../server/worker.js";
+import { workspaceIntent } from "../server/workspaces.js";
+
+const project = { projectId: "p", name: "control", repository: "sample/control" };
+const policy = { provider: "codex", modeId: "review" };
+const personal = {
+  id: "im",
+  chatType: "p2p",
+  chatId: "oc_a",
+  agent: { kind: "existing", agentId: "default" },
+  userIds: ["ou_one"],
+  workspaceRouting: { ...policy, projectIds: ["p"] },
+};
+const group = {
+  id: "im",
+  chatType: "group",
+  chatId: "oc_b",
+  reviewers: {},
+  userIds: ["ou_one", "ou_two"],
+  tasks: { ...policy, projects: [project] },
+  workspaceRouting: true,
+};
+
+function entry(id: string, title: string) {
+  return {
+    id,
+    title,
+    name: id,
+    projectId: "p",
+    projectDisplayName: "control",
+    branch: "main",
+    workspaceDirectory: "/shared/path",
+    workspaceKind: "worktree",
+    status: "done",
+    archivingAt: null as string | null,
+    internal: false,
+    background: false,
+  };
+}
+type Actor = {
+  agentId: string;
+  workspaceId: string;
+  title: string;
+  labels: Record<string, string>;
+};
+function fixture(t: TestContext, groups = false) {
+  const dir = mkdtempSync(join(tmpdir(), "im-routing-"));
+  const cfg = configSchema.parse({ ...config(dir), routes: [groups ? group : personal] });
+  const route = cfg.routes[0]!;
+  let db = new Store(dir, "test");
+  t.after(() => {
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const agents = new Map<string, Actor>();
+  const entries = [
+    entry("a", "Redis metrics"),
+    entry("b", "Redis memory"),
+    { ...entry("c", "Hidden private"), projectId: "q" },
+  ];
+  const sends: { agent: string; text: string }[] = [];
+  const replies: string[] = [];
+  let created = 0;
+  const client = {
+    isConnected: true,
+    getLastServerInfoMessage: () => ({ serverId: "server-a" }),
+    fetchWorkspaces: async (options: {
+      filter?: { idPrefix?: string };
+      page?: { cursor?: string };
+    }) => {
+      if (options.filter?.idPrefix)
+        return { entries: entries.filter((e) => e.id === options.filter?.idPrefix) };
+      return options.page?.cursor
+        ? { entries: entries.slice(1) }
+        : { entries: entries.slice(0, 1), pageInfo: { hasMore: true, nextCursor: "2" } };
+    },
+    fetchAgent: async (id: string) => {
+      const agent = agents.get(id);
+      return agent ? { agent: { ...agent, id } } : null;
+    },
+    createWorkspace: async (input: { workspaceId: string; title: string }) => {
+      const w = entry(input.workspaceId, input.title);
+      entries.push(w);
+      return { workspace: w };
+    },
+    createAgent: async (input: Actor) => {
+      created++;
+      agents.set(input.agentId, input);
+      return { ...input, id: input.agentId };
+    },
+  };
+  function worker() {
+    const port = new Paseo(cfg, db, () => {});
+    Reflect.set(port, "client", client);
+    port.turnAccess = async () => "idle";
+    port.anchor = async (_a, m) => m;
+    port.send = async (agent, _m, text) => {
+      sends.push({ agent, text });
+    };
+    port.observe = async () => ({ state: "completed", text: "finished" });
+    return new Worker(
+      cfg,
+      db,
+      port,
+      {
+        send: async (_r, d) => {
+          replies.push(d.text);
+          return "out-" + d.id;
+        },
+      },
+      () => {},
+    );
+  }
+  function accept(id: string, text: string, root = id, senderId = "ou_one") {
+    db.accept(
+      {
+        messageId: id,
+        conversation: root,
+        text,
+        senderId,
+        senderType: "user",
+        routeId: route.id,
+        ...(groups ? {} : { privateReceipt: true as const }),
+      },
+      groups,
+      groups && root === id,
+    );
+  }
+  async function message(id: string, text: string, root = id, senderId = "ou_one") {
+    accept(id, text, root, senderId);
+    const w = worker();
+    await w.tick();
+    await w.tick();
+  }
+  return {
+    cfg,
+    route,
+    client,
+    entries,
+    sends,
+    replies,
+    agents,
+    worker,
+    message,
+    accept,
+    get created() {
+      return created;
+    },
+    get db() {
+      return db;
+    },
+    restart() {
+      db.close();
+      db = new Store(dir, "test");
+    },
+  };
+}
+
+test("workspace routing requires explicit scope and single private owner", () => {
+  const base = config("/tmp/test");
+  for (const route of [
+    { ...personal, userIds: ["ou_one", "ou_two"] },
+    { ...personal, botIds: ["bot"] },
+    { ...personal, workspaceRouting: true },
+    { ...group, workspaceRouting: personal.workspaceRouting },
+  ]) {
+    assert.throws(() => configSchema.parse({ ...base, routes: [route] }));
+  }
+  assert.equal(workspaceIntent("工作区的分支怎么切换"), undefined);
+  assert.equal(workspaceIntent("请解释继续处理的含义"), undefined);
+});
+
+test("catalog is paginated, read only and restricted to active permitted workspaces", async (t) => {
+  const f = fixture(t);
+  f.entries.push(
+    { ...entry("d", "Hidden archived"), archivingAt: "now" },
+    { ...entry("e", "Hidden bg"), background: true },
+    { ...entry("f", "Hidden internal"), internal: true },
+  );
+  await f.message("q", "工作区列表");
+  assert.match(f.replies[0]!, /metrics/);
+  assert.match(f.replies[0]!, /memory/);
+  assert.doesNotMatch(f.replies[0]!, /Hidden|shared\/path/);
+  await f.message("p", "我的项目");
+  assert.match(f.replies[1]!, /control · 2/);
+  assert.equal(f.sends.length, 0);
+  assert.equal(f.created, 0);
+});
+
+test("ambiguous selection survives a restart, preserves original instruction and pins the workspace, not the cwd", async (t) => {
+  const f = fixture(t);
+  await f.message("m", "继续 Redis，检查是否修复");
+  assert.match(f.replies[0]!, /选择 1/);
+  assert.equal(f.sends.length, 0);
+  f.restart();
+  f.entries.reverse();
+  await f.message("choice", "选择 2");
+  assert.equal(f.sends.length, 1);
+  assert.match(f.sends[0]!.text, /检查是否修复/);
+  const id = f.sends[0]!.agent;
+  assert.equal(f.agents.get(id)?.workspaceId, "b");
+  assert.equal(f.db.session("im", "choice"), id);
+  assert.equal(f.db.getJob("choice")?.state, "completed");
+  assert.equal(f.replies.at(-1), "finished");
+  f.restart();
+  await f.message("again", "继续上次的任务");
+  assert.equal(f.sends.at(-1)?.agent, id);
+  assert.equal(f.created, 1);
+  await f.message("follow", "再检查一次", "choice");
+  assert.equal(f.sends.at(-1)?.agent, id);
+  assert.match(f.sends.at(-1)!.text, /再检查一次/);
+  assert.equal(f.sends.length, 3);
+  await f.message("r", "最近任务");
+  assert.match(f.replies.at(-1)!, /Redis memory/);
+  assert.doesNotMatch(f.replies.at(-1)!, /Redis metrics/);
+});
+
+test("removed and stale choices do not reassign or create an agent", async (t) => {
+  const f = fixture(t);
+  await f.message("a", "继续 Redis");
+  f.entries.splice(0, 1);
+  await f.message("b", "选择 1");
+  assert.equal(f.sends.length, 0);
+  assert.equal(f.created, 0);
+  assert.match(f.replies.at(-1)!, /未找到/);
+  await f.message("c", "选择 1");
+  assert.equal(f.created, 0);
+});
+
+test("revocation blocks queued directory output and prevents reuse of an existing binding", async (t) => {
+  const f = fixture(t);
+  await f.message("a", "继续 metrics");
+  f.accept("list", "/workspaces");
+  await f.worker().dispatchTick();
+  const policy = f.route.workspaceRouting;
+  assert.ok(policy && policy !== true);
+  policy.projectIds = ["other"];
+  await f.worker().deliverTick();
+  assert.equal(f.replies.length, 1);
+  f.accept("no", "hello", "a");
+  await f.worker().dispatchTick();
+  assert.equal(f.sends.length, 1);
+  assert.equal(f.db.getJob("no")?.error, "workspace_access_revoked");
+});
+
+test("explicit continuation never starts work in a busy workspace or silently replaces an archived agent", async (t) => {
+  const f = fixture(t);
+  f.entries[0]!.status = "running";
+  await f.message("busy", "继续 metrics");
+  assert.equal(f.created, 0);
+  f.entries[0]!.status = "done";
+  await f.message("idle", "继续 metrics");
+  f.agents.clear();
+  await f.message("lost", "继续 metrics");
+  assert.equal(f.created, 1);
+  assert.equal(f.sends.length, 1);
+});
+
+test("group reuses only the sender's verified task in this route, including across threads", async (t) => {
+  const f = fixture(t, true);
+  await f.message("root", "control 修复备份");
+  assert.equal(f.created, 1);
+  const original = f.sends[0]!.agent;
+  await f.message("search", "工作区列表");
+  assert.match(f.replies.at(-1)!, /修复备份/);
+  assert.doesNotMatch(f.replies.at(-1)!, /Redis/);
+  await f.message("other", "继续 备份", "other", "ou_two");
+  assert.equal(f.sends.length, 1);
+  f.restart();
+  await f.message("resume", "继续 备份，跑回归");
+  assert.equal(f.created, 1);
+  assert.equal(f.sends.length, 2);
+  assert.equal(f.sends.at(-1)!.agent, original);
+  assert.equal(f.db.getJob("resume")?.state, "completed");
+  assert.equal(f.db.task("im", "root")?.workspaceId, f.db.task("im", "resume")?.workspaceId);
+  await f.message("follow", "检查结果", "resume");
+  assert.equal(f.sends.length, 3);
+  await f.message("unauthorized", "修改", "resume", "ou_two");
+  assert.equal(f.sends.length, 3);
+});
+
+test("private lookup can grant all projects, never background workspaces, and select by stable display code", async (t) => {
+  const f = fixture(t);
+  const scope = f.route.workspaceRouting;
+  assert.ok(scope && scope !== true);
+  scope.projectIds = "all";
+  f.entries.push({ ...entry("hidden", "not visible"), background: true });
+  await f.message("q", "/workspaces");
+  const code = f.replies[0]!.match(/Hidden private.*(#[a-f0-9]{8})/)?.[1];
+  assert.ok(code);
+  assert.doesNotMatch(f.replies[0]!, /not visible/);
+  await f.message("m", "继续 " + code + "，说明当前状态");
+  assert.equal(f.agents.get(f.sends[0]!.agent)?.workspaceId, "c");
+  assert.equal(f.db.privateWorkspaceRoute(f.sends[0]!.agent), "im");
+});
+
+test("expired choices never select a different workspace", async (t) => {
+  const f = fixture(t);
+  await f.message("m", "继续 Redis");
+  const now = Date.now();
+  t.mock.method(Date, "now", () => now + 610000);
+  await f.message("pick", "选择 2");
+  assert.equal(f.sends.length, 0);
+  assert.equal(f.created, 0);
+});
+
+test("a catalog error never falls back to the default project", async (t) => {
+  const f = fixture(t, true);
+  assert.ok(f.route.tasks);
+  f.route.tasks.defaultProject = "control";
+  f.client.fetchWorkspaces = async () => {
+    throw new Error("connection failed");
+  };
+  await f.message("m", "继续 metrics");
+  assert.match(f.replies.at(-1)!, /暂时无法核对/);
+  assert.equal(f.created, 0);
+  assert.equal(f.sends.length, 0);
+});
+
+test("duplicate cursors never produce a partial unique match", async (t) => {
+  const f = fixture(t);
+  f.client.fetchWorkspaces = async () => ({
+    entries: f.entries.slice(0, 1),
+    pageInfo: { hasMore: true, nextCursor: "x" },
+  });
+  await f.message("m", "继续 Redis");
+  assert.equal(f.created, 0);
+  assert.match(f.replies.at(-1)!, /暂时无法核对/);
+});
+
+test("group PR continuation checks the complete registered repository and original agent labels", async (t) => {
+  const f = fixture(t, true);
+  await f.message("new", "control issue");
+  const old = f.db.originalTask("new")!;
+  const actor = f.agents.get(f.sends[0]!.agent)!;
+  // Model a previously completed PR task without doing any GitHub title lookup.
+  const prior = f.db.workspaceHistory("im", "ou_one")[0]!;
+  t.mock.method(f.db, "workspaceHistory", () => [{ ...prior, pr: 42 }]);
+  await f.message("wrong", "继续 https://github.com/other/control/pull/42");
+  assert.equal(f.sends.length, 1);
+  await f.message("right", "继续 https://github.com/sample/control/pull/42");
+  assert.equal(f.sends.length, 2);
+  assert.equal(f.sends.at(-1)!.agent, old.agentId);
+  actor.labels.feishuConversation = "foreign";
+  await f.message("invalid", "继续 https://github.com/sample/control/pull/42");
+  assert.equal(f.sends.length, 2);
+  assert.equal(f.created, 1);
+});
+
+test("a selection cannot resurrect an archived workspace or change its project", async (t) => {
+  for (const changed of [{ archivingAt: "now" }, { internal: true }, { projectId: "unrelated" }]) {
+    const f = fixture(t);
+    await f.message("q", "继续 Redis");
+    Object.assign(f.entries[1]!, changed);
+    await f.message("choice", "选择 2");
+    assert.equal(f.created, 0);
+  }
+});
+
+test("group selection is scoped to the initiating user and originating thread", async (t) => {
+  const f = fixture(t, true);
+  await f.message("task1", "control Redis A");
+  await f.message("task2", "control Redis B");
+  await f.message("question", "继续 Redis，检查测试");
+  const displayed = f.replies
+    .at(-1)!
+    .split("\n")
+    .find((line) => line.startsWith("2."))!;
+  assert.match(displayed, /Redis [AB]/);
+  const selected = displayed.includes("Redis A") ? f.sends[0]! : f.sends[1]!;
+  await f.message("other", "选择 1", "question", "ou_two");
+  await f.message("different", "选择 1");
+  assert.equal(f.sends.length, 2);
+  f.restart();
+  await f.message("correct", "选择 2", "question");
+  assert.equal(f.sends.length, 3);
+  assert.equal(f.sends.at(-1)!.agent, selected.agent);
+  assert.match(f.sends.at(-1)!.text, /检查测试/);
+});
+
+test("a second quoted message stays on the selected task after restart", async (t) => {
+  const f = fixture(t);
+  await f.message("m", "继续 Redis，先检查日志");
+  await f.message("pick", "选择 1", "m");
+  const first = f.sends[0]!.agent;
+  f.restart();
+  await f.message("next", "继续 memory", "m");
+  assert.equal(f.sends.length, 2);
+  assert.equal(f.sends[1]!.agent, first);
+  assert.equal(f.created, 1);
+});
+
+test("a natural continuation retains the complete instruction and still requires a unique title", async (t) => {
+  const f = fixture(t);
+  f.entries[0]!.title = "分析 Redis 内存增长";
+  await f.message("m", "昨天那个 Redis 内存增长的问题，继续分析一下");
+  assert.equal(f.created, 1);
+  assert.equal(f.agents.get(f.sends[0]!.agent)?.workspaceId, "a");
+  assert.match(f.sends[0]!.text, /继续分析一下/);
+});
+
+test("a changed branch invalidates a pending choice even if the workspace ID has not changed", async (t) => {
+  const f = fixture(t);
+  await f.message("m", "继续 Redis");
+  f.entries[1]!.branch = "unrelated";
+  await f.message("pick", "选择 2");
+  assert.equal(f.sends.length, 0);
+  assert.equal(f.created, 0);
+});
+
+test("a workspace leaving the permitted project cannot deliver a later answer", async (t) => {
+  const f = fixture(t);
+  f.accept("req", "继续 metrics");
+  const w = f.worker();
+  await w.dispatchTick();
+  assert.equal(f.sends.length, 1);
+  f.entries[0]!.projectId = "moved";
+  await w.tick();
+  assert.equal(f.replies.includes("finished"), false);
+  assert.equal(f.db.delivery("result:req:0"), undefined);
+});

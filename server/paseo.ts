@@ -8,6 +8,13 @@ import type { Config, Route } from "./config.js";
 import { interruption, preflightInterruption } from "./recovery.js";
 import { toolActivity } from "./progress.js";
 import { Store } from "./store.js";
+import {
+  permitted,
+  visible,
+  workspaceCatalog,
+  type WorkspacePin,
+  type Workspace,
+} from "./workspaces.js";
 import { taskTitle, type TaskTarget } from "./tasks.js";
 import { DeliveryError } from "./worker.js";
 import type { AgentPort, Observation, Log, PrivateMedia, TaskFile, TurnAccess } from "./worker.js";
@@ -138,8 +145,19 @@ export class Paseo implements AgentPort {
     if (this.subscriptions.get(agentId) !== subscription)
       throw new Error("timeline_connection_lost");
   }
-  async describe(agentId: string, projectId?: string): Promise<AgentIdentity> {
+  async describe(
+    agentId: string,
+    projectId?: string,
+    selected?: Pick<Workspace, "id" | "projectId">,
+  ): Promise<AgentIdentity> {
     const { workspace, identity } = await this.resolveWorkspace(agentId);
+    if (
+      selected &&
+      (!visible(workspace) ||
+        workspace.id !== selected.id ||
+        workspace.projectId !== selected.projectId)
+    )
+      throw new DestinationUnavailableError("agent_not_authorized");
     if (projectId && (workspace.projectId !== projectId || workspace.workspaceKind !== "worktree"))
       throw new DestinationUnavailableError("agent_not_authorized");
     return identity;
@@ -209,12 +227,105 @@ export class Paseo implements AgentPort {
     } while (cursor);
     throw new DestinationUnavailableError("agent_unavailable");
   }
+  async workspaces(route: Route) {
+    const client = this.verified();
+    const entries = await workspaceCatalog(client, route);
+    if (this.verified() !== client) throw new Error("paseo_connection_changed");
+    return entries;
+  }
+
+  private async ensurePinned(route: Route, pin: WorkspacePin, knownId?: string): Promise<string> {
+    if (!route.userIds.includes(pin.owner) || !permitted(route, pin.projectId))
+      throw new DestinationUnavailableError("agent_not_authorized");
+    const client = this.verified();
+    const result = await client.fetchWorkspaces({
+      filter: { idPrefix: pin.workspaceId, includeBackground: false, includeInternal: false },
+      page: { limit: 100 },
+    });
+    const entry = result.entries.find((w) => w.id === pin.workspaceId);
+    if (
+      !entry ||
+      !visible(entry) ||
+      entry.projectId !== pin.projectId ||
+      this.verified() !== client
+    )
+      throw new DestinationUnavailableError("agent_unavailable");
+    if (pin.origin) {
+      const original = this.store
+        .workspaceHistory(route.id, pin.owner)
+        .find((t) => t.origin === pin.origin);
+      const project = route.tasks?.projects.find((p) => p.projectId === pin.projectId);
+      if (
+        !original ||
+        !project ||
+        original.workspaceId !== pin.workspaceId ||
+        original.projectId !== pin.projectId ||
+        entry.workspaceKind !== "worktree" ||
+        (knownId && knownId !== original.agentId)
+      )
+        throw new DestinationUnavailableError("agent_not_authorized");
+      return this.ensure(route, pin.origin, original.agentId, { project, pr: original.pr });
+    }
+    const policy = route.workspaceRouting;
+    if (!policy || policy === true || route.chatType !== "p2p")
+      throw new DestinationUnavailableError("agent_not_authorized");
+    // Private workspaces can contain unrelated Paseo sessions. Never adopt an arbitrary agent.
+    const key = JSON.stringify([
+      "private-workspace",
+      this.config.feishu.appId,
+      this.config.feishu.tenantKey,
+      route.id,
+      route.chatId,
+      pin.owner,
+      pin.projectId,
+      pin.workspaceId,
+    ]);
+    const agentId = stableAgentId(key);
+    if (knownId && knownId !== agentId)
+      throw new DestinationUnavailableError("agent_identity_collision");
+    let agent = (await client.fetchAgent(agentId))?.agent;
+    if (!agent && !knownId) {
+      if (this.store.privateAgentUsed(route.id, pin.owner, pin.workspaceId))
+        throw new DestinationUnavailableError("agent_unavailable");
+      if (
+        !entry.workspaceDirectory ||
+        !isAbsolute(entry.workspaceDirectory) ||
+        (entry.setupStatus && entry.setupStatus !== "completed") ||
+        entry.status === "running" ||
+        entry.status === "needs_input" ||
+        this.verified() !== client
+      )
+        throw new DestinationUnavailableError("agent_unavailable");
+      agent = await client.createAgent({
+        agentId,
+        workspaceId: entry.id,
+        cwd: entry.workspaceDirectory,
+        provider: policy.provider,
+        modeId: policy.modeId,
+        title: "Feishu · " + (entry.title || entry.name).slice(0, 64),
+        idempotencyKey: "feishu:" + agentId,
+        labels: { feishuBridge: this.config.feishu.appId, feishuConversation: key },
+      });
+    }
+    if (!agent || agent.archivedAt) throw new DestinationUnavailableError("agent_unavailable");
+    if (
+      agent.id !== agentId ||
+      agent.workspaceId !== entry.id ||
+      agent.labels.feishuConversation !== key ||
+      agent.labels.feishuBridge !== this.config.feishu.appId
+    )
+      throw new DestinationUnavailableError("agent_identity_collision");
+    return agentId;
+  }
+
   async ensure(
     route: Route,
     conversation: string,
     knownId?: string,
     target?: TaskTarget,
   ): Promise<string> {
+    const pin = this.store.workspacePin(route.id, conversation);
+    if (pin) return this.ensurePinned(route, pin, knownId);
     const client = this.verified();
     const key = JSON.stringify([
       this.config.feishu.appId,
