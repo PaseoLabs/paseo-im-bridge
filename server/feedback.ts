@@ -119,6 +119,7 @@ export class TaskFeedback {
     private log: Log,
     private connected: () => boolean = () => true,
     private readProgress?: ReadProgress,
+    private approvals?: import("./approval-card.js").ApprovalCards,
   ) {}
 
   async tick(): Promise<void> {
@@ -230,19 +231,23 @@ export class TaskFeedback {
         observing && !this.config.hideProgressDetails ? item.activity : null,
         this.config.hideProgressDetails ? undefined : details?.text,
       );
+      const approval =
+        item.state === "permission" && this.connected() ? this.approvals?.card(id) : undefined;
+      const frame = approval?.token ?? content;
       if (opening && this.store.currentFeedback(id, item.state)) {
         const job = this.store.getJob(id)!;
         if (!stopCommand(job)) {
           this.store.notify(job, "progress:live", content);
           this.rendered.set(id, content);
         }
-      } else if (card && content !== this.rendered.get(id)) {
+      } else if (card && frame !== this.rendered.get(id)) {
         const attempts = item.patchState === label ? item.attempts : 0;
         if (attempts && item.due > Date.now()) pending = true;
         else if (terminal || this.store.currentFeedback(id, item.state)) {
           try {
-            await this.port.updateProgress(card, content);
-            this.rendered.set(id, content);
+            if (approval) await this.port.updateProgress(card, content, approval, id);
+            else await this.port.updateProgress(card, content);
+            this.rendered.set(id, frame);
             if (item.attempts) this.store.patchRetry(id, label, 0);
           } catch (error) {
             if (error instanceof Error && error.message === "progress_card_closed") {

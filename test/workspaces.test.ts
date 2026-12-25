@@ -11,7 +11,7 @@ import { handleChoice } from "../server/choice-card.js";
 import { Store, type Delivery } from "../server/store.js";
 import { Worker } from "../server/worker.js";
 import { assistantHome } from "../server/assistant.js";
-import { workspaceIntent, shortId, confirmation } from "../server/workspaces.js";
+import { workspaceIntent, shortId, confirmation, routingPolicy } from "../server/workspaces.js";
 
 const project = { projectId: "p", name: "control", repository: "sample/control" };
 const policy = { provider: "codex", modeId: "review" };
@@ -1163,4 +1163,22 @@ test("routine private questions use activity without requesting progress writes"
   await f.message("task", "修复导入功能并补上回归测试", "direct");
   assert.match(f.sends.at(-1)!.text, /progress_ticker/);
   assert.match(f.sends.at(-1)!.text, /and before your final answer/);
+});
+
+test("a direct review list can precede the first managed assistant turn", async (t) => {
+  const f = fixture(t, false, "managed");
+  const policy = f.route.workspaceRouting;
+  assert.ok(policy && policy !== true);
+  policy.reviewLogin = "alice";
+  f.accept("root", "我有哪些 PR 需要 review？");
+  f.db.directAnswer(f.db.getJob("root")!, routingPolicy(f.route), "REVIEW_LIST");
+  await f.worker().deliverTick();
+  assert.equal(f.created, 0);
+  assert.equal(f.sends.length, 0);
+  assert.deepEqual(f.replies, ["REVIEW_LIST"]);
+  await f.message("follow", "第二个是什么？", "root");
+  assert.equal(f.created, 1);
+  assert.match(f.sends[0]!.text, /REVIEW_LIST/);
+  await f.message("other", "你好");
+  assert.doesNotMatch(f.sends[1]!.text, /REVIEW_LIST/);
 });

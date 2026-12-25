@@ -1185,3 +1185,44 @@ test("the installed WebSocket event dispatcher delivers flattened v2 card callba
     transport.close();
   }
 });
+
+test("approval buttons survive posting and editing the same progress card without Markdown", async (t) => {
+  const cfg = config("/unused"),
+    route = cfg.routes[0]!;
+  route.chatType = "p2p";
+  const transport = new Feishu(cfg, "unused", () => {}, emptyStore);
+  const contents: string[] = [];
+  t.mock.method(transport, "validateReply", async () => {});
+  t.mock.method(transport.client.im.v1.message, "reply", async ({ data }) => {
+    contents.push(data.content);
+    return { code: 0, data: { message_id: "om_card", chat_id: route.chatId } };
+  });
+  t.mock.method(transport.client.im.v1.message, "patch", async ({ data }) => {
+    contents.push(data.content);
+    return { code: 0 };
+  });
+  const approval = {
+    token: "opaque",
+    summary: "check <at id=all> **text**",
+    expires: Date.now() + 60000,
+  };
+  await transport.send(
+    route,
+    { ...delivery, id: "progress:live:om_reply", source: { kind: "bridge" }, approval },
+    "uuid",
+  );
+  await transport.updateProgress("om_card", "waiting", approval, "om_reply");
+  assert.equal(contents.length, 2);
+  assert.equal(contents[0], contents[1]);
+  const elements = JSON.parse(contents[0]!).body.elements;
+  assert.equal(elements[1].text.tag, "plain_text");
+  assert.deepEqual(
+    elements.slice(2, 4).map((b: { behaviors: { value: unknown }[] }) => b.behaviors[0]!.value),
+    ["allow", "deny"].map((decision) => ({
+      action: "im_bridge.permission",
+      token: "opaque",
+      request: "om_reply",
+      decision,
+    })),
+  );
+});

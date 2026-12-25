@@ -57,6 +57,7 @@ export interface Delivery {
   resultFormat?: "interactive" | "post" | "text";
   progressCardId?: string;
   choiceLabels?: string[];
+  approval?: import("./approval-card.js").ApprovalCard;
   progressSummary?: { elapsedMs: number; details: string };
   writeUnconfirmed?: true;
   error?: string;
@@ -407,6 +408,7 @@ export class Store {
       conversation: String(row.conversation),
       senderId: String(row.sender_id),
       senderType: row.sender_type as Job["senderType"],
+      ...(row.private_receipt === 1 ? { privateReceipt: true as const } : {}),
       text: String(row.text),
       ...(row.media_kind === "file" ||
       row.media_kind === "images" ||
@@ -1163,6 +1165,12 @@ export class Store {
       started: number;
       excerpt: string | null;
     }>;
+  }
+  directAnswer(job: Job, policy: string, text: string) {
+    this.transaction(() => {
+      this.notify(job, "directory:" + policy, text);
+      this.setJob(job.messageId, "routed", null, null);
+    });
   }
   workspaceAnswer(
     job: Job,

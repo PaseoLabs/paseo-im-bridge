@@ -41,7 +41,7 @@ On the Paseo host, copy [config.example.json](../config.example.json) into `~/.c
 
 For a different config path, set `PASEO_IM_BRIDGE_CONFIG` in the host environment. When the default file is absent, the plugin also checks `~/.config/paseo-feishu-bridge/config.json`.
 
-**Access and privacy.** Only authorize senders you trust with the agent's existing permissions. Messages and attachments may reach the configured model provider. The local SQLite database retains message text and conversation mappings without automatic expiry. Use separate low-privilege accounts or containers for independent trust boundaries. Approval requests stay in Paseo.
+**Access and privacy.** Only authorize senders you trust with the agent's existing permissions. Messages and attachments may reach the configured model provider. The local SQLite database retains message text and conversation mappings without automatic expiry. Use separate low-privilege accounts or containers for independent trust boundaries. Requests that cannot be verified in chat stay in Paseo.
 
 ## 3. Verify the connection
 
@@ -121,6 +121,16 @@ Enable this optional feature on a single-owner private route with no other bots 
 ```
 
 The first ordinary message creates a dedicated Paseo workspace and agent. Reloads reuse them. Idle time requires no model calls. To select a dedicated agent yourself, use `"assistant": "existing"` and add `"agent": {"kind":"existing","agentId":"REPLACE"}`. Its existing history stays available. Use a separate workspace and never share that agent with another route or person.
+
+The following private assistant options are independent and off by default. Set them inside `workspaceRouting`. They work with automatic routing disabled.
+
+| Option | What it does |
+| --- | --- |
+| `"reviewLogin": "your-github-login"` | Send `/reviews` in a new DM to see up to ten recently updated open PRs requesting your personal review. The plugin runs a fixed read-only GitHub.com query using the host’s authenticated `gh`. It checks the returned login before showing titles and links. Team-only requests are excluded. |
+| `"autoApproveTools": ["feishu_check_updates", "progress_start", "progress_ticker", "progress_finish"]` | Allow listed Codex requests once per verified tool call. Remove any entries you want to review yourself. The list cannot include shell commands, file edits or message sends. |
+| `"approvalCards": true` | Show supported Codex command and MCP requests on the private progress card. Enable `card.action.trigger` as described above. Only the owner can allow once or deny. |
+
+Cards can display commands, paths and tool arguments in Feishu. Enable them only in a trusted DM. Requests without a unique match or a complete preview, including likely credentials, stay in Paseo. Buttons expire after ten minutes and become invalid on reload. Each click is checked against the live request. These options only handle requests raised by the provider. They add no restrictions to a Full Access agent.
 
 Set `"autoRoute": true` inside the private assistant’s `workspaceRouting` to delegate a clear request without a confirmation code. The selected workspace’s dedicated agent receives the current text and, when needed, one earlier question from the same thread. Follow-ups in that thread stay with the agent. If the destination is ambiguous, tap a task on the card within ten minutes. Only the sender can choose. A newer message in that thread invalidates the card. You can also clarify in a reply. Tool approvals remain separate.
 

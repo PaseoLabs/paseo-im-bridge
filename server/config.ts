@@ -38,6 +38,22 @@ const routeSchema = z
         z
           .object({
             autoRoute: z.boolean().optional(),
+            reviewLogin: z
+              .string()
+              .regex(/^[a-zA-Z0-9][a-zA-Z0-9-]{0,38}$/)
+              .optional(),
+            approvalCards: z.boolean().optional(),
+            autoApproveTools: z
+              .array(
+                z.enum([
+                  "feishu_check_updates",
+                  "progress_start",
+                  "progress_ticker",
+                  "progress_finish",
+                ]),
+              )
+              .max(4)
+              .optional(),
             historyRoutes: z.array(id).max(16).optional(),
             projectIds: z.union([z.literal("all"), z.array(id).min(1)]),
             projectAliases: z
@@ -227,7 +243,13 @@ export const configSchema = z
         const valid =
           route.workspaceRouting === true
             ? route.chatType === "group" && !!route.tasks
-            : (!route.workspaceRouting.autoRoute || !!route.assistant) &&
+            : (!(
+                route.workspaceRouting.autoRoute ||
+                route.workspaceRouting.reviewLogin ||
+                route.workspaceRouting.approvalCards ||
+                route.workspaceRouting.autoApproveTools?.length
+              ) ||
+                !!route.assistant) &&
               route.chatType === "p2p" &&
               route.userIds.length === 1 &&
               !route.botIds.length &&

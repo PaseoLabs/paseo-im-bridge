@@ -3,6 +3,7 @@ import { Readable } from "node:stream";
 import { basename } from "node:path";
 
 import type * as Lark from "@larksuiteoapi/node-sdk";
+import { approvalContent, type ApprovalCard } from "./approval-card.js";
 import { choiceCard } from "./choice-card.js";
 import { localRequire } from "./sdk.js";
 import { allowedTaskSender, type Config, type Route } from "./config.js";
@@ -422,12 +423,19 @@ export class Feishu implements MessagePort {
     });
     if (response.code !== 0) throw new Error("remove_reaction_failed");
   }
-  async updateProgress(messageId: string, text: string): Promise<void> {
+  async updateProgress(
+    messageId: string,
+    text: string,
+    approval?: ApprovalCard,
+    request?: string,
+  ): Promise<void> {
     if (!/^om_[A-Za-z0-9_-]+$/.test(messageId)) throw new Error("invalid_message_id");
     const edit = this.client.im.v1.message
       .patch({
         path: { message_id: messageId },
-        data: { content: progressCard(text) },
+        data: {
+          content: approval && request ? approvalContent(request, approval) : progressCard(text),
+        },
       })
       .then((response) => {
         if (closedCard(response.code)) throw new DeliveryError("permanent", "progress_card_closed");
@@ -834,7 +842,14 @@ export class Feishu implements MessagePort {
               uuid,
             }
           : delivery.id.startsWith("progress:")
-            ? { msg_type: "interactive", content: progressCard(delivery.text), uuid }
+            ? {
+                msg_type: "interactive",
+                content:
+                  delivery.approval && delivery.replyTo
+                    ? approvalContent(delivery.replyTo, delivery.approval)
+                    : progressCard(delivery.text),
+                uuid,
+              }
             : delivery.id.startsWith("directory:") ||
                 (route.reviewers && !delivery.id.startsWith("result:"))
               ? { msg_type: "text", content: reviewContent(delivery.text, delivery.mentions), uuid }

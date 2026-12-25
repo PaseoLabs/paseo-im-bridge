@@ -124,6 +124,7 @@ export async function startService(
             : await agent.describeTaskWorkspace(id, workspace, project);
         return taskProgress(verified.directory, workspace, id, since);
       },
+      agent.approvals,
     );
     let updating: Promise<void> | undefined;
     const connect = () =>
@@ -174,6 +175,11 @@ export async function startService(
       updateFeedback();
     };
     const onChoice = (event: unknown) => {
+      const approval = agent.approvals.click(event);
+      if (approval) {
+        if (approval.toast.type === "success") dispatchInput();
+        return approval;
+      }
       const result = handleChoice(config, durable, event);
       if (result.toast.type === "success") {
         log("workspace_choice_accepted", {});

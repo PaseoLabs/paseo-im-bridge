@@ -6,6 +6,8 @@ import { createHostClient } from "./host.js";
 import type { HostClient, HostAgent } from "./host.js";
 import { assistantKey, stableAgentId, type Config, type Route } from "./config.js";
 import { interruption, preflightInterruption } from "./recovery.js";
+import { ApprovalCards } from "./approval-card.js";
+import { privateApproval } from "./private-approval.js";
 import { toolActivity } from "./progress.js";
 import { Store } from "./store.js";
 import {
@@ -59,6 +61,8 @@ async function lookupAgent(client: HostClient, agentId: string) {
 }
 
 export class Paseo implements AgentPort {
+  readonly approvals: ApprovalCards;
+  private readonly answered = new Set<string>();
   private client: HostClient | undefined;
   private readonly subscriptions = new Map<string, { handle: Subscription; lastUse: number }>();
   // Keep uncommitted evidence across a reconnect. A different event for the same
@@ -69,7 +73,9 @@ export class Paseo implements AgentPort {
     private readonly store: Store,
     private readonly log: Log,
     private readonly password?: string,
-  ) {}
+  ) {
+    this.approvals = new ApprovalCards(config, store);
+  }
   async connect(): Promise<void> {
     if (this.client?.isConnected) {
       this.verified();
@@ -750,6 +756,74 @@ export class Paseo implements AgentPort {
       throw new Error("unexpected_queue_receipt");
     return result.deliveryStatus;
   }
+  private async approvePrivateTool(
+    client: HostClient,
+    page: Awaited<ReturnType<Paseo["history"]>>,
+    anchor: TurnAnchor,
+    encodedAnchor: string,
+    turnId: string,
+    after: number,
+  ) {
+    const job = this.store.getJob(anchor.messageId);
+    if (!job || job.anchor !== encodedAnchor || job.agentId !== anchor.agentId) return false;
+    const route = this.config.routes.find((r) => r.id === job.routeId);
+    if (!route) return false;
+    const candidate = privateApproval(route, job, page.agent, page, turnId, after);
+    if (!candidate || this.answered.has(candidate.id)) {
+      this.approvals.clear(job.messageId);
+      return false;
+    }
+    const agentId = anchor.agentId;
+    const owns = () =>
+      this.store.session(route.id, job.conversation) === agentId &&
+      this.store.owner(route.id, job.conversation, agentId)?.anchor === encodedAnchor &&
+      !this.terminal(agentId, turnId);
+    if (!owns()) return false;
+    const decision = candidate.summary
+      ? this.approvals.offer(
+          job,
+          JSON.stringify([turnId, candidate.id, page.agent.workspaceId]),
+          candidate.summary,
+        )
+      : "allow";
+    if (!decision) return false;
+    try {
+      // Never adopt or create a destination in order to grant permission.
+      if ((await this.ensure(route, job.conversation, agentId)) !== agentId) return false;
+      const latest = (await client.fetchAgent(agentId))?.agent;
+      const confirmed = latest && privateApproval(route, job, latest, page, turnId, after);
+      if (
+        !latest ||
+        latest.workspaceId !== page.agent.workspaceId ||
+        confirmed?.id !== candidate.id ||
+        confirmed.tool !== candidate.tool ||
+        confirmed.summary !== candidate.summary ||
+        (candidate.summary && this.store.hasPendingSuccessor(job)) ||
+        this.answered.has(candidate.id) ||
+        !owns() ||
+        this.verified() !== client
+      )
+        return false;
+      this.answered.add(candidate.id);
+      if (this.answered.size > 512) this.answered.delete(this.answered.values().next().value!);
+      const mcp = latest.pendingPermissions[0]?.mcp;
+      const result = await client.respondToPermissionAndWait(
+        agentId,
+        candidate.id,
+        decision === "allow"
+          ? { behavior: "allow", ...(mcp ? { selectedActionId: "allow_once" } : {}) }
+          : { behavior: "deny", ...(mcp ? { selectedActionId: "deny" } : {}) },
+        3000,
+      );
+      if (result.resolution.behavior !== decision) return false;
+      this.log("private_tool_decided", { tool: candidate.tool, decision });
+      return true;
+    } catch {
+      this.log("private_tool_approval_unconfirmed", { tool: candidate.tool });
+      return false;
+    }
+  }
+
   async observe(agentId: string, encodedAnchor: string, stop = false): Promise<Observation> {
     const anchor = anchorSchema.parse(JSON.parse(encodedAnchor));
     if (anchor.agentId !== agentId)
@@ -776,6 +850,7 @@ export class Paseo implements AgentPort {
         Date.now(),
         stop,
       );
+      if (observed.state !== "permission") this.approvals.clear(anchor.messageId);
       if (observed.state === "running" || observed.state === "permission") {
         const own = ownedPrompt(page, anchor);
         if ("turnId" in own) {
@@ -789,6 +864,21 @@ export class Paseo implements AgentPort {
             ? cooperativeDeliveryEnd(page, anchor.cooperative, anchor.messageId)
             : own.promptEnd;
           if (agent.activeTurn?.turnId === own.turnId && after !== undefined) {
+            if (
+              observed.state === "permission" &&
+              !stop &&
+              (await this.approvePrivateTool(
+                client,
+                page,
+                anchor,
+                encodedAnchor,
+                own.turnId,
+                after,
+              ))
+            ) {
+              this.store.observeActivity(anchor.messageId, page.window.nextSeq, null);
+              return { state: "running" };
+            }
             const boundary = page.entries.find(
               (e) => e.turnId === own.turnId && e.seqEnd === after,
             );
