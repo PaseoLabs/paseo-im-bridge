@@ -366,9 +366,12 @@ test("pre-dispatch failures preserve the oldest queued destination without waiti
           return original();
         });
         const worker = new Worker(cfg, store, agents, { send: async () => "om_reply" }, () => {});
+        let now = Date.now();
+        t.mock.method(Date, "now", () => now);
         await worker.tick();
         assert.deepEqual(agents.sent, []);
         assert.equal(store.getJob("om_next")?.state, "queued");
+        now += 10000;
         await worker.tick();
         assert.deepEqual(agents.sent, ["om_request"]);
         await worker.tick();
@@ -678,10 +681,13 @@ test("a private reply can quote the owner’s historical forward, but cannot tak
         const anchor = t.mock.method(agents, "anchor", async () => {
           throw new Error("Paseo temporarily unavailable");
         });
+        let now = Date.now();
+        t.mock.method(Date, "now", () => now);
         await worker.tick();
         assert.deepEqual(prompts, []);
         assert.equal(store.session(route.id, quoted.message_id), undefined);
         anchor.mock.restore();
+        now += 10000;
       }
       await worker.tick();
       if (source === "owner") {
@@ -2234,4 +2240,49 @@ test("overlapping delivery scans cannot reuse a pending check or undo a newer in
         assert.equal(sent, 1);
       }
     });
+});
+
+test("unclassified pre-submit errors back off instead of hot-looping and are logged", async (t) => {
+  const { store, cfg } = fixture(t),
+    agents = new Agents();
+  const events: [string, Record<string, string | number> | undefined][] = [];
+  const worker = new Worker(
+    cfg,
+    store,
+    agents,
+    { send: async () => "om_notice" },
+    (event, fields) => events.push([event, fields]),
+  );
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const anchor = t.mock.method(agents, "anchor", async () => {
+    throw new Error("socket hang up");
+  });
+  await worker.dispatchTick();
+  assert.equal(anchor.mock.callCount(), 1);
+  assert.equal(store.getJob("om_request")?.state, "queued");
+  assert.equal(store.getJob("om_request")?.error, "waiting_transient");
+  assert.equal(store.getJob("om_request")?.readyAt, now + 10000);
+  const deferred = events.filter(([event]) => event === "agent_dispatch_deferred");
+  assert.equal(deferred.length, 1);
+  assert.match(String(deferred[0]![1]?.error), /socket hang up/);
+  // Hot-loop prevention: ticks before the backoff deadline must not re-attempt.
+  now += 9999;
+  await worker.dispatchTick();
+  await worker.dispatchTick();
+  assert.equal(anchor.mock.callCount(), 1);
+  // After the deadline the attempt resumes, with growing backoff.
+  now += 1;
+  await worker.dispatchTick();
+  assert.equal(anchor.mock.callCount(), 2);
+  assert.equal(store.getJob("om_request")?.readyAt, now + 30000);
+  // Exhaustion ends in a recoverable failure instead of a silent infinite loop.
+  for (const delay of [30000, 120000, 600000]) {
+    now += delay;
+    await worker.dispatchTick();
+  }
+  assert.equal(anchor.mock.callCount(), 5);
+  assert.equal(store.getJob("om_request")?.state, "failed");
+  assert.equal(store.getJob("om_request")?.error, "retry_exhausted_transient");
+  assert.deepEqual(agents.sent, []);
 });

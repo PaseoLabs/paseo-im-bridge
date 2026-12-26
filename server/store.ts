@@ -75,7 +75,7 @@ const recoveryCommand = `CASE WHEN i.state='failed' AND i.sender_type='user' AND
     AND (o.id LIKE 'result:%' OR o.state IN ('unknown','sending')))
   THEN CASE
     WHEN i.retry_count>0 AND i.error IN ('retry_exhausted_quota','retry_exhausted_network',
-      'retry_exhausted_rate_limited','retry_exhausted_busy') THEN 'retry-dispatch'
+      'retry_exhausted_rate_limited','retry_exhausted_busy','retry_exhausted_transient') THEN 'retry-dispatch'
     WHEN i.error='workspace_create_failed' AND i.agent_id IS NULL
       AND NOT EXISTS (SELECT 1 FROM conversations c WHERE c.route_id=i.route_id AND c.key=i.conversation AND c.agent_id IS NOT NULL)
       AND EXISTS (SELECT 1 FROM tasks t WHERE t.route_id=i.route_id AND t.root=i.conversation

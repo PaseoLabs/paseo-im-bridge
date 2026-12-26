@@ -978,6 +978,8 @@ export class Worker {
         this.store.notify(job, "media_failed", reason);
       } else {
         const reason = preflightInterruption(error);
+        const detail =
+          error instanceof Error ? error.message.replace(/\s+/g, " ").slice(0, 200) : "";
         if (reason) this.store.deferDispatch(job, reason);
         else if (
           job.autoRouteKey &&
@@ -992,15 +994,16 @@ export class Worker {
             "assistant_unavailable",
             "暂时无法核对主助手、记忆目录或工作区，未提交本次请求。请检查 Paseo 后重试。",
           );
-        } else if (task)
-          this.store.setJob(
-            job.messageId,
-            "queued",
-            known ?? null,
-            null,
-            "paseo_dispatch_deferred",
-          );
-        this.log("agent_dispatch_deferred", { messageId: job.messageId });
+        } else if (!(error instanceof TurnAccessChanged)) {
+          // Unclassified pre-submit failures are almost always transient infrastructure:
+          // provider probes, workspace creation, connection resets. Retry with a bounded
+          // backoff instead of re-attempting every tick with the error invisible.
+          this.store.deferDispatch(job, "transient");
+        }
+        this.log("agent_dispatch_deferred", {
+          messageId: job.messageId,
+          ...(detail ? { error: detail } : {}),
+        });
       }
     } finally {
       if (extraLock) this.working.delete(extraLock);
