@@ -4,7 +4,7 @@
 
 在飞书里私聊 [Paseo](https://paseo.sh) 的 Agent，或把机器人拉进群，@ 它提问。答复会回到原对话。
 
-源码预览版支持每台主机连接一个专用飞书机器人。普通收发无需安装 Skill、单独配置 MCP 或提供公网地址。插件设置页跟随 Paseo 客户端语言显示中文或英文，终端向导按系统语言显示中文或英文，机器人状态消息使用中文。
+0.1.0 版支持每台主机连接一个专用飞书机器人。普通收发无需安装 Skill、单独配置 MCP 或提供公网地址。插件设置页跟随 Paseo 客户端语言显示中文或英文，终端向导按系统语言显示中文或英文，机器人状态消息使用中文。
 
 ## 首次连接
 
@@ -14,14 +14,14 @@
 2. 在运行 Paseo 的主机上执行以下命令。请保留该目录。
 
 ```sh
-git clone --branch release/0.1.0-rc.1 https://github.com/PaseoLabs/paseo-im-bridge.git
+git clone https://github.com/PaseoLabs/paseo-im-bridge.git
 cd paseo-im-bridge
 npm ci --ignore-scripts
 paseo plugin install "$PWD"
 ```
 
-3. 在 Paseo 打开「插件 → Paseo IM Bridge → 设置」，点击「连接飞书」。共享设备或不可信的连接请改用[主机终端向导](./docs/feishu.zh-CN.md#终端向导)。
-4. 在[飞书开放平台](https://open.feishu.cn/app)创建专用企业自建应用，启用机器人，先仅对自己开放，申请[所需权限](./docs/feishu.zh-CN.md#第一次使用)。在向导中输入 App ID 和 App Secret。不要复用已接入其他服务的机器人。
+3. 在 Paseo 打开「插件 → Paseo IM Bridge → 设置」，确认信任该插件后点击「连接飞书」。共享设备或不可信的连接请改用[主机终端向导](./docs/feishu.zh-CN.md#终端向导)。
+4. 在[飞书开放平台](https://open.feishu.cn/app)创建专用企业自建应用，启用机器人，先仅对自己开放，申请[所需权限](./docs/feishu.zh-CN.md#第一次使用)。在向导中输入 App ID 和 App Secret，点击「建立长连接」。不要复用已接入其他服务的机器人。
 5. 保持设置页打开，或点击「稍后继续」并在 30 分钟内回到当前客户端。重启客户端或主机会丢失草稿。在飞书后台启用长连接，订阅 `im.message.receive_v1` 并发布应用。等审批通过后再生成验证码。5 分钟内**私聊**机器人发送验证码。仅使用群聊也要验证一次。机器人不会回复验证码。
 6. 选择专用私聊会话、共享工作区，或同时启用两者。核对权限，确认验证码由自己发送后保存。看到「已连接」后，请发一条新消息验证答复。
 
@@ -33,11 +33,19 @@ paseo plugin install "$PWD"
 
 默认只有你可以提问，**答复全群可见**。每个话题使用独立的 Codex 只读会话，共用该工作区。更换工作区、接入策略或重新启用群聊后，已有群需要重新确认。你可以在设置页停用或恢复单个群。[手工群配置](./docs/feishu.zh-CN.md#群聊自动接入)优先。
 
+## 使用哪个模型？
+
+私聊沿用所选会话的模型和推理级别。要更换模型或调整推理级别，请在 Paseo 中打开该会话修改。
+
+通过向导接入的群聊每个新话题使用 Codex。插件不指定模型或推理级别。Paseo 优先使用该工作区的 Codex 模型列表中标记为默认的模型，未标记时选择第一项。同一话题的后续消息沿用原会话。
+
+## 编辑连接
+
 向导创建的简单配置可在页面编辑。旧版目录和高级配置仍由主机文件管理。更换私聊会话前请等任务结束，新会话会获得独立的对话绑定。首次编辑会将原配置备份到 `config.json.before-edit`。
 
 ## 升级与卸载
 
-目录安装请先等待任务和投递完成。执行 `paseo plugin disable im-bridge`，停用后备份整个配置与状态目录。在原仓库的跟踪分支执行 `git pull --ff-only`、`npm ci --ignore-scripts`，再执行 `paseo plugin enable im-bridge`。恢复使用前检查连接。如有问题，请参考[回退说明](./SECURITY.md#disconnect-or-roll-back)。
+目录安装请先等待任务和投递完成。执行 `paseo plugin disable im-bridge`，停用后备份整个配置与状态目录。确认源码目录没有未提交的修改，依次执行 `git fetch origin`、`git switch main` 和 `git merge --ff-only origin/main`。这也适用于从 Beta 或 RC 分支切换到主分支。核对变更后执行 `npm ci --ignore-scripts`，再执行 `paseo plugin enable im-bridge`。恢复使用前检查连接。如有问题，请参考[回退说明](./SECURITY.md#disconnect-or-roll-back)。
 
 卸载时先停用插件，再执行 `paseo plugin remove im-bridge` 并在飞书撤销机器人权限。源码目录和主机上的外部数据仍会保留。妥善保护 `~/.config/paseo-im-bridge/` 或旧版 `~/.config/paseo-feishu-bridge/`。删除数据库会同时清除消息历史和去重记录。
 

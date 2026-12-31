@@ -1,6 +1,6 @@
 # Feishu roadmap
 
-The first preview supports a trusted Feishu account, a dedicated private session and optional read-only group topics in an existing workspace. Verify first mentions, group approval, blocking and separate topics across restarts. Verify the first reply, a follow-up, a denied sender, a restart and a rollback. Project worktrees, proactive posts, workspace routing, approvals in chat and memory remain opt-in experiments. Use the remaining checks below before promoting them.
+Version 0.1.0 supports a trusted Feishu account, a dedicated private session and optional read-only group topics in an existing workspace. Verify first mentions, group approval, blocking and separate topics across restarts. Verify the first reply, a follow-up, a denied sender, a restart and a rollback. Project worktrees, proactive posts, workspace routing, approvals in chat and memory remain opt-in experiments. Use the remaining checks below before promoting them.
 
 ## Adding another channel
 

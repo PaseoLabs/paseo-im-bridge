@@ -63,7 +63,7 @@ paseo plugin reload im-bridge
 
 已按首页安装的用户可以跳过重复安装。在仓库目录执行 `npm run build` 即可使用下文的本机诊断命令。
 
-当前为源码预览版，使用默认插件 ID `im-bridge`。插件在主机上使用运行 Paseo 的账户权限，请先检查源码和依赖。使用 Paseo 0.22.4 或更高版本、Node.js 22.13 或更高版本。先检出仓库并安装依赖，执行插件安装命令前完成飞书和路由配置。保留该目录，Paseo 按路径加载源码。构建产物供本机 CLI 使用。
+从源码安装，使用默认插件 ID `im-bridge`。插件在主机上使用运行 Paseo 的账户权限，请先检查源码和依赖。使用 Paseo 0.22.4 或更高版本、Node.js 22.13 或更高版本。先检出仓库并安装依赖，执行插件安装命令前完成飞书和路由配置。保留该目录，Paseo 按路径加载源码。构建产物供本机 CLI 使用。
 
 ```sh
 git clone https://github.com/PaseoLabs/paseo-im-bridge.git

@@ -1,17 +1,18 @@
 # Changes
 
-## 0.1.0-rc.1
+## 0.1.0
 
-First source preview candidate. Install from a reviewed checkout using the [guide](README.md). There is no npm release.
+Connect one dedicated Feishu bot to a Paseo host. Install from [source](README.md#install). No separate skill, MCP server or public webhook is required.
 
-- Verify one Feishu account by private message. Connect a dedicated Paseo session, share an existing workspace with groups, or use both.
-- Invite the bot and mention it in a new message. By default, only the owner can ask and each new group requires approval. Group topics use separate read-only Codex sessions.
-- Review access, edit wizard connections and check delivery issues in Paseo. Settings follow the app language. The terminal wizard supports English and Chinese.
+- Verify your Feishu account by private message. Choose a private session, a shared workspace for groups, or both.
+- Invite the bot to a group and mention it in a new message. By default, only the owner can ask and each new group requires approval. Ask again after approval. Each topic gets its own read-only Codex session.
+- Review access and delivery issues in Paseo. The connection page groups the private session and its task counts together and shows each group’s approval status.
+- Settings follow the app language. The terminal wizard supports English and Chinese. Bot status messages are in Chinese.
 
-### Upgrading from beta.2
+### Upgrading from beta.2 or RC1
 
-No configuration or database migration is required. The language switch has moved out of the plugin. Change the app language in Paseo. Existing file-managed routes retain their permissions. Follow the [upgrade](README.md#upgrade-or-uninstall) and [rollback](SECURITY.md#disconnect-or-roll-back) steps before changing revisions.
+No database or configuration migration is required. Existing file-managed routes retain their permissions. Follow the [upgrade](README.md#upgrade-or-uninstall) and [rollback](SECURITY.md#disconnect-or-roll-back) instructions before switching branches.
 
-### Preview limits
+### Scope
 
-One dedicated Feishu app per host. Setup drafts expire and do not survive a client or host restart. Bot status messages are in Chinese. Advanced manual routing and Lark are outside the first preview's acceptance scope.
+A setup draft expires after 30 minutes of waiting for approval and does not survive a client or host restart. Advanced manual routing and Lark are outside the tested scope of this release.
