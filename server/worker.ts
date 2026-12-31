@@ -18,8 +18,8 @@ import {
   proposal,
 } from "./assistant.js";
 import { Store, type Delivery, type Job } from "./store.js";
-import { interruption, interruptionLabels, preflightInterruption } from "./recovery.js";
-import { publicProgressPrefix } from "./progress.js";
+import { interruption, interruptionLabel, preflightInterruption } from "./recovery.js";
+import { publicProgressPrefix, disconnectedLabel, permissionLabel } from "./progress.js";
 import { allowsFeedback } from "./feedback.js";
 import {
   automaticRouting,
@@ -426,7 +426,9 @@ export class Worker {
           this.store.notify(
             job,
             "stopped",
-            "本话题 Agent 已读取停止指令并结束本轮。已发送的飞书消息不会撤回。",
+            this.config.englishStatus
+              ? "The agent ended this turn. Messages already sent to Feishu remain visible."
+              : "本话题 Agent 已读取停止指令并结束本轮。已发送的飞书消息不会撤回。",
           );
           this.store.setJob(job.messageId, "completed", job.agentId, job.anchor);
           return;
@@ -474,7 +476,12 @@ export class Worker {
         this.store.setJob(job.messageId, "permission", job.agentId, job.anchor);
         if (this.agents.approvals?.card(job.messageId)) {
           const card = this.store.delivery("progress:live:" + job.messageId);
-          if (!card) this.store.notify(job, "progress:live", "**需要你确认一次操作**");
+          if (!card)
+            this.store.notify(
+              job,
+              "progress:live",
+              this.config.englishStatus ? "**Approval required**" : "**需要你确认一次操作**",
+            );
           if (
             !card ||
             (["queued", "sending", "sent"].includes(card.state) &&
@@ -487,8 +494,12 @@ export class Worker {
           job,
           "permission",
           route.chatType === "p2p"
-            ? "需要你在 Paseo 中批准工具请求，处理后会继续。"
-            : `任务正在等待权限确认，请在 Paseo 中处理。Agent: ${job.agentId}。飞书回复不会自动批准工具权限。`,
+            ? this.config.englishStatus
+              ? "Approve the tool request in Paseo to continue."
+              : "需要你在 Paseo 中批准工具请求，处理后会继续。"
+            : this.config.englishStatus
+              ? `Review the permission request in Paseo for agent ${job.agentId}. A Feishu reply cannot grant permission.`
+              : `任务正在等待权限确认，请在 Paseo 中处理。Agent: ${job.agentId}。飞书回复不会自动批准工具权限。`,
         );
       } else if (result.state === "unknown" || result.state === "failed") {
         this.store.setJob(job.messageId, result.state, job.agentId, job.anchor, result.code);
@@ -497,13 +508,18 @@ export class Worker {
           this.store.notify(
             job,
             result.state,
-            interruptionLabels[reason] + "，本轮已提交，未自动重放。请在 Paseo 核对执行情况。",
+            interruptionLabel(reason, this.config.englishStatus) +
+              (this.config.englishStatus
+                ? ". Request submitted once. Check the outcome in Paseo."
+                : "，本轮已提交，未自动重放。请在 Paseo 核对执行情况。"),
           );
         else if (!review)
           this.store.notify(
             job,
             result.state,
-            `任务结果未能安全确认，请在 Paseo 核对。Agent: ${job.agentId}；状态：${result.code}。未重放请求或转发不确定的会话内容。`,
+            this.config.englishStatus
+              ? `Check agent ${job.agentId} in Paseo (status: ${result.code}). The result could not be verified. No replay or forwarding occurred.`
+              : `任务结果未能安全确认，请在 Paseo 核对。Agent: ${job.agentId}；状态：${result.code}。未重放请求或转发不确定的会话内容。`,
           );
       } else if (job.state === "permission")
         this.store.setJob(job.messageId, "running", job.agentId, job.anchor);
@@ -550,7 +566,9 @@ export class Worker {
           memory.kind === "write" || memory.kind === "help" ? [] : await this.catalog(route);
         text = updateMemory(assistantHome(this.config, route), rows, memory);
       } catch {
-        text = "暂时无法安全访问记忆，请检查工作区连接和记忆目录权限。";
+        text = this.config.englishStatus
+          ? "Memory unavailable. Check workspace connectivity and folder permissions."
+          : "暂时无法安全访问记忆，请检查工作区连接和记忆目录权限。";
       }
       this.store.workspaceAnswer(job, "memory", routingPolicy(route), text);
       return;
@@ -817,7 +835,9 @@ export class Worker {
           this.store.notify(
             job,
             "deferred_permission",
-            "请先在 Paseo 中确认权限，之后会继续处理。",
+            this.config.englishStatus
+              ? "Review the permission request in Paseo to continue."
+              : "请先在 Paseo 中确认权限，之后会继续处理。",
           );
         return;
       }
@@ -980,14 +1000,24 @@ export class Worker {
         this.fail(job, error.safeCode);
         const reason =
           error.safeCode === "upload_unavailable"
-            ? "附件未能上传到 Paseo，请检查主机连接后重试。"
+            ? this.config.englishStatus
+              ? "Attachment upload failed. Check your Paseo host connection and try again."
+              : "附件未能上传到 Paseo，请检查主机连接后重试。"
             : error.safeCode === "file_rejected"
-              ? "无法读取该文件，请使用 PDF、XLSX、DOCX、Markdown、文本、日志、CSV、JSON 或 YAML。"
+              ? this.config.englishStatus
+                ? "Unsupported file. Send PDF, XLSX, DOCX, Markdown, plain text, logs, CSV, JSON or YAML."
+                : "无法读取该文件，请使用 PDF、XLSX、DOCX、Markdown、文本、日志、CSV、JSON 或 YAML。"
               : error.safeCode === "media_limit_exceeded"
-                ? "这条图文超过处理上限，请缩小图片或分条转发。"
+                ? this.config.englishStatus
+                  ? "Message too large. Reduce image size or forward messages separately."
+                  : "这条图文超过处理上限，请缩小图片或分条转发。"
                 : error.safeCode === "media_type_unsupported"
-                  ? "暂不支持这个图片格式，请转为 PNG 或 JPEG 后发送。"
-                  : "飞书未能提供这条消息的图文，未发送到 Paseo。请确认消息仍可见，或重新发送原图。";
+                  ? this.config.englishStatus
+                    ? "Unsupported image format. Send a PNG or JPEG."
+                    : "暂不支持这个图片格式，请转为 PNG 或 JPEG 后发送。"
+                  : this.config.englishStatus
+                    ? "Feishu could not provide the content. Nothing was sent to Paseo. Check the message or resend the original image."
+                    : "飞书未能提供这条消息的图文，未发送到 Paseo。请确认消息仍可见，或重新发送原图。";
         this.store.notify(job, "media_failed", reason);
       } else {
         const reason = preflightInterruption(error);
@@ -1005,7 +1035,9 @@ export class Worker {
           this.store.notify(
             job,
             "assistant_unavailable",
-            "暂时无法核对主助手、记忆目录或工作区，未提交本次请求。请检查 Paseo 后重试。",
+            this.config.englishStatus
+              ? "Could not verify the assistant, memory folder or workspace. Request not submitted. Check Paseo before retrying."
+              : "暂时无法核对主助手、记忆目录或工作区，未提交本次请求。请检查 Paseo 后重试。",
           );
         } else if (!(error instanceof TurnAccessChanged)) {
           // Unclassified pre-submit failures are almost always transient infrastructure:
@@ -1111,13 +1143,19 @@ export class Worker {
               return;
             }
             // A restart may have disabled public progress after the card was queued.
-            if (!connected) delivery.text = "**与 Paseo 的连接中断，等待恢复**";
+            if (!connected)
+              delivery.text = "**" + disconnectedLabel(this.config.englishStatus) + "**";
             else if (job.state === "permission") {
-              delivery.text = "**等待在 Paseo 中确认权限**";
+              delivery.text = "**" + permissionLabel(this.config.englishStatus) + "**";
               const approval = this.agents.approvals?.card(job.messageId);
               if (approval) delivery.approval = approval;
-            } else if (delivery.text.includes("与 Paseo 的连接中断，等待恢复"))
-              delivery.text = "**等待更新任务状态**";
+            } else if (
+              delivery.text.includes(disconnectedLabel(false)) ||
+              delivery.text.includes(disconnectedLabel(true))
+            )
+              delivery.text = this.config.englishStatus
+                ? "**Waiting for a task update**"
+                : "**等待更新任务状态**";
             else if (this.config.hideProgressDetails || route.tasks?.progress === false)
               delivery.text = delivery.text.split("\n", 1)[0]!;
           }
@@ -1350,7 +1388,9 @@ export class Worker {
       this.store.notify(
         job,
         "task_unavailable",
-        "任务无法继续（" + code + "）。请在 Bridge 控制台核对项目和工作区。",
+        this.config.englishStatus
+          ? `Task blocked (${code}). Check the project and workspace in IM Bridge.`
+          : "任务无法继续（" + code + "）。请在 Bridge 控制台核对项目和工作区。",
       );
       return;
     }
@@ -1358,7 +1398,9 @@ export class Worker {
     this.store.notify(
       { ...job, agentId },
       "destination_unavailable",
-      `原接收 Agent 不可用或不再获授权（${agentId ?? "未绑定"}）。未转交默认 Agent，也未创建替代会话。请在 Paseo 核对。`,
+      this.config.englishStatus
+        ? `Agent unavailable or access revoked (${agentId ?? "unbound"}). No fallback or replacement session was used. Check Paseo.`
+        : `原接收 Agent 不可用或不再获授权（${agentId ?? "未绑定"}）。未转交默认 Agent，也未创建替代会话。请在 Paseo 核对。`,
     );
   }
   private fail(job: Job, code: string): void {

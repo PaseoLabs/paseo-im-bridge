@@ -2,13 +2,13 @@
 
 Message a dedicated Paseo session in Feishu or mention the bot in a group. Each group topic gets a separate read-only Codex session in the workspace you select. By default, only you can ask. Everyone in the group sees the answers.
 
-The plugin runs on the Paseo host and receives events over a long connection. Replies return to the original chat. Progress cards hide steps and tool activity by default. Settings follow the Paseo app language. Bot status messages use Chinese.
+The plugin runs on the Paseo host and receives events over a long connection. Replies return to the original chat. Progress cards hide steps and tool activity by default. Settings follow the Paseo app language. For new connections, task status messages use the language of the setup wizard. Existing bots keep Chinese.
 
 ## Setup
 
-Use Paseo 0.22.4 or later, Node.js 22.13 or later and the default plugin ID `im-bridge`. Open the plugin settings and choose **Connect Feishu**. Follow the [setup guide](./README.md#install) to grant permissions and verify your account. Select a private session, a group workspace or both. Ordinary replies require no separate skill.
+Use Paseo 0.22.4 or later, Node.js 22.13 or later and the default plugin ID `im-bridge`. Open the plugin settings and choose **Connect Feishu**. Follow the [setup guide](https://github.com/PaseoLabs/paseo-im-bridge/blob/main/README.md#install) to grant permissions and verify your account. Select a private session, a group workspace or both. Ordinary replies require no separate skill.
 
-For Lark, custom hosts or advanced routing, see the [manual guide](./docs/feishu.md#2-configure-the-host-manually). The optional GitHub title lookup uses the host's `gh` account. Sending task files requires Python 3.8 or later at `/usr/bin/python3`.
+For Lark, custom hosts or advanced routing, see the [manual guide](https://github.com/PaseoLabs/paseo-im-bridge/blob/main/docs/feishu.md#2-configure-the-host-manually). The optional GitHub title lookup uses the host's `gh` account. Sending task files requires Python 3.8 or later at `/usr/bin/python3`.
 
 ## Access and storage
 

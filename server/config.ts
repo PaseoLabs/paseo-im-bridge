@@ -385,6 +385,7 @@ export type Route = StaticConfig["routes"][number] & { automaticWorkspaceId?: st
 export type Config = Omit<StaticConfig, "routes"> & {
   routes: Route[];
   hideProgressDetails?: boolean;
+  englishStatus?: boolean;
 };
 export interface Secrets {
   appSecret: string;

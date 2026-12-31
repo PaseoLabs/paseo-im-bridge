@@ -166,6 +166,7 @@ export function ConnectionEditor({ theme, host, info, english, confirm, done }: 
   const [options, setOptions] = useState<Options>();
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  const [pollFailures, setPollFailures] = useState(0);
   const [review, setReview] = useState(false);
   const [dm, setDm] = useState(draft?.dm ?? !!info.agent);
   const [groups, setGroups] = useState(draft?.groups ?? !!info.workspace);
@@ -188,6 +189,14 @@ export function ConnectionEditor({ theme, host, info, english, confirm, done }: 
       drafts.set(host.id, { appId, session: stage.session, dm, groups, ...target });
   }, [stage, host.id, dm, groups, target, appId]);
   const errors: Record<string, string> = {
+    rpc:
+      pollFailures > 0 && pollFailures < 3
+        ? t("主机连接中断，正在自动重试…", "Host connection lost. Retrying…")
+        : t("主机连接中断，请重新检查。", "Check the connection to your host."),
+    start_rpc: t(
+      "连接结果未收到，请检查主机连接并重新输入密钥。如果另一个窗口正在验证，请回到该窗口。",
+      "No response from the host. Check the connection and re-enter the secret. If verification is active in another window, continue there.",
+    ),
     credentials: t("请检查 App ID 和 App Secret。", "Check the App ID and App Secret."),
     expired: t("本次设置已过期，请重新连接。", "Setup expired. Reconnect to continue."),
     in_use: t(
@@ -210,9 +219,8 @@ export function ConnectionEditor({ theme, host, info, english, confirm, done }: 
       "Save failed. Check the host connection and file permissions, then refresh.",
     ),
   };
-  async function send(cmd: Parameters<typeof call>[0], beforeReview = false) {
+  async function send(cmd: Parameters<typeof call>[0], beforeReview = false, poll = false) {
     const id = ++request.current;
-    const poll = cmd.action === "check";
     if (!poll) {
       setBusy(true);
       setError("");
@@ -224,6 +232,7 @@ export function ConnectionEditor({ theme, host, info, english, confirm, done }: 
           void invoke.current({ action: "cancel", session: result.session }).catch(() => {});
         return;
       }
+      setPollFailures(0);
       if (result.state === "error") {
         setError(result.reason);
         if (result.reason === "target") {
@@ -235,6 +244,7 @@ export function ConnectionEditor({ theme, host, info, english, confirm, done }: 
           setReview(false);
           setDiscard(false);
           setOptions(undefined);
+          setExpired(false);
           setStage(undefined);
           session.current = null;
         }
@@ -256,7 +266,10 @@ export function ConnectionEditor({ theme, host, info, english, confirm, done }: 
         setError("");
       }
     } catch {
-      if (id === request.current) setError("rpc");
+      if (id === request.current) {
+        if (cmd.action === "check") setPollFailures((n) => n + 1);
+        setError(cmd.action === "start" ? "start_rpc" : "rpc");
+      }
     } finally {
       if (alive.current && id === request.current && !poll) setBusy(false);
     }
@@ -268,13 +281,13 @@ export function ConnectionEditor({ theme, host, info, english, confirm, done }: 
     if (choose) void sendCurrent.current({ action: "options" });
   }, [choose]);
   useEffect(() => {
-    if (!stage || choose || busy) return;
+    if (!stage || choose || busy || pollFailures >= 3) return;
     const timer = setTimeout(
-      () => void sendCurrent.current({ action: "check", session: stage.session }),
-      1800,
+      () => void sendCurrent.current({ action: "check", session: stage.session }, false, true),
+      1800 * 2 ** pollFailures,
     );
     return () => clearTimeout(timer);
-  }, [stage, choose, busy, error]);
+  }, [stage, choose, busy, error, pollFailures]);
   function button(label: string, press: () => void, disabled = false, primary = false) {
     const off = busy || disabled;
     return (
@@ -533,6 +546,7 @@ export function ConnectionEditor({ theme, host, info, english, confirm, done }: 
                 () =>
                   void send({
                     action: "save",
+                    language: fresh ? (english ? "en" : "zh") : undefined,
                     revision: info.revision ?? null,
                     session: session.current,
                     target: {
@@ -567,7 +581,9 @@ export function ConnectionEditor({ theme, host, info, english, confirm, done }: 
       {error === "rpc" &&
         stage &&
         !choose &&
-        button(t("重试", "Retry"), () => void send({ action: "check", session: stage.session }))}
+        button(t("重试", "Retry"), () => {
+          void send({ action: "check", session: stage.session });
+        })}
       {stage && fresh ? (
         <>
           {discard ? (

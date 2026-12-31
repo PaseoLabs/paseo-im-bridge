@@ -24,6 +24,10 @@ test("progress projects only current same-workspace agent tickets and ignores pa
     line("ticker.set", { text: "private" }) +
     line("ticket.add", { ws: "elsewhere", id: "T3", title: "private" });
   assert.equal(read(current + '{"type":'), "✅ 分析\n🔵 验证 · 60%\n已完成 1/2 步");
+  assert.equal(
+    summarizeProgress(current, "workspace", "agent", at, true),
+    "✅ 分析\n🔵 验证 · 60%\nCompleted 1/2 steps",
+  );
   assert.equal(read(current + line("run.start", { by: "another" })), undefined);
   assert.equal(summarizeProgress(current, "workspace", "agent", at + 1), undefined);
   assert.equal(
@@ -64,6 +68,10 @@ test("only recent same-turn actions are grouped, without arguments, paths, outpu
     tool(11, "spawn_agent", "11", "foreign"),
   ];
   assert.equal(toolActivity(entries, "own", 1), "修改文件\n查资料\n运行命令 ×2\n搜索");
+  assert.equal(
+    toolActivity(entries, "own", 1, true),
+    "Editing files\nLooking up references\nRunning commands ×2\nSearching",
+  );
   assert.equal(toolActivity(entries, "own", 7), "搜索");
   assert.equal(toolActivity(entries, "own", 9), null);
   assert.equal(toolActivity([tool(2, "private_unrecognized")], "own", 1), "使用工具");

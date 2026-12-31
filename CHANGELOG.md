@@ -1,5 +1,11 @@
 # Changes
 
+## 0.1.1
+
+- Install and update from the Paseo registry. The listing includes an IM Bridge icon, English and Simplified Chinese overviews, and screenshots for both languages.
+- During verification the wizard retries interrupted status checks twice, then offers a manual retry. It keeps the active setup session without resending credentials.
+- New connections use the setup wizard’s language for task progress, retry notices and permission reminders. Existing installations keep Chinese by default. To switch languages, see [task status language](docs/feishu.md#task-status-language). No configuration or database migration is required.
+
 ## 0.1.0
 
 Connect a dedicated Feishu bot to Paseo. Each configuration supports one Feishu app and multiple groups. Install from [source](README.md#install). No separate skill, MCP server or public webhook is required.

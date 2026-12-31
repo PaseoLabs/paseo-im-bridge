@@ -1648,11 +1648,12 @@ test("a permission request alerts immediately without a competing progress card"
   });
   const notices: string[] = [];
   const worker = new Worker(
-    cfg,
+    { ...cfg, englishStatus: true },
     store,
     agents,
     {
       async send(_, d) {
+        assert.equal(d.text, "Approve the tool request in Paseo to continue.");
         notices.push(d.id);
         return "om_notice";
       },
@@ -1660,7 +1661,7 @@ test("a permission request alerts immediately without a competing progress card"
     () => {},
   );
   const live = new TaskFeedback(
-    cfg,
+    { ...cfg, englishStatus: true },
     store,
     {
       async react() {

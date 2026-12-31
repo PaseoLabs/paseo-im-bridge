@@ -1,6 +1,7 @@
+import { elapsedLabel, disconnectedLabel, permissionLabel } from "./progress.js";
 import { permitted } from "./workspaces.js";
 import { allowedTaskSender, type Config, type Route } from "./config.js";
-import { interruption, interruptionLabels } from "./recovery.js";
+import { interruption, interruptionLabel } from "./recovery.js";
 import { stopCommand } from "./inbound.js";
 import type { Feishu } from "./feishu.js";
 import type { Store } from "./store.js";
@@ -33,12 +34,12 @@ function renderProgress(
   ms: number,
   activity: string | null,
   details?: string,
+  english = false,
 ): string {
   const seconds = Math.max(3, Math.floor(ms / 5000) * 5);
-  const time =
-    seconds < 60 ? seconds + " 秒" : Math.floor(seconds / 60) + " 分 " + (seconds % 60) + " 秒";
+  const time = elapsedLabel(seconds, english);
   const { active } = status;
-  const label = active && (activity || details) ? "正在处理" : status.label;
+  const label = active && (activity || details) ? (english ? "Working" : "正在处理") : status.label;
   const heading =
     ms >= 3000 ? "**" + label + "** · " + time : "**" + label + (active ? "…" : "") + "**";
   if (details) return heading + "\n" + details;
@@ -46,60 +47,102 @@ function renderProgress(
   return heading + "\n• " + activity.replaceAll("\n", "\n• ") + (active ? "…" : "");
 }
 
-function status(store: Store, item: Item, connected: boolean): Status {
+function status(store: Store, item: Item, connected: boolean, english = false): Status {
   if (["queued", "dispatching", "running", "permission"].includes(item.state) && !connected)
-    return { label: "与 Paseo 的连接中断，等待恢复" };
+    return {
+      label: disconnectedLabel(english),
+    };
   if (item.state === "running") {
-    if (item.issue === "queued") return { label: "等待处理" };
+    if (item.issue === "queued") return { label: english ? "Queued" : "等待处理" };
     if (item.issue === "unavailable" && Date.now() - (item.issueAt ?? 0) >= 30000)
-      return { label: "暂时无法获取任务状态，请在 Paseo 核对" };
+      return {
+        label: english
+          ? "Task status unavailable. Check Paseo"
+          : "暂时无法获取任务状态，请在 Paseo 核对",
+      };
     if (Date.now() - item.activeAt >= 20 * 60_000)
-      return { label: "20 分钟未观察到新进展，请在 Paseo 检查。任务未被自动终止" };
+      return {
+        label: english
+          ? "No updates for 20 minutes. Check Paseo. The task has not been stopped"
+          : "20 分钟未观察到新进展，请在 Paseo 检查。任务未被自动终止",
+      };
   }
   const reason = interruption(item.error);
   if (reason && item.state === "queued" && item.nextAttempt && item.error?.startsWith("waiting_")) {
-    const time = new Date(item.nextAttempt).toLocaleTimeString("zh-CN", { hour12: false });
-    return { label: interruptionLabels[reason] + "，尚未提交，预计 " + time + " 自动重试" };
+    const time = new Date(item.nextAttempt).toLocaleTimeString(english ? "en-GB" : "zh-CN", {
+      hour12: false,
+    });
+    return {
+      label:
+        interruptionLabel(reason, english) +
+        (english
+          ? ". Not submitted. Retrying at " + time
+          : "，尚未提交，预计 " + time + " 自动重试"),
+    };
   }
   if (reason && item.state === "failed")
     return {
       label:
-        interruptionLabels[reason] +
+        interruptionLabel(reason, english) +
         (item.error?.startsWith("retry_exhausted_")
-          ? "，重试已停止，任务未提交"
-          : "，请在 Paseo 中检查"),
+          ? english
+            ? ". Retries stopped. Task not submitted"
+            : "，重试已停止，任务未提交"
+          : english
+            ? ". Check Paseo"
+            : "，请在 Paseo 中检查"),
       terminal: "ERROR",
     };
   switch (item.state) {
     case "queued":
-      return { label: "等待处理" };
+      return { label: english ? "Queued" : "等待处理" };
     case "dispatching":
     case "running":
-      return { label: "正在思考", active: true };
+      return { label: english ? "Thinking" : "正在思考", active: true };
     case "permission":
-      return { label: "等待在 Paseo 中确认权限" };
+      return { label: permissionLabel(english) };
     case "waiting_project":
-      return { label: "等待选择项目", terminal: "clear" };
+      return {
+        label: english ? "Waiting for project selection" : "等待选择项目",
+        terminal: "clear",
+      };
     case "routed":
     case "superseded":
-      return { label: "已收到后续指令", terminal: "clear" };
+      return { label: english ? "Follow-up received" : "已收到后续指令", terminal: "clear" };
     case "failed":
-      return { label: "处理失败，请在 Paseo 中核对", terminal: "ERROR" };
+      return {
+        label: english ? "Task failed. Check Paseo" : "处理失败，请在 Paseo 中核对",
+        terminal: "ERROR",
+      };
     case "unknown":
     case "abandoned":
-      return { label: "执行状态待核对，请勿重复提交", terminal: "ERROR" };
+      return {
+        label: english
+          ? "Task status uncertain. Check Paseo before resubmitting"
+          : "执行状态待核对，请勿重复提交",
+        terminal: "ERROR",
+      };
     case "completed":
       switch (store.resultState(item.id)) {
         case "pending":
-          return { label: "处理结束，等待飞书确认投递" };
+          return {
+            label: english
+              ? "Task complete. Waiting for Feishu delivery confirmation"
+              : "处理结束，等待飞书确认投递",
+          };
         case "sent":
-          return { label: "耗时", terminal: "DONE" };
+          return { label: english ? "Elapsed time" : "耗时", terminal: "DONE" };
         case "stopped":
-          return { label: "停止请求已处理", terminal: "DONE" };
+          return { label: english ? "Stop request processed" : "停止请求已处理", terminal: "DONE" };
         case "obsolete":
-          return { label: "已收到后续指令", terminal: "clear" };
+          return { label: english ? "Follow-up received" : "已收到后续指令", terminal: "clear" };
         case "uncertain":
-          return { label: "答复投递待核对，请勿重复提交", terminal: "ERROR" };
+          return {
+            label: english
+              ? "Delivery uncertain. Check before resubmitting"
+              : "答复投递待核对，请勿重复提交",
+            terminal: "ERROR",
+          };
       }
   }
 }
@@ -151,7 +194,7 @@ export class TaskFeedback {
       const job = this.store.getJob(id);
       if (job && this.store.cardOptions(job) && this.store.resultState(id) !== "uncertain") return;
     }
-    const state = status(this.store, item, this.connected());
+    const state = status(this.store, item, this.connected(), this.config.englishStatus);
     const { label, terminal } = state;
     const direct = target.chatType === "p2p";
     const elapsed = Math.max(0, Date.now() - item.created);
@@ -230,6 +273,7 @@ export class TaskFeedback {
         duration,
         observing && !this.config.hideProgressDetails ? item.activity : null,
         this.config.hideProgressDetails ? undefined : details?.text,
+        this.config.englishStatus,
       );
       const approval =
         item.state === "permission" && this.connected() ? this.approvals?.card(id) : undefined;

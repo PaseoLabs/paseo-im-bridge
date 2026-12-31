@@ -1,3 +1,4 @@
+import { elapsedLabel } from "./progress.js";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { Readable } from "node:stream";
 import { basename } from "node:path";
@@ -16,15 +17,17 @@ import type { PrivateMedia } from "./worker.js";
 const axios: typeof import("axios").default = localRequire("axios").default;
 const lark: typeof Lark = localRequire("@larksuiteoapi/node-sdk");
 
-function historyPanel({ elapsedMs, details }: NonNullable<Delivery["progressSummary"]>) {
+function historyPanel(
+  { elapsedMs, details }: NonNullable<Delivery["progressSummary"]>,
+  english = false,
+) {
   const seconds = Math.floor(elapsedMs / 1000);
-  const time =
-    seconds < 60 ? seconds + " 秒" : Math.floor(seconds / 60) + " 分 " + (seconds % 60) + " 秒";
+  const time = elapsedLabel(seconds, english);
   return {
     tag: "collapsible_panel",
     expanded: false,
     header: {
-      title: { tag: "plain_text", content: "执行过程 · " + time },
+      title: { tag: "plain_text", content: (english ? "Progress · " : "执行过程 · ") + time },
       icon: { tag: "standard_icon", token: "down-small-ccm_outlined", size: "16px 16px" },
       icon_position: "right",
       icon_expanded_angle: 180,
@@ -40,11 +43,14 @@ export function messageContent(
   source: MessageSource,
   reply = false,
   summary?: Delivery["progressSummary"],
+  english = false,
 ): string {
   if (mentions.some((id) => !/^ou_[A-Za-z0-9_-]+$/.test(id))) throw new Error("invalid_mention_id");
   const title =
     source.kind === "bridge"
-      ? "Bridge 状态通知"
+      ? english
+        ? "Bridge notification"
+        : "Bridge 状态通知"
       : reply
         ? undefined
         : `${source.agent.agentName} · ${source.agent.workspaceName}`;
@@ -81,7 +87,7 @@ export function messageContent(
             ]
           : []),
         body,
-        ...(summary ? [historyPanel(summary)] : []),
+        ...(summary ? [historyPanel(summary, english)] : []),
       ],
     },
   });
@@ -379,7 +385,14 @@ export class Feishu implements MessagePort {
             return onChoice(event);
           } catch {
             this.log("feishu_choice_failed", {});
-            return { toast: { type: "error", content: "暂时无法处理，请稍后重试。" } };
+            return {
+              toast: {
+                type: "error",
+                content: this.config.englishStatus
+                  ? "Unable to process this action. Try again later."
+                  : "暂时无法处理，请稍后重试。",
+              },
+            };
           }
         },
         "im.message.receive_v1": (event) => {
@@ -881,6 +894,8 @@ export class Feishu implements MessagePort {
                         delivery.mentions,
                         delivery.source,
                         Boolean(delivery.replyTo),
+                        undefined,
+                        this.config.englishStatus,
                       ),
                       uuid,
                     };
@@ -900,7 +915,14 @@ export class Feishu implements MessagePort {
           route.tasks?.progress !== false &&
           delivery.progressSummary;
         if (summary && !delivery.choiceLabels) {
-          const folded = messageContent(delivery.text, [], delivery.source, true, summary);
+          const folded = messageContent(
+            delivery.text,
+            [],
+            delivery.source,
+            true,
+            summary,
+            this.config.englishStatus,
+          );
           if (Buffer.byteLength(folded) < 28_000) {
             try {
               await this.replaceProgress(delivery, card, folded);

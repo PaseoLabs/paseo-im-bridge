@@ -8,46 +8,73 @@ import type { TimelineEvidence } from "./timeline.js";
 
 type Tool = Extract<TimelineEvidence["entries"][number]["item"], { type: "tool_call" }>;
 
+export function elapsedLabel(seconds: number, english = false) {
+  const minutes = Math.floor(seconds / 60);
+  const rest = seconds % 60;
+  if (english) return minutes ? `${minutes}m ${rest}s` : `${rest}s`;
+  return minutes ? `${minutes} 分 ${rest} 秒` : `${rest} 秒`;
+}
+export function disconnectedLabel(english = false) {
+  return english
+    ? "Disconnected from Paseo. Waiting to reconnect"
+    : "与 Paseo 的连接中断，等待恢复";
+}
+export function permissionLabel(english = false) {
+  return english ? "Waiting for approval in Paseo" : "等待在 Paseo 中确认权限";
+}
+
+const activityLabels = {
+  read: { zh: "查看文件", en: "Reading files" },
+  edit: { zh: "修改文件", en: "Editing files" },
+  web: { zh: "查资料", en: "Looking up references" },
+  search: { zh: "搜索", en: "Searching" },
+  delegate: { zh: "分派子任务", en: "Delegating tasks" },
+  plan: { zh: "整理计划", en: "Planning" },
+  shell: { zh: "运行命令", en: "Running commands" },
+  status: { zh: "查询状态", en: "Checking status" },
+  tool: { zh: "使用工具", en: "Using a tool" },
+};
 // Only fixed labels leave the timeline. Never copy a command, tool name or result into chat.
-function activityLabel({ name, detail }: Tool): string | null {
+function activityKind({ name, detail }: Tool): keyof typeof activityLabels | null {
   switch (detail.type) {
     case "read":
-      return "查看文件";
+      return "read";
     case "write":
     case "edit":
-      return "修改文件";
+      return "edit";
     case "fetch":
-      return "查资料";
+      return "web";
     case "search":
-      return detail.toolName === "web_search" ? "查资料" : "搜索";
+      return detail.toolName === "web_search" ? "web" : "search";
     case "sub_agent":
-      return "分派子任务";
+      return "delegate";
     case "plan":
-      return "整理计划";
+      return "plan";
     case "shell": {
       const command = detail.command.trimStart();
-      if (/^(rg|grep|find|git grep)\b/.test(command)) return "搜索";
-      if (/^(cat|head|tail|less|ls|git (diff|log|status|show))\b/.test(command)) return "查看文件";
-      return "运行命令";
+      if (/^(rg|grep|find|git grep)\b/.test(command)) return "search";
+      if (/^(cat|head|tail|less|ls|git (diff|log|status|show))\b/.test(command)) return "read";
+      return "shell";
     }
   }
   const tool = name.toLowerCase().split(/\.|__/).at(-1) ?? "";
   if (/^(feishu_check_updates|progress_(ticker|show|finish|activity_add))$/.test(tool)) return null;
-  if (/list_(agents|schedules|hosts|pending_permissions)$/.test(tool)) return "查询状态";
-  if (/todo|plan|progress_/.test(tool)) return "整理计划";
-  if (/web|fetch|browse|http|url/.test(tool)) return "查资料";
-  if (/bash|shell|exec|command|terminal|^run/.test(tool)) return "运行命令";
-  if (/grep|glob|search|find/.test(tool)) return "搜索";
-  if (/edit|write|patch|create|replace/.test(tool)) return "修改文件";
-  if (/read|view|cat|list|^ls$/.test(tool)) return "查看文件";
-  if (/task|agent|delegate|spawn/.test(tool)) return "分派子任务";
-  return "使用工具";
+  if (/list_(agents|schedules|hosts|pending_permissions)$/.test(tool)) return "status";
+  if (/todo|plan|progress_/.test(tool)) return "plan";
+  if (/web|fetch|browse|http|url/.test(tool)) return "web";
+  if (/bash|shell|exec|command|terminal|^run/.test(tool)) return "shell";
+  if (/grep|glob|search|find/.test(tool)) return "search";
+  if (/edit|write|patch|create|replace/.test(tool)) return "edit";
+  if (/read|view|cat|list|^ls$/.test(tool)) return "read";
+  if (/task|agent|delegate|spawn/.test(tool)) return "delegate";
+  return "tool";
 }
 
 export function toolActivity(
   entries: TimelineEvidence["entries"],
   turnId: string,
   after: number,
+  english = false,
 ): string | null {
   const seen = new Set<string>();
   const groups: { label: string; count: number }[] = [];
@@ -55,8 +82,9 @@ export function toolActivity(
     if (turn !== turnId || seqStart <= after || item.type !== "tool_call" || seen.has(item.callId))
       continue;
     seen.add(item.callId);
-    const label = activityLabel(item);
-    if (!label) continue;
+    const kind = activityKind(item);
+    if (!kind) continue;
+    const label = activityLabels[kind][english ? "en" : "zh"];
     const last = groups.at(-1);
     if (last?.label === label) last.count++;
     else groups.push({ label, count: 1 });
@@ -85,13 +113,15 @@ const event = z.object({
   status: z.string().optional(),
   progress: z.union([z.number().min(0).max(100), z.literal("")]).optional(),
 });
-const labels = new Map([
-  ["not_started", "⚪"],
-  ["working", "🔵"],
-  ["blocked", "🟠 受阻"],
-  ["done", "✅"],
-  ["skipped", "⏭ 跳过"],
-]);
+function statusLabels(english: boolean) {
+  return new Map([
+    ["not_started", "⚪"],
+    ["working", "🔵"],
+    ["blocked", english ? "🟠 Blocked" : "🟠 受阻"],
+    ["done", "✅"],
+    ["skipped", english ? "⏭ Skipped" : "⏭ 跳过"],
+  ]);
+}
 
 function publicUpdate(text: string | undefined): string | undefined {
   if (!text?.startsWith(publicProgressPrefix)) return;
@@ -105,7 +135,9 @@ export function summarizeProgress(
   workspace: string,
   agent: string,
   since: number,
+  english = false,
 ): string | undefined {
+  const labels = statusLabels(english);
   const steps = new Map<string, { title: string; status: string; progress?: number | "" }>();
   let active = false;
   let update: string | undefined;
@@ -161,8 +193,17 @@ export function summarizeProgress(
       s.status === "working" && typeof s.progress === "number" ? " · " + s.progress + "%" : "";
     return labels.get(s.status) + " " + title + pct;
   });
-  if (list.length > visible.length) rows.push("另有 " + (list.length - visible.length) + " 步");
-  rows.push("已完成 " + done + "/" + list.length + " 步");
+  if (list.length > visible.length)
+    rows.push(
+      english
+        ? `More steps: ${list.length - visible.length}`
+        : "另有 " + (list.length - visible.length) + " 步",
+    );
+  rows.push(
+    english
+      ? `Completed ${done}/${list.length} steps`
+      : "已完成 " + done + "/" + list.length + " 步",
+  );
   return (update ? update + "\n\n" : "") + rows.join("\n");
 }
 
@@ -171,6 +212,7 @@ export async function taskProgress(
   workspace: string,
   agent: string,
   since: number,
+  english = false,
 ) {
   const root = await realpath(directory);
   const suffix = createHash("sha1").update(root).digest("hex").slice(0, 8);
@@ -189,7 +231,7 @@ export async function taskProgress(
     const buffer = Buffer.alloc(stat.size);
     const { bytesRead } = await handle.read(buffer, 0, stat.size, 0);
     if (bytesRead !== stat.size || (await handle.stat()).mtimeMs !== stat.mtimeMs) return;
-    return summarizeProgress(buffer.toString("utf8"), workspace, agent, since);
+    return summarizeProgress(buffer.toString("utf8"), workspace, agent, since, english);
   } finally {
     await handle.close();
   }

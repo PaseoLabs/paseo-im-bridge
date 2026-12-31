@@ -931,7 +931,7 @@ export class Paseo implements AgentPort {
               anchor.messageId,
               Number.isFinite(since) ? Math.max(since, anchor.since) : null,
               agent.workspaceId,
-              toolActivity(page.entries, own.turnId, after),
+              toolActivity(page.entries, own.turnId, after, this.config.englishStatus),
             );
           }
         }

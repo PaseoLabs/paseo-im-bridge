@@ -26,6 +26,21 @@ import { config, identity, event } from "./helpers.js";
 import { preferences } from "../shared/status.js";
 import { normalizeEvent } from "../server/inbound.js";
 
+test("the registry listing includes a PNG icon and both localized screenshots", () => {
+  const manifest = JSON.parse(
+    readFileSync(new URL("../paseo-plugin.json", import.meta.url), "utf8"),
+  );
+  assert.equal(manifest.id, "im-bridge");
+  const zh = manifest.translations["zh-CN"];
+  assert.ok(zh.description.trim());
+  assert.notEqual(zh.media[0], manifest.media[0]);
+  for (const name of [manifest.icon, manifest.media[0], zh.media[0]]) {
+    const image = readFileSync(new URL("../" + name, import.meta.url));
+    assert.equal(image.subarray(0, 8).toString("hex"), "89504e470d0a1a0a");
+    if (name === manifest.icon) assert.equal(image.readUInt32BE(16), image.readUInt32BE(20));
+  }
+});
+
 test("the published starter accepts only the named owner and enables no extra routes", () => {
   const raw = JSON.parse(readFileSync(new URL("../config.example.json", import.meta.url), "utf8"));
   const cfg = configSchema.parse(raw);
@@ -412,6 +427,7 @@ test("first-run pairing writes a private owner-only setup once, independent of s
   const options = pluginOptions(file, cfg);
   assert.equal(options.compatibilityHttp, false);
   assert.equal(options.secrets.appSecret, setup.secret);
+  assert.equal(options.englishStatus, false);
   assert.equal(options.secrets.tokens.size, 0);
   assert.equal(cfg.routes.length, 1);
   assert.deepEqual(cfg.routes[0]?.userIds, ["ou_p"]);
@@ -850,7 +866,7 @@ test("settings keep a private, single-use verification and recheck targets befor
   assert.equal((await check()).state, "publish");
   assert.equal((await f.run({ action: "issue", session: "wrong" })).state, "error");
   const target = { agent: "a", workspace: "w", workspaceLabel: "W", confirm: true };
-  const save = { action: "save", session, revision: null, target } as const;
+  const save = { action: "save", session, revision: null, target, language: "en" } as const;
   assert.equal((await f.run(save)).state, "error");
   const first = await f.run({ action: "issue", session });
   const next = await f.run({ action: "issue", session });
@@ -879,6 +895,7 @@ test("settings keep a private, single-use verification and recheck targets befor
   assert.ok(info.revision);
   assert.ok(!JSON.stringify(info).includes("example_secret"));
   assert.equal(loadConfig(f.file).groupDefaults?.cwd, "/verified");
+  assert.equal(pluginOptions(f.file, loadConfig(f.file)).englishStatus, true);
   assert.equal(loadConfig(f.file).groupDefaults?.access, "owner");
   assert.equal(statSync(f.file).mode & 0o777, 0o600);
   const change = {

@@ -81,6 +81,24 @@ function fixture(t: TestContext) {
   };
 }
 
+test("English status cards follow task state without leaking prompts", async (t) => {
+  const f = fixture(t);
+  const live = new TaskFeedback({ ...f.cfg, englishStatus: true }, f.store, f.port, () => {});
+  await live.tick();
+  assert.match(f.events[0]!, /Thinking/);
+  f.store.setJob("om_a", "permission", "agent-a", "anchor");
+  await live.tick();
+  assert.match(f.events.at(-1)!, /Waiting for approval in Paseo/);
+  f.store.complete(f.store.getJob("om_a")!, ["secret answer", "more"], identity());
+  f.store.sent("result:om_a:0", "om_reply");
+  await live.tick();
+  assert.match(f.events.at(-1)!, /Waiting for Feishu delivery confirmation/);
+  f.store.sent("result:om_a:1", "om_more");
+  await live.tick();
+  assert.match(f.events.join(" "), /Elapsed time/);
+  assert.doesNotMatch(f.events.join(" "), /private prompt|secret answer|\p{Script=Han}/u);
+});
+
 test("processing reaction survives restart and DONE waits for every part of the answer", async (t) => {
   const f = fixture(t);
   let live = f.feedback();

@@ -255,6 +255,7 @@ export class Connections {
           return failure("expired");
         savePairing(this.file, {
           owner: pending.verification.owner,
+          language: cmd.language ?? "zh",
           serverId: host,
           url,
           appId: pending.appId,

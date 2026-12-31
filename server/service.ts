@@ -32,6 +32,7 @@ export interface BridgeService {
   close(pending?: Iterable<Promise<void>>): Promise<void>;
 }
 interface ServiceOptions {
+  englishStatus?: boolean;
   secrets: Secrets;
   compatibilityHttp: boolean;
   signal: AbortSignal;
@@ -46,6 +47,7 @@ export async function startService(
   const initial = config;
   config = {
     ...initial,
+    englishStatus: options.englishStatus ?? initial.englishStatus ?? false,
     routes: [...initial.routes],
     get hideProgressDetails() {
       return initial.hideProgressDetails ?? true;
@@ -95,7 +97,7 @@ export async function startService(
       await new Promise<void>((resolve) => reservation.close(() => resolve()));
     }
     signal.throwIfAborted();
-    store = new Store(config.stateDir, stateIdentity(config));
+    store = new Store(config.stateDir, stateIdentity(config), config.englishStatus);
     for (const route of config.routes) {
       const agent = route.agent;
       const identity = !agent
@@ -135,7 +137,7 @@ export async function startService(
           project === null
             ? await agent.localWorkspace(id, workspace)
             : await agent.describeTaskWorkspace(id, workspace, project);
-        return taskProgress(verified.directory, workspace, id, since);
+        return taskProgress(verified.directory, workspace, id, since, config.englishStatus);
       },
       agent.approvals,
     );

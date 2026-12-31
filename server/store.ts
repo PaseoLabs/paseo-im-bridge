@@ -106,7 +106,11 @@ export interface GroupRecord {
 }
 export class Store {
   private db: DatabaseSync;
-  constructor(dir: string, identity: string) {
+  constructor(
+    dir: string,
+    identity: string,
+    private readonly englishStatus = false,
+  ) {
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     chmodSync(dir, 0o700);
     const path = join(dir, "bridge.sqlite");
@@ -320,7 +324,9 @@ export class Store {
               routeId: input.routeId,
               conversation: input.conversation,
               replyTo,
-              text: "已连续收到 5 条机器人消息，后续消息暂停接收。请由获授权的成员在本话题回复并说明下一步。",
+              text: this.englishStatus
+                ? "Paused after five consecutive bot messages. An authorized member must reply in this topic to continue."
+                : "已连续收到 5 条机器人消息，后续消息暂停接收。请由获授权的成员在本话题回复并说明下一步。",
               mentions: [],
               source: { kind: "bridge" },
             });
@@ -611,7 +617,9 @@ export class Store {
       this.notify(
         stop,
         "not_running",
-        "已取消本话题中更早的待提交消息。没有已确认可停止的本话题活动轮次；未中断其他工作，也未撤回已发送的飞书消息。",
+        this.englishStatus
+          ? "Earlier queued messages in this topic were cancelled. No active turn could be safely stopped. Other work and sent messages are unchanged."
+          : "已取消本话题中更早的待提交消息。没有已确认可停止的本话题活动轮次；未中断其他工作，也未撤回已发送的飞书消息。",
       );
     });
   }
@@ -645,7 +653,9 @@ export class Store {
         this.notify(
           job,
           "unknown",
-          `Paseo 的操作确认不明，未自动重试或转发本轮结果。请在 Paseo 核对 Agent ${job.agentId}。`,
+          this.englishStatus
+            ? `Confirmation unavailable. Check agent ${job.agentId} in Paseo. No retry or result forwarding occurred.`
+            : `Paseo 的操作确认不明，未自动重试或转发本轮结果。请在 Paseo 核对 Agent ${job.agentId}。`,
         );
       // Queue admission can be momentary even for an idle Agent. Keep it on the card.
       else if (daemonQueued) this.observeActivity(job.messageId, null, "queued");
@@ -1324,7 +1334,9 @@ export class Store {
       this.notify(
         job,
         "destination_unavailable",
-        "暂时无法连接到对应的工作区，这次请求没有提交。请稍后重试或补充任务名称。",
+        this.englishStatus
+          ? "Workspace unavailable. Request not submitted. Retry later or specify the task name."
+          : "暂时无法连接到对应的工作区，这次请求没有提交。请稍后重试或补充任务名称。",
       );
       return true;
     });
@@ -1401,7 +1413,9 @@ export class Store {
       this.notify(
         job,
         "project",
-        "请在本话题回复项目名或一个 PR 链接。可选项目：" + names.join("、"),
+        this.englishStatus
+          ? "Reply in this topic with a project name or a PR link. Projects: " + names.join(", ")
+          : "请在本话题回复项目名或一个 PR 链接。可选项目：" + names.join("、"),
       );
       this.setJob(job.messageId, "waiting_project", null, null);
     });

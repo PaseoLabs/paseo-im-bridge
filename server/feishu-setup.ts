@@ -43,6 +43,7 @@ export function savePairing(
   file: string,
   setup: {
     owner: DirectChat;
+    language?: "en" | "zh";
     url: string;
     agentId?: string;
     groups?: { workspaceId: string; cwd: string; requireConfirmation: boolean };
@@ -82,7 +83,13 @@ export function savePairing(
     const options = { flag: "wx", mode: 0o600 };
     writeFileSync(
       join(dir, "bridge.env"),
-      "FEISHU_APP_ID=" + appId + "\nFEISHU_APP_SECRET=" + secret + "\n",
+      "FEISHU_APP_ID=" +
+        appId +
+        "\nFEISHU_APP_SECRET=" +
+        secret +
+        "\nIM_BRIDGE_BOT_LANGUAGE=" +
+        (setup.language === "en" ? "en" : "zh") +
+        "\n",
       options,
     );
     writeFileSync(file, JSON.stringify(config, null, 2) + "\n", options);

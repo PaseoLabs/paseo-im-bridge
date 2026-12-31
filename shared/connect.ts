@@ -26,7 +26,13 @@ const input = z.discriminatedUnion("action", [
   z.object({ action: z.literal("cancel"), session: id }).strict(),
   z.object({ action: z.literal("options") }).strict(),
   z
-    .object({ action: z.literal("save"), session: id.nullable(), revision: id.nullable(), target })
+    .object({
+      action: z.literal("save"),
+      session: id.nullable(),
+      revision: id.nullable(),
+      language: z.enum(["zh", "en"]).optional(),
+      target,
+    })
     .strict(),
 ]);
 const output = z.discriminatedUnion("state", [

@@ -35,6 +35,17 @@ Create an internal app, enable the bot, and limit its availability to your inten
 
 Group-wide message access lets the app receive all group messages. Enable it only when you need follow-ups without a mention. For group use, add the bot to the target group and allow it to post.
 
+## Source installation
+
+For development or terminal setup, use a separate checkout. Skip the last command if you already installed from the registry. Keep the directory in place for a directory installation.
+
+```sh
+git clone https://github.com/PaseoLabs/paseo-im-bridge.git
+cd paseo-im-bridge
+npm ci --ignore-scripts
+paseo plugin install "$PWD"
+```
+
 ## Terminal setup
 
 From a checkout with development dependencies installed, run `npm run setup` on the host. Keep the terminal open until publication is approved, then press Enter to generate the code. A code expires in five minutes. Confirm with `yes` only if you sent it. Install the directory or reload an existing installation with `paseo plugin reload im-bridge`. Do not start the terminal wizard and the page wizard together.
@@ -61,7 +72,9 @@ For a different config path, set `PASEO_IM_BRIDGE_CONFIG` in the host environmen
 
 ## 3. Verify the connection
 
-After [installing the plugin](../README.md#install), keep the checkout at its original path and use the default plugin ID. Reload after changing the configuration.
+If the host disconnects during verification, keep the wizard open. After two automatic retries, choose **Retry** to check the same session. If the session has expired, reconnect with the App Secret. An already published Feishu app does not need to be published again unless its settings changed.
+
+After [installing the plugin](../README.md#install), use the default plugin ID. Reload after changing the configuration.
 
 ```sh
 paseo plugin reload im-bridge
@@ -189,6 +202,10 @@ The plugin checks the caller when accepting a post and again before delivery. Re
 - Use `aliases` for component names and `coordinationProject` for work spanning related repositories. If the target is unclear, reply with a project or PR link in the same thread.
 - Follow up without another mention in an authorized thread. Members in `people` may join assigned tasks. Send `/stop` by itself to request a stop at the next checkpoint. Already running commands may finish.
 - Share up to four images totaling 4 MiB or one supported file up to 10 MiB. Ask for a specific output from the task worktree to receive it in the thread. Outgoing files are limited to 30 MiB and require Python 3.8+ at `/usr/bin/python3`.
+
+## Task status language
+
+New bots use the language of the wizard at first setup for task status, permissions and retry notices. To change it, set `IM_BRIDGE_BOT_LANGUAGE=en` or `IM_BRIDGE_BOT_LANGUAGE=zh` in the host's private `bridge.env`, then run `paseo plugin reload im-bridge`. Existing installations default to Chinese. This setting does not translate agent output, task titles or experimental commands.
 
 ## Replies and progress
 

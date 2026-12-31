@@ -1,7 +1,28 @@
 {
   "id": "im-bridge",
   "name": "IM Bridge",
-  "description": "Connect Paseo agents and workspaces to your team chat for threaded conversations and live task updates.",
-  "requirements": { "paseo": ">=0.22.4" },
-  "build": [["npm", "ci", "--omit=dev", "--ignore-scripts"]]
+  "description": "Chat with a Paseo agent in Feishu and follow tasks in separate group topics.",
+  "requirements": {
+    "paseo": ">=0.22.4"
+  },
+  "build": [
+    [
+      "npm",
+      "ci",
+      "--omit=dev",
+      "--ignore-scripts"
+    ]
+  ],
+  "icon": "assets/icon.png",
+  "media": [
+    "docs/images/connections-en.png"
+  ],
+  "translations": {
+    "zh-CN": {
+      "description": "在飞书私聊 Paseo 智能体，或在群内按话题提问、跟进任务。",
+      "media": [
+        "docs/images/connections-zh.png"
+      ]
+    }
+  }
 }

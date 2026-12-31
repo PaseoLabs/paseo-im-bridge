@@ -8,13 +8,23 @@ const delays = {
   transient: [10, 30, 120, 600],
 };
 export type Interruption = keyof typeof delays;
-export const interruptionLabels: Record<Interruption, string> = {
+const interruptionLabels: Record<Interruption, string> = {
   quota: "模型额度不足",
   rate_limited: "请求受到限流",
   busy: "服务暂时繁忙",
   network: "连接暂时不可用",
   transient: "暂时无法提交到 Paseo",
 };
+const englishLabels: Record<Interruption, string> = {
+  quota: "Model quota exhausted",
+  rate_limited: "Rate limit reached",
+  busy: "Service temporarily busy",
+  network: "Connection temporarily unavailable",
+  transient: "Paseo temporarily unavailable",
+};
+export function interruptionLabel(reason: Interruption, english = false) {
+  return (english ? englishLabels : interruptionLabels)[reason];
+}
 export function interruption(code: unknown): Interruption | undefined {
   if (typeof code !== "string" && typeof code !== "number") return;
   const value = String(code).toLowerCase();

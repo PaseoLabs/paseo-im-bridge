@@ -19,7 +19,7 @@ import { feishuSource, savePairing } from "./feishu-setup.js";
 import { localHost } from "./local-host.js";
 const logger = { trace() {}, debug() {}, info() {}, warn() {}, error() {} };
 
-function t(zh: string, en: string) {
+function t<T extends string>(zh: T, en: T): T {
   const locale = process.env.LC_ALL || process.env.LC_MESSAGES || process.env.LANG || "";
   return /^zh(?:[-_.]|$)/i.test(locale) ? zh : en;
 }
@@ -265,6 +265,7 @@ export async function setup(groupsOnly = false) {
       throw new Error("pairing_cancelled");
     savePairing(file, {
       owner,
+      language: t("zh", "en"),
       serverId,
       ...(agentId ? { agentId } : {}),
       ...(groups ? { groups } : {}),

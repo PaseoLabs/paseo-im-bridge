@@ -46,7 +46,11 @@ export function pluginOptions(path: string, config: Config) {
         if (location) env[tokenEnv] = readTokenFile(resolve(dir, location));
       }
   }
-  return { compatibilityHttp, secrets: loadSecrets({ ...config, routes }, env) };
+  return {
+    englishStatus: env.IM_BRIDGE_BOT_LANGUAGE === "en",
+    compatibilityHttp,
+    secrets: loadSecrets({ ...config, routes }, env),
+  };
 }
 
 export function pluginConfig(path: string) {

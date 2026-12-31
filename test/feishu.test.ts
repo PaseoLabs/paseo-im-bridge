@@ -1076,6 +1076,11 @@ test("the final card folds public details below the answer without parsing menti
     { tag: "div", text: { tag: "plain_text", content: result.progressSummary.details } },
   ]);
   assert.deepEqual(edits.slice(1), [[body], [body]]);
+  cfg.englishStatus = true;
+  route.tasks!.progress = true;
+  await transport.send(route, result, "uuid-en");
+  assert.equal(edits.at(-1)[1].header.title.content, "Progress · 1m 25s");
+  assert.deepEqual(edits.at(-1)[1].elements, panel.elements);
   assert.equal(remove.mock.callCount(), 0);
 });
 
