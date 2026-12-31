@@ -19,15 +19,28 @@ import { feishuSource, savePairing } from "./feishu-setup.js";
 import { localHost } from "./local-host.js";
 const logger = { trace() {}, debug() {}, info() {}, warn() {}, error() {} };
 
+function t(zh: string, en: string) {
+  const locale = process.env.LC_ALL || process.env.LC_MESSAGES || process.env.LANG || "";
+  return /^zh(?:[-_.]|$)/i.test(locale) ? zh : en;
+}
+
 type Selection = { workspaceId: string; cwd: string; requireConfirmation: boolean };
 async function chooseGroups(
   client: ReturnType<typeof createHostClient>,
   ask: (text: string) => Promise<string>,
 ) {
   console.log(
-    "群聊使用已有工作区，每个话题使用独立的 Codex 只读会话。仅你可以发起，答复全群可见。",
+    t(
+      "群聊使用已有工作区，每个话题使用独立的 Codex 只读会话。仅你可以发起，答复全群可见。",
+      "Each group topic gets a read-only Codex session in an existing workspace. Only you can ask. Everyone in the group can see replies.",
+    ),
   );
-  const mode = await ask("群聊接入 [1 直接使用 / 2 新群需确认 / 回车 跳过] > ");
+  const mode = await ask(
+    t(
+      "群聊接入 [1 直接使用 / 2 新群需确认 / 回车 跳过] > ",
+      "Group access [1 automatic / 2 approve each group / Enter to skip] > ",
+    ),
+  );
   if (!mode) return;
   if (mode !== "1" && mode !== "2") throw new Error("invalid_group_mode");
   const entries: Selection[] = (await groupWorkspaces(client)).map((row, i) => {
@@ -35,14 +48,20 @@ async function chooseGroups(
     return { workspaceId: row.id, cwd: row.cwd, requireConfirmation: mode === "2" };
   });
   if (!entries.length) throw new Error("no_visible_workspace");
-  const chosen = entries[Number(await ask("选择用于群聊的工作区编号 > ")) - 1];
+  const chosen =
+    entries[
+      Number(await ask(t("选择用于群聊的工作区编号 > ", "Workspace number for group chats > "))) - 1
+    ];
   if (!chosen) throw new Error("invalid_workspace_choice");
   console.log(
-    "群聊工作区",
+    t("群聊工作区", "Group workspace"),
     JSON.stringify(chosen.cwd),
     chosen.requireConfirmation
-      ? "逐群确认"
-      : "自动接入，任何你 @ 机器人的群都能看到答复。请勿选择敏感工作区。",
+      ? t("逐群确认", "Approve each new group")
+      : t(
+          "自动接入，任何你 @ 机器人的群都能看到答复。请勿选择敏感工作区。",
+          "Automatic access. Any group where you mention the bot can see replies. Choose a workspace safe to share.",
+        ),
   );
   return chosen;
 }
@@ -94,7 +113,10 @@ export async function setup(groupsOnly = false) {
       existsSync(join(homedir(), ".config", "paseo-feishu-bridge", "config.json")))
   ) {
     console.error(
-      "已存在配置或自定义路径，首次安装向导不会覆盖。为已有机器人开启群聊请运行 npm run setup:groups。",
+      t(
+        "已存在配置或自定义路径，首次安装向导不会覆盖。为已有机器人开启群聊请运行 npm run setup:groups。",
+        "Existing configuration or custom path detected. Setup will not overwrite it. To enable groups on an existing bot, run npm run setup:groups.",
+      ),
     );
     throw new Error("existing_installation");
   }
@@ -118,8 +140,14 @@ export async function setup(groupsOnly = false) {
     if (existing) singleOwner(existing);
     console.log(
       groupsOnly
-        ? "为本机已有的飞书机器人启用群聊。手工配置的群保持原样。"
-        : "首次连接飞书 · 请使用专用机器人和本机 Paseo。",
+        ? t(
+            "为本机已有的飞书机器人启用群聊。手工配置的群保持原样。",
+            "Enable groups for the local Feishu bot. Existing manual group rules stay in place.",
+          )
+        : t(
+            "首次连接飞书 · 请使用专用机器人和本机 Paseo。",
+            "Connect a dedicated Feishu bot to the local Paseo host.",
+          ),
     );
     const { serverId, url } = localHost();
     if (
@@ -144,17 +172,34 @@ export async function setup(groupsOnly = false) {
         throw new Error("wrong_paseo_host");
       if (original !== undefined) {
         groups = await chooseGroups(client, ask);
-        if (!groups || (await ask("确认仅授权当前私聊用户，输入 yes 保存 > ")) !== "yes") return;
+        if (
+          !groups ||
+          (await ask(
+            t(
+              "确认仅授权当前私聊用户，输入 yes 保存 > ",
+              "Only the current private chat owner will be authorized. Type yes to save > ",
+            ),
+          )) !== "yes"
+        )
+          return;
         addGroups(file, original, groups);
         console.log(
-          "已备份并保存。运行 paseo plugin reload im-bridge 后将机器人加入群聊，发新消息 @机器人 提问。",
+          t(
+            "已备份并保存。运行 paseo plugin reload im-bridge 后将机器人加入群聊，发新消息 @机器人 提问。",
+            "Backup created and changes saved. Run paseo plugin reload im-bridge, invite the bot to the group and mention it in a new message.",
+          ),
         );
         return;
       }
       const agents = await privateAgents(client);
-      console.log("0 仅群聊，不绑定私聊会话");
+      console.log(t("0 仅群聊，不绑定私聊会话", "0 Groups only, no private session"));
       agents.forEach((agent, i) => console.log(i + 1, JSON.stringify(agent.label)));
-      const selected = await ask("选择私聊的默认会话编号（请使用专用会话） > ");
+      const selected = await ask(
+        t(
+          "选择私聊的默认会话编号（请使用专用会话） > ",
+          "Dedicated session number for private chat > ",
+        ),
+      );
       if (selected !== "0") {
         agentId = agents[Number(selected) - 1]?.id;
         if (!agentId) throw new Error("invalid_agent_choice");
@@ -164,26 +209,59 @@ export async function setup(groupsOnly = false) {
     } finally {
       await client.close();
     }
-    const appId = await ask("飞书 App ID > ");
+    const appId = await ask(t("飞书 App ID > ", "Feishu App ID > "));
     if (!/^cli_[0-9a-fA-F]{16}$/.test(appId)) throw new Error("invalid_app_id");
-    process.stdout.write("App Secret（输入时隐藏）> ");
+    process.stdout.write(t("App Secret（输入时隐藏）> ", "App Secret (hidden) > "));
     muted = true;
     const secret = await ask("");
     muted = false;
-    console.log("\n请在飞书后台启用长连接、订阅 im.message.receive_v1 并发布应用。");
+    console.log(
+      t(
+        "\n请在飞书后台启用长连接、订阅 im.message.receive_v1 并发布应用。",
+        "\nEnable long connections, subscribe to im.message.receive_v1 and publish the app in Feishu.",
+      ),
+    );
     if (!/^[\w-]+$/.test(secret)) throw new Error("invalid_app_secret");
-    if (groups) console.log("请同时开通 im:message.group_at_msg:readonly 群内提及权限。");
+    if (groups)
+      console.log(
+        t(
+          "请同时开通 im:message.group_at_msg:readonly 群内提及权限。",
+          "Also grant im:message.group_at_msg:readonly for group mentions.",
+        ),
+      );
     const owner = await verifyOwner(
       feishuSource(appId, secret),
       (code) =>
-        console.log("请在 5 分钟内只向新机器人的私聊发送以下验证码。不要在群里发送。\n" + code),
+        console.log(
+          t(
+            "请在 5 分钟内只向新机器人的私聊发送以下验证码。不要在群里发送。\n",
+            "Send this code privately to the new bot within five minutes. Keep it out of group chats.\n",
+          ) + code,
+        ),
       cancel.signal,
       async () => {
-        await ask("长连接已建立。请等待应用发布获批，完成后按回车生成验证码 > ");
+        await ask(
+          t(
+            "长连接已建立。请等待应用发布获批，完成后按回车生成验证码 > ",
+            "Connected. Once publication is approved, press Enter to generate a code > ",
+          ),
+        );
       },
     );
-    console.log("已收到验证码。该账号将可以使用你选定的会话或工作区，消息可能发送给模型提供商。");
-    if ((await ask("如验证码是你本人在私聊中发送的，输入 yes 保存配置 > ")) !== "yes")
+    console.log(
+      t(
+        "已收到验证码。该账号将可以使用你选定的会话或工作区，消息可能发送给模型提供商。",
+        "Code received. This account will have access to the selected session or workspace. Messages may reach your model provider.",
+      ),
+    );
+    if (
+      (await ask(
+        t(
+          "如验证码是你本人在私聊中发送的，输入 yes 保存配置 > ",
+          "If you sent the code privately, type yes to save > ",
+        ),
+      )) !== "yes"
+    )
       throw new Error("pairing_cancelled");
     savePairing(file, {
       owner,
@@ -195,17 +273,26 @@ export async function setup(groupsOnly = false) {
       url,
     });
     console.log(
-      '已保存。首次安装请运行 paseo plugin install "$PWD"。已安装请运行 paseo plugin reload im-bridge。安装完成后发送测试消息。',
+      t(
+        '已保存。首次安装请运行 paseo plugin install "$PWD"。已安装请运行 paseo plugin reload im-bridge。安装完成后发送测试消息。',
+        'Saved. Run paseo plugin install "$PWD" for a new installation or paseo plugin reload im-bridge for an existing one. Then send a test message.',
+      ),
     );
   } catch (error) {
     if (groupsOnly) {
       console.error(
-        "请检查本机默认主机、工作区和唯一的私聊授权。已有群聊默认配置或非标准主机请使用手动配置。",
+        t(
+          "请检查本机默认主机、工作区和唯一的私聊授权。已有群聊默认配置或非标准主机请使用手动配置。",
+          "Check the default host, workspace and single private owner. Use manual setup for custom hosts or existing group defaults.",
+        ),
       );
       throw error;
     }
     console.error(
-      "未完成飞书连接。请检查本机 Paseo、飞书凭据、长连接和私聊权限，再运行 npm run setup。",
+      t(
+        "未完成飞书连接。请检查本机 Paseo、飞书凭据、长连接和私聊权限，再运行 npm run setup。",
+        "Connection incomplete. Check local Paseo, Feishu credentials, long connections and private chat permissions. Then run npm run setup again.",
+      ),
     );
     throw error;
   } finally {

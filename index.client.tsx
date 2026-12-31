@@ -1,4 +1,6 @@
 import {
+  defineTranslations,
+  useTranslation,
   useRpc,
   useSettings,
   type PluginClientContext,
@@ -9,6 +11,10 @@ import { View, Text, Pressable, Switch } from "react-native";
 import { useState } from "react";
 import { ConnectionEditor, canResume } from "./client/connect.js";
 import { preferences, statusRpc, groupRpc } from "./shared/status.js";
+
+const messages = defineTranslations({
+  resources: { en: { title: "Connections" }, zh: { title: "消息渠道" } },
+});
 
 const faults: Record<string, string> = {
   check_config: "配置不可用。请检查主机上的 config.json 和目录权限，再重载 IM Bridge。",
@@ -28,14 +34,9 @@ const labels: Record<string, string> = {
   waiting_project: "待选项目",
 };
 
-export function BridgeSettings({
-  theme,
-  layout,
-  host,
-  navigation,
-  englishByDefault = false,
-}: PluginSurfaceProps & { englishByDefault?: boolean }) {
-  const [english, setEnglish] = useState(englishByDefault);
+export function BridgeSettings({ theme, layout, host, navigation }: PluginSurfaceProps) {
+  const { locale, t: translate } = useTranslation(messages);
+  const english = !locale.toLowerCase().startsWith("zh");
   const t = (zh: string, en: string) => (english ? en : zh);
   const [editing, setEditing] = useState(false);
   const [expanded, setExpanded] = useState<string | null>(null);
@@ -89,12 +90,7 @@ export function BridgeSettings({
   return (
     <View style={{ gap: 16, backgroundColor: c.surface0 }}>
       <View style={line}>
-        <Text style={{ ...title, fontSize: theme.fontSize?.lg ?? 16 }}>
-          {t("消息渠道", "Connections")}
-        </Text>
-        <Pressable accessibilityRole="button" hitSlop={8} onPress={() => setEnglish(!english)}>
-          <Text style={{ color: c.accent }}>{english ? "中文" : "English"}</Text>
-        </Pressable>
+        <Text style={{ ...title, fontSize: theme.fontSize?.lg ?? 16 }}>{translate("title")}</Text>
         <Pressable
           accessibilityRole="button"
           onPress={() => void query.refetch()}
@@ -549,13 +545,10 @@ export function BridgeSettings({
 }
 
 export default function contribute(client: PluginClientContext) {
-  const english = !!client.i18n?.locale && !client.i18n.locale.toLowerCase().startsWith("zh");
   return client.addSettingsScreen({
     id: "connections",
-    title: english ? "Connections" : "消息渠道",
+    title: messages.message("title"),
     icon: "MessagesSquare",
-    Component: (props) => (
-      <BridgeSettings key={props.host.id} {...props} englishByDefault={english} />
-    ),
+    Component: (props) => <BridgeSettings key={props.host.id} {...props} />,
   });
 }
