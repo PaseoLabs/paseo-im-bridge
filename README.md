@@ -22,7 +22,7 @@ paseo plugin add paseolabs/im-bridge
 3. Open **Plugins → IM Bridge → Settings**. Review the plugin trust prompt, then choose **Connect Feishu**. On a shared or untrusted connection, use the [host terminal instead](./docs/feishu.md#terminal-setup).
 4. Create a [dedicated internal app](https://open.feishu.cn/app), enable the bot and restrict it to yourself. Grant the [required permissions](./docs/feishu.md#1-create-the-app). Enter its App ID and App Secret and choose **Start connection**. Do not reuse a bot connected to another service.
 5. Keep the page open or choose **Continue later** on the same client. Return within 30 minutes. Restarting the client or host ends the local draft. In Feishu, enable long connections and subscribe to `im.message.receive_v1`. Publish the app. After approval, generate a code and send it **privately** to your bot within five minutes. This also verifies a groups-only setup. The bot does not reply to the code.
-6. Select a dedicated private session, a group workspace or both. Review the permissions and confirm only if you sent the code. Check for **Connected**, then send a new message to verify the reply.
+6. Select a dedicated private session, a group workspace or both. Review the permissions and confirm only if you sent the code. Once you see **Connected**, choose **Check connection** to verify permissions and linked destinations. The check sends no messages. Send a new message in Feishu to confirm you get a reply.
 
 <img src="./docs/images/connections-en.png" width="360" alt="Connection settings with example data" />
 
