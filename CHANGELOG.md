@@ -2,7 +2,7 @@
 
 ## 0.1.0
 
-Connect one dedicated Feishu bot to a Paseo host. Install from [source](README.md#install). No separate skill, MCP server or public webhook is required.
+Connect a dedicated Feishu bot to Paseo. Each configuration supports one Feishu app and multiple groups. Install from [source](README.md#install). No separate skill, MCP server or public webhook is required.
 
 - Verify your Feishu account by private message. Choose a private session, a shared workspace for groups, or both.
 - Invite the bot to a group and mention it in a new message. By default, only the owner can ask and each new group requires approval. Ask again after approval. Each topic gets its own read-only Codex session.

@@ -4,7 +4,7 @@
 
 Talk to a [Paseo](https://paseo.sh) agent in Feishu. Message your bot privately or mention it in a group. Replies stay in the original chat.
 
-Version 0.1.0 supports one dedicated Feishu bot per host. No separate skill, MCP server or public webhook is needed. Settings follow the Paseo app language (Chinese or English). The terminal wizard follows your locale (Chinese or English). Bot status messages use Chinese.
+Each IM Bridge configuration connects to one dedicated Feishu app. The same bot can handle private messages and mentions in multiple groups. No separate skill, MCP server or public webhook is needed. Settings follow the Paseo app language (Chinese or English). The terminal wizard follows your locale (Chinese or English). Bot status messages use Chinese.
 
 ## Install
 

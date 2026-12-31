@@ -2,6 +2,8 @@
 
 [Back to Paseo IM Bridge](../README.md) · [简体中文](./feishu.zh-CN.md)
 
+The settings page manages one Feishu app. To run two bots on one machine, use separate Paseo instances with distinct home directories, plugin configurations and state directories. Each bot needs its own app credentials.
+
 Start with a private chat and one dedicated agent. Once that works, add a group for project tasks or reviews. The bot receives events over a persistent connection, so you don't need a public webhook.
 
 ## 1. Create the app
