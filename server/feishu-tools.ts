@@ -8,7 +8,12 @@ import { allowsProactiveSend } from "./config.js";
 import type { Action } from "./actions.js";
 import type { FeishuRuntime } from "./runtime.js";
 
-const idempotencyKey = z.string().regex(/^[A-Za-z0-9_-]{8,128}$/);
+const idempotencyKey = z
+  .string()
+  .regex(/^[A-Za-z0-9_-]{8,128}$/)
+  .describe(
+    "Use one unique key per message. Reuse it to check delivery or retry the identical message.",
+  );
 
 export function registerFeishuTools(server: PluginServerContext, runtime: FeishuRuntime) {
   const routes = runtime.config.routes.filter((r) => r.reviewers !== undefined);
@@ -44,7 +49,7 @@ export function registerFeishuTools(server: PluginServerContext, runtime: Feishu
   const send = (allowed: typeof routes) =>
     defineAgentTool({
       name: "feishu_send",
-      description: `Send an authorized message as the shared Feishu bot. Use this Bridge for Feishu sends. Specify the requested person or agent as recipient; if the alias is missing, report that instead of sending an unaddressed message. Groups and recipient aliases: ${groups(allowed)}. Finish the turn after sending so future Feishu replies can reach this session.`,
+      description: `Send an authorized message as the shared Feishu bot. Use this tool directly for new group posts. The Bridge already returns ordinary incoming tasks’ final answers. Specify the requested person or agent as recipient; if the alias is missing, report that instead of sending an unaddressed message. Groups and recipient aliases: ${groups(allowed)}. If queued or unconfirmed, check feishu_delivery_status with the same key. Only sent with a message ID confirms delivery. Finish the turn after sending.`,
       input: z.object({
         ...message,
         recipient: z

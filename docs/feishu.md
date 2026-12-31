@@ -6,6 +6,8 @@ Start with a private chat and one dedicated agent. Once that works, add a group 
 
 ## 1. Create the app
 
+For the [setup wizard](../README.md#install), request the first four scopes below. Reactions are optional. Leave group permissions and card callbacks off. The wizard discovers the chat, sender and tenant and writes the host files for you. Skip manual configuration and go to [verification](#3-verify-the-connection).
+
 Choose the service domain where your organization registered the app.
 
 | Developer console | `feishu.domain` |
@@ -31,9 +33,9 @@ Create an internal app, enable the bot, and limit its availability to your inten
 
 Group-wide message access lets the app receive all group messages. Enable it only when you need follow-ups without a mention. For group use, add the bot to the target group and allow it to post.
 
-## 2. Configure the host
+## 2. Configure the host manually
 
-On the Paseo host, copy [config.example.json](../config.example.json) into `~/.config/paseo-im-bridge/config.json`. Keep only the `personal` route for the first connection. Create `bridge.env` alongside it. Limit both files to their owner with mode `600`.
+On the Paseo host, copy [config.example.json](../config.example.json) into `~/.config/paseo-im-bridge/config.json`. Create `bridge.env` alongside it. Limit both files to their owner with mode `600`.
 
 - In `config.json`, set the app ID, tenant key and service domain. Use the same app's developer console to verify the chat ID and each authorized user's Open ID. IDs from another app may differ.
 - Set `paseo.serverId` from `$PASEO_HOME/server-id`, normally `~/.paseo/server-id`. Set the route's `agent.agentId` to the full ID of the dedicated Paseo agent.
@@ -79,7 +81,7 @@ For a private chat, add this field to the `personal` route with a single authori
 }
 ```
 
-You can add `"projectAliases": {"prj_REPLACE": ["KBE", "Enterprise"]}` inside `workspaceRouting`. Try `/workspaces KBE` or `/resume KBE Redis, check memory usage`. A leading alias narrows the search to the mapped projects. It never grants access. Any remaining ambiguity requires a choice. Reload after edits and request fresh choices.
+You can add `"projectAliases": {"prj_REPLACE": ["Shop", "Enterprise"]}` inside `workspaceRouting`. Try `/workspaces Shop` or `/resume Shop Redis, check memory usage`. A leading alias narrows the search to the mapped projects. It never grants access. Any remaining ambiguity requires a choice. Reload after edits and request fresh choices.
 
 For Codex hosts that offer `auto-review`, set `workspaceRouting.modeId` to `"auto-review"` to send eligible requests to Codex for review. The workspace sandbox stays in place. Some requests can still need your decision. This setting applies at creation. Change an existing agent’s mode in Paseo.
 
@@ -163,7 +165,7 @@ The bridge ranks workspaces and notes by relevance to the question. The assistan
 
 ## Group tasks
 
-Use the `team-review` route in the example configuration. Set `chatId`, add authorized task initiators to `userIds`, and register each repository under `tasks.projects` with its project ID from `paseo project ls --json`. Use a unique route ID when changing the destination chat or agent.
+Use the `team-review` route in the [advanced example](./config.advanced.example.json). Set `chatId`, add authorized task initiators to `userIds`, and register each repository under `tasks.projects` with its project ID from `paseo project ls --json`. Use a unique route ID when changing the destination chat or agent.
 
 **Upgrade note.** New group posts from Paseo are disabled by default, including on existing routes with `reviewers`. To allow a workspace to start a thread, add `"proactiveWorkspaceIds": ["wks_REPLACE"]` beside `reviewers` on that group. Use the full Paseo workspace ID. List only workspaces whose agents you trust. Reopen sessions after reloading the plugin to refresh their tools.
 

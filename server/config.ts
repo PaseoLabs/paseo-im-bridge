@@ -193,20 +193,30 @@ export const configSchema = z
           path: ["routes", route.id, "proactiveWorkspaceIds"],
         });
       }
+      const agentId = route.agent?.kind === "existing" ? route.agent.agentId : undefined;
+      // A private transcript must never become the context of another chat.
+      if (
+        route.chatType === "p2p" &&
+        agentId &&
+        config.routes.some(
+          (other) =>
+            other !== route &&
+            ((other.agent?.kind === "existing" && other.agent.agentId === agentId) ||
+              other.senders.some((sender) => sender.agentId === agentId)),
+        )
+      ) {
+        ctx.addIssue({
+          code: "custom",
+          message: "Private routes require a dedicated agent that is not used by another chat",
+          path: ["routes", route.id, "agent"],
+        });
+      }
       if (route.assistant) {
-        const agentId = route.agent?.kind === "existing" ? route.agent.agentId : undefined;
         if (
           !agentId ||
           !route.workspaceRouting ||
           route.workspaceRouting === true ||
           route.senders.length ||
-          config.routes.some(
-            (other) =>
-              (other !== route &&
-                other.agent?.kind === "existing" &&
-                other.agent.agentId === agentId) ||
-              other.senders.some((sender) => sender.agentId === agentId),
-          ) ||
           (route.assistant === "managed" &&
             !["127.0.0.1", "[::1]", "localhost"].includes(new URL(config.paseo.url).hostname))
         )

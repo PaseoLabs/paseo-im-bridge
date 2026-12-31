@@ -1,6 +1,14 @@
 # Feishu roadmap
 
-Keep Feishu as the only channel until a user can find, resume and manage work reliably from chat. Each milestone has an acceptance check. Shipping source and verifying a live bot are separate steps.
+The first preview targets one trusted Feishu sender and one dedicated local session. Verify the first reply, a follow-up, a denied sender, a restart and a rollback. Group tasks, proactive posts, workspace routing, approvals in chat and memory remain opt-in experiments. Use the remaining checks below before promoting them.
+
+## Adding another channel
+
+Keep account verification separate from the destination agent. A channel adapter extracts a human direct message and identifies the service, bot account, tenant where applicable, chat and sender. The shared verifier checks a short-lived code. Only the local operator confirms the default Paseo session. Never merge identities by display name or by an ID from another service.
+
+The current configuration and delivery ledger serve one Feishu application. Before enabling multiple accounts, isolate credentials, conversation bindings, receipts and duplicate detection per channel and account. Preserve existing Feishu state on upgrade. Test identical message IDs in two accounts and revoke one without disturbing the other.
+
+## Acceptance checks
 
 | Milestone | Acceptance check |
 | --- | --- |

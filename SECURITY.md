@@ -1,0 +1,18 @@
+# Access and data
+
+Use a dedicated bot and a dedicated Paseo session. Anyone you authorize can request work with that session’s permissions. Check the session’s workspace, tools and provider before connecting it. Group replies are visible to the group. Keep private and group agents separate. Use separate OS accounts or containers when participants do not trust each other.
+
+The setup code grants access to the person who sends it once you confirm locally. Keep it private. Close setup if it appears in another chat. Use one event consumer per app. During setup, messages other than the verification code are discarded.
+
+The plugin runs with the daemon account’s access. Keep the configuration directory private, with mode 600 for the configuration and credential files. Chat text and attachments can reach your model provider. SQLite retains messages, chat bindings and delivery records without automatic expiry. Deleting the database removes duplicate protection. Protect backups as you would the original files.
+
+## Disconnect or roll back
+
+1. Stop new requests and check for unfinished work, queued deliveries and uncertain receipts. Disable the plugin with `paseo plugin disable im-bridge`. Check running tasks separately in Paseo.
+2. Back up the configuration, credentials and state directory together while stopped. Keep the previous source revision. To revoke access, remove the route or sender and review the linked agent before enabling the plugin again. Rotate exposed credentials at the provider.
+3. Restore the previous compatible code and dependencies. Keep the current delivery ledger. Never replay a stale snapshot after receiving new messages. If the old version cannot read current state, leave it disabled pending reconciliation.
+4. Enable one instance and verify the host, bot, recipients and pending deliveries before resuming work.
+
+## Reporting
+
+Use GitHub’s private vulnerability reporting option if available, or contact a maintainer privately. Include the affected revision, impact and a minimal reproduction using synthetic data. Keep credentials, private identifiers, message bodies, databases and raw logs out of public issues.

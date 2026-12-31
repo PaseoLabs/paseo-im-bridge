@@ -5,7 +5,7 @@ export const preferences = defineSettings({
   id: "feedback",
   scope: "host",
   version: 1,
-  schema: z.object({ hideProgressDetails: z.boolean().default(false) }),
+  schema: z.object({ hideProgressDetails: z.boolean().default(true) }),
 });
 
 const issue = z.object({

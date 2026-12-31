@@ -5,7 +5,7 @@ import type {
 } from "@getpaseo/plugin/server";
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync, chmodSync } from "node:fs";
+import { statSync, readFileSync, mkdtempSync, rmSync, writeFileSync, chmodSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -15,9 +15,83 @@ import { pluginOptions } from "../server/plugin-config.js";
 import { stateIdentity } from "../server/service.js";
 import { Paseo } from "../server/paseo.js";
 import { Feishu } from "../server/feishu.js";
-import { configSchema } from "../server/config.js";
+import { verifyOwner } from "../server/pairing.js";
+import { feishuSource, humanDirectMessage, savePairing } from "../server/feishu-setup.js";
+import { loadConfig, configSchema } from "../server/config.js";
 import { Store, acquireLease } from "../server/store.js";
 import { config, identity, event } from "./helpers.js";
+
+import { preferences } from "../shared/status.js";
+import { normalizeEvent } from "../server/inbound.js";
+
+test("the published starter accepts only the named owner and enables no extra routes", () => {
+  const raw = JSON.parse(readFileSync(new URL("../config.example.json", import.meta.url), "utf8"));
+  const cfg = configSchema.parse(raw);
+  assert.equal(cfg.routes.length, 1);
+  const route = cfg.routes[0]!;
+  assert.equal(route.chatType, "p2p");
+  assert.equal(route.userIds.length, 1);
+  assert.equal(route.agent?.kind, "existing");
+  assert.deepEqual(route.senders, []);
+  assert.deepEqual(route.botIds, []);
+  assert.equal(route.allowGroupUserReplies, false);
+  for (const field of [
+    "workspaceRouting",
+    "reviewers",
+    "assistant",
+    "tasks",
+    "proactiveWorkspaceIds",
+  ] as const)
+    assert.equal(route[field], undefined);
+  const input = event();
+  input.app_id = cfg.feishu.appId;
+  input.tenant_key = input.sender.tenant_key = cfg.feishu.tenantKey;
+  input.message.chat_type = "p2p";
+  input.message.chat_id = route.chatId;
+  input.message.mentions = [];
+  input.message.content = JSON.stringify({ text: "test" });
+  input.sender.sender_id.open_id = route.userIds[0]!;
+  assert.equal(normalizeEvent(input, cfg, "ou_self")?.route.id, route.id);
+  input.sender.sender_id.open_id = "ou_stranger";
+  assert.equal(normalizeEvent(input, cfg, "ou_self"), undefined);
+});
+
+test("progress details require an explicit opt-in on a new host", () => {
+  assert.equal(preferences.schema.parse({}).hideProgressDetails, true);
+  assert.equal(preferences.schema.parse({ hideProgressDetails: false }).hideProgressDetails, false);
+});
+
+test("a private conversation cannot share its agent with a different chat", () => {
+  const base = config("/unused");
+  const team = base.routes[0]!;
+  const dm = {
+    id: "owner",
+    chatId: "oc_dm",
+    chatType: "p2p",
+    userIds: ["ou_owner"],
+    agent: team.agent,
+  };
+  for (const routes of [
+    [dm, team],
+    [team, dm],
+    [dm, { ...team, agent: { kind: "existing", agentId: "other" } }],
+  ]) {
+    assert.equal(configSchema.safeParse({ ...base, routes }).success, false);
+  }
+  assert.ok(
+    configSchema.safeParse({
+      ...base,
+      routes: [
+        dm,
+        {
+          ...team,
+          senders: [],
+          agent: { kind: "per-thread", provider: "codex", modeId: "read-only", cwd: "/unused" },
+        },
+      ],
+    }).success,
+  );
+});
 
 function fixture(t: TestContext) {
   const dir = mkdtempSync(join(tmpdir(), "im-bridge-"));
@@ -74,6 +148,8 @@ test("only explicit CLI compatibility loads sender credentials, never the legacy
 
 test("plugin tools bind the real caller and retain receipts and topics across a reload without HTTP", async (t) => {
   const { dir, cfg, path } = fixture(t);
+  cfg.routes[1]!.agent = { kind: "existing", agentId: "private-owner" };
+  cfg.routes[0]!.proactiveWorkspaceIds!.push("workspace-private-owner");
   t.mock.method(Paseo.prototype, "connect", async () => {});
   t.mock.method(Paseo.prototype, "capabilities", () => ({ connected: true }));
   t.mock.method(Paseo.prototype, "describe", async (id: string) => identity(id));
@@ -124,6 +200,11 @@ test("plugin tools bind the real caller and retain receipts and topics across a 
     assert.equal(tools.length, 6);
     const tool = tools.find((item) => item.name === "feishu_send");
     assert.ok(tool);
+    assert.match(tool.description, /feishu_delivery_status/);
+    assert.doesNotMatch(tool.description, /send-feishu-message/);
+    const denied = await first.invoke("private-owner", "team", { kind: "send", input }, signal);
+    assert.equal(denied.isError, true);
+    assert.match(denied.text, /private Feishu workspace/);
     const result = await tool.execute(input, {
       agent: { id: "agent-a" },
       signal,
@@ -275,4 +356,166 @@ test("a private assistant cannot send to a group and explicit assistant requests
   } finally {
     db.close();
   }
+});
+
+test("Feishu extracts human DMs only", () => {
+  const input = event();
+  const code = "pair-abcdef123456";
+  input.message.chat_type = "p2p";
+  input.message.content = JSON.stringify({ text: code });
+  input.message.mentions = [];
+  const match = humanDirectMessage;
+  assert.deepEqual(match(input), {
+    text: code,
+    chat: {
+      channel: "feishu",
+      accountId: input.app_id,
+      chatId: "oc_team",
+      userId: "ou_person",
+      tenantId: "tenant-a",
+    },
+  });
+  for (const change of [
+    { chat_type: "group" },
+    { message_type: "post" },
+    { content: "{" },
+    { chat_id: "" },
+  ])
+    assert.equal(match({ ...input, message: { ...input.message, ...change } }), undefined);
+  for (const change of [{ sender_type: "app" }, { sender_type: "bot" }, { tenant_key: "another" }])
+    assert.equal(match({ ...input, sender: { ...input.sender, ...change } }), undefined);
+});
+
+test("first-run pairing writes a private owner-only setup once, independent of skills and external MCP", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "bridge-pair-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const file = join(root, "new", "config.json");
+  const env = join(root, "new", "bridge.env");
+  const setup = {
+    appId: event().app_id,
+    secret: "fake_test_only",
+    agentId: "dedicated",
+    serverId: "local",
+    url: "ws://127.0.0.1:6767/ws",
+    owner: {
+      channel: "feishu",
+      accountId: event().app_id,
+      chatId: "oc_p",
+      userId: "ou_p",
+      tenantId: "tenant-a",
+    },
+  };
+  savePairing(file, setup);
+  const cfg = loadConfig(file);
+  const options = pluginOptions(file, cfg);
+  assert.equal(options.compatibilityHttp, false);
+  assert.equal(options.secrets.appSecret, setup.secret);
+  assert.equal(options.secrets.tokens.size, 0);
+  assert.equal(cfg.routes.length, 1);
+  assert.deepEqual(cfg.routes[0]?.userIds, ["ou_p"]);
+  assert.deepEqual(cfg.routes[0]?.agent, { kind: "existing", agentId: "dedicated" });
+  assert.equal(cfg.routes[0]?.workspaceRouting, undefined);
+  assert.equal(cfg.routes[0]?.reviewers, undefined);
+  assert.equal(readFileSync(file, "utf8").includes(setup.secret), false);
+  for (const path of [file, env]) assert.equal(statSync(path).mode & 0o077, 0);
+  assert.throws(() => savePairing(file, { ...setup, secret: "changed" }));
+  assert.equal(pluginOptions(file, cfg).secrets.appSecret, setup.secret);
+  assert.throws(() =>
+    savePairing(join(root, "bad", "config.json"), { ...setup, secret: "abc\nKEY=bad" }),
+  );
+});
+
+test("pairing consumes a real SDK v2 envelope and closes its temporary connection", async (t) => {
+  const sdk = await import("@larksuiteoapi/node-sdk");
+  const { app_id, tenant_key, sender, message } = event();
+  let code = "";
+  const closed = t.mock.method(sdk.WSClient.prototype, "close", () => {});
+  t.mock.method(
+    sdk.WSClient.prototype,
+    "start",
+    async function (this: { onReady: () => void }, { eventDispatcher }) {
+      this.onReady();
+      const header = { app_id, tenant_key, event_type: "im.message.receive_v1" };
+      const deliver = (chat_type: string) =>
+        eventDispatcher.invoke(
+          {
+            schema: "2.0",
+            header,
+            event: {
+              sender,
+              message: {
+                ...message,
+                mentions: [],
+                chat_type,
+                chat_id: "oc_" + chat_type,
+                content: JSON.stringify({ text: code }),
+              },
+            },
+          },
+          { needCheck: false },
+        );
+      await deliver("group");
+      await deliver("p2p");
+    },
+  );
+  const owner = await verifyOwner(
+    feishuSource(app_id, "unused"),
+    (value) => (code = value),
+    AbortSignal.timeout(3000),
+  );
+  assert.match(code, /^paseo-[0-9a-f]{20}$/);
+  assert.deepEqual(owner, {
+    channel: "feishu",
+    accountId: app_id,
+    tenantId: tenant_key,
+    userId: "ou_person",
+    chatId: "oc_p2p",
+  });
+  assert.equal(closed.mock.callCount(), 1);
+});
+
+test("one-time verification isolates channels and bot accounts even with identical native IDs", async () => {
+  const expected = {
+    channel: "fixture",
+    accountId: "bot",
+    tenantId: null,
+    chatId: "same",
+    userId: "same",
+  };
+  let code = "",
+    closed = 0;
+  const result = await verifyOwner(
+    {
+      ...expected,
+      listen(ready, receive) {
+        ready();
+        receive({ ...expected, channel: "other" }, code);
+        receive({ ...expected, accountId: "other" }, code);
+        receive({ ...expected, userId: "wrong" }, "old-" + code);
+        receive(expected, code);
+        receive({ ...expected, userId: "late" }, code);
+        return () => closed++;
+      },
+    },
+    (value) => (code = value),
+    AbortSignal.timeout(1000),
+  );
+  assert.deepEqual(result, expected);
+  assert.equal(closed, 1);
+  const abort = new AbortController();
+  await assert.rejects(
+    verifyOwner(
+      {
+        ...expected,
+        listen() {
+          abort.abort();
+          return () => closed++;
+        },
+      },
+      () => {},
+      abort.signal,
+    ),
+    /pairing_cancelled/,
+  );
+  assert.equal(closed, 2);
 });

@@ -2,7 +2,7 @@ import { z } from "zod";
 import { allowedSender, type Config, type Route } from "./config.js";
 import type { Incoming } from "./store.js";
 
-const eventSchema = z.object({
+export const eventSchema = z.object({
   app_id: z.string().min(1),
   tenant_key: z.string().min(1),
   sender: z.object({

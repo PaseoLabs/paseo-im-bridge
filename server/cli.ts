@@ -14,6 +14,7 @@ import { inspectFeishu } from "./diagnostics.js";
 import { Store, acquireLease } from "./store.js";
 
 const help = `paseo-im-bridge
+  setup                                Pair a new Feishu bot with one local agent
   inspect-feishu [--config FILE]         Read-only permissions and configured group bots
   doctor [--config FILE]                 Read-only Paseo identity check
   token --token-file FILE              Create a new private outbound token; never print it
@@ -56,6 +57,10 @@ async function main(): Promise<void> {
   if (args.help || !command || command === "help") {
     console.log(help);
     return;
+  }
+  if (command === "setup") {
+    if (args.config) throw new Error("default_setup_only");
+    return (await import("./setup.js")).setup();
   }
   if (command === "token") {
     const file = resolve(required(args["token-file"]));

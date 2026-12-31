@@ -1,6 +1,6 @@
 {
   "name": "paseo-im-bridge",
-  "version": "0.1.0",
+  "version": "0.1.0-beta.1",
   "private": true,
   "type": "module",
   "engines": {
@@ -17,13 +17,14 @@
     "typecheck": "tsc -p tsconfig.plugin.json && tsc -p tsconfig.client.json",
     "lint": "oxlint index.client.tsx index.server.ts shared server",
     "format": "oxfmt index.client.tsx index.server.ts shared server test",
-    "format:check": "oxfmt --check index.client.tsx index.server.ts shared server test"
+    "format:check": "oxfmt --check index.client.tsx index.server.ts shared server test",
+    "setup": "tsx server/cli.ts setup"
   },
   "dependencies": {
     "@getpaseo/client": "0.22.4",
     "@larksuiteoapi/node-sdk": "1.76.0",
     "@modelcontextprotocol/sdk": "1.32.2",
-    "axios": "1.20.0",
+    "axios": "1.23.0",
     "zod": "^4.3.6"
   },
   "devDependencies": {
@@ -43,5 +44,9 @@
     "type": "git",
     "url": "git+https://github.com/PaseoLabs/paseo-im-bridge.git"
   },
-  "license": "MIT"
+  "license": "MIT",
+  "overrides": {
+    "ws@8.23.2": "8.23.4",
+    "semver@7.8.5": "7.8.6"
+  }
 }

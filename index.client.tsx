@@ -9,7 +9,8 @@ import { View, Text, Pressable, Switch } from "react-native";
 import { preferences, statusRpc } from "./shared/status.js";
 
 const faults: Record<string, string> = {
-  check_config: "请在主机检查 config.json，然后重载插件。",
+  check_config:
+    "首次使用请在主机的插件源码目录运行 npm run setup。已有配置请检查 config.json，然后重载插件。",
   wrong_paseo_host: "配置指向另一台 Paseo 主机，未启动连接。",
   bridge_already_running: "已有实例占用状态库。请停用旧服务。",
   port_in_use: "兼容端口正被占用。请检查旧服务。",
@@ -102,14 +103,19 @@ export function BridgeSettings({ theme, layout, host, navigation }: PluginSurfac
                 {faults[channel.fault] ?? channel.fault}
               </Text>
             )}
+            {channel.ready && channel.routes.length === 1 && channel.routes[0]?.type === "p2p" && (
+              <Text style={muted}>
+                用已授权的飞书账号私聊机器人，例如「请回复连接成功」。答复会自动发回原对话。
+              </Text>
+            )}
             {channel.routes.map((route) => (
               <View
-                key={route.id}
+                key={route.type === "p2p" && route.id === "personal" ? "默认私聊" : route.id}
                 style={{ borderTopWidth: 1, borderTopColor: c.border, paddingTop: 12, gap: 7 }}
               >
                 <View style={{ ...line, flexWrap: "wrap" }}>
                   <Text selectable style={title}>
-                    {route.id}
+                    {route.type === "p2p" && route.id === "personal" ? "默认私聊" : route.id}
                   </Text>
                   <Text style={muted}>
                     {route.type === "p2p"

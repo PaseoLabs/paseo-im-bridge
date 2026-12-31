@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { normalizeEvent, privateMessageParts } from "../server/inbound.js";
+import { agentPrompt, normalizeEvent, privateMessageParts } from "../server/inbound.js";
 import { messageContent } from "../server/feishu.js";
 import { config, event, type InboundFixture } from "./helpers.js";
 const cfg = config("/unused");
@@ -13,6 +13,10 @@ test("private messages without mentions or replies are accepted for the configur
   input.message.content = JSON.stringify({ text: "你好" });
   const accepted = normalizeEvent(input, privateConfig, "ou_self")!;
   assert.equal(accepted.incoming.text, "你好");
+  const prompt = agentPrompt(accepted.incoming, "inquiry");
+  assert.match(prompt, /Bridge posts your final response/);
+  assert.match(prompt, /Do not send the same answer/);
+  assert.doesNotMatch(prompt, /send-feishu-message/);
   assert.equal(accepted.incoming.conversation, input.message.message_id);
   assert.deepEqual(accepted.route.agent, { kind: "existing", agentId: "agent-a" });
 });
