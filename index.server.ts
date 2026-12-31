@@ -1,5 +1,5 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
-import { preferences, statusRpc, groupRpc } from "./shared/status.js";
+import { preferences, statusRpc, groupRpc, diagnoseRpc } from "./shared/status.js";
 import { connectRpc, type Management } from "./shared/connect.js";
 import { Connections, describe } from "./server/connect.js";
 import { configurationPath, pluginConfig } from "./server/plugin-config.js";
@@ -63,6 +63,13 @@ export default function contribute(server: PluginServerContext) {
   server.handle(groupRpc, async ({ id, action }) => ({
     changed: runtime?.changeGroup(id, action) ?? false,
   }));
+  server.handle(diagnoseRpc, async () => {
+    if (management.kind === "new") return { state: "unconfigured" as const };
+    const current = runtime;
+    if (!current || switching || stopped) return { state: "unavailable" as const };
+    const result = await current.diagnose();
+    return runtime === current && !stopped ? result : { state: "unavailable" as const };
+  });
   server.handle(statusRpc, async () => ({
     management,
     channels: [

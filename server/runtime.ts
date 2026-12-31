@@ -1,4 +1,4 @@
-import type { ChannelSnapshot } from "../shared/status.js";
+import type { ChannelSnapshot, Diagnosis } from "../shared/status.js";
 import type { Config } from "./config.js";
 import type { Log } from "./worker.js";
 import { pluginOptions } from "./plugin-config.js";
@@ -131,6 +131,15 @@ export class FeishuRuntime implements ChannelRuntime {
         };
       }),
     };
+  }
+
+  private checking?: Promise<Diagnosis>;
+  async diagnose(): Promise<Diagnosis> {
+    if (!this.current || this.stop.signal.aborted) return { state: "unavailable" };
+    this.checking ??= this.current.diagnose().finally(() => {
+      delete this.checking;
+    });
+    return this.checking;
   }
 
   changeGroup(id: string, action: "approve" | "block" | "restore") {

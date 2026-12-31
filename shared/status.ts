@@ -68,3 +68,29 @@ export const groupRpc = defineRpc({
   input: z.object({ id: z.string(), action: z.enum(["approve", "block", "restore"]) }).strict(),
   output: z.object({ changed: z.boolean() }),
 });
+
+// Keep host identifiers, credentials and upstream errors out of diagnostic responses.
+const probe = z.enum(["ok", "failed", "unknown"]);
+export const diagnosis = z.discriminatedUnion("state", [
+  z.object({ state: z.literal("unconfigured") }),
+  z.object({ state: z.literal("unavailable") }),
+  z.object({
+    state: z.literal("checked"),
+    host: probe,
+    socket: probe,
+    bot: probe,
+    permissions: probe,
+    missing: z.array(z.string()),
+    sessions: probe.optional(),
+    workspace: probe.optional(),
+    groups: z.boolean(),
+  }),
+]);
+export type Diagnosis = z.infer<typeof diagnosis>;
+
+// Like settings changes, manual checks require daemon.manage.
+export const diagnoseRpc = defineRpc({
+  name: "bridge.diagnose",
+  input: z.object({}).strict(),
+  output: diagnosis,
+});

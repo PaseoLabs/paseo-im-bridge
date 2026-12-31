@@ -1,0 +1,229 @@
+import { useRpc, type PluginSurfaceProps } from "@getpaseo/plugin/client";
+import { useState } from "react";
+import { Pressable, Text, View } from "react-native";
+import { diagnoseRpc, type Diagnosis } from "../shared/status.js";
+
+type Props = Pick<PluginSurfaceProps, "theme"> & {
+  heading: string;
+  english: boolean;
+  refresh: () => void;
+  pending: number;
+};
+
+export function ConnectionCheck({ theme, heading, english, refresh, pending }: Props) {
+  const diagnose = useRpc(diagnoseRpc);
+  const [busy, setBusy] = useState(false);
+  const [report, setReport] = useState<{ time: string; data: Diagnosis | null }>();
+  const t = (zh: string, en: string) => (english ? en : zh);
+  const c = theme.colors;
+  const text = { fontSize: theme.fontSize?.base ?? 14, color: c.foreground };
+  const muted = { fontSize: theme.fontSize?.sm ?? 12, color: c.foregroundMuted };
+  const line = {
+    flexDirection: "row" as const,
+    alignItems: "center" as const,
+    justifyContent: "space-between" as const,
+    flexWrap: "wrap" as const,
+    gap: 8,
+  };
+  async function check() {
+    if (busy) return;
+    setBusy(true);
+    setReport(undefined);
+    refresh();
+    try {
+      const data = await diagnose({});
+      setReport({
+        data,
+        time: new Date().toLocaleTimeString(english ? "en-GB" : "zh-CN", { hour12: false }),
+      });
+    } catch {
+      setReport({
+        data: null,
+        time: new Date().toLocaleTimeString(english ? "en-GB" : "zh-CN", { hour12: false }),
+      });
+    } finally {
+      setBusy(false);
+    }
+  }
+  function result(data: Diagnosis | null) {
+    if (!data)
+      return (
+        <Text style={{ ...text, color: c.statusDanger }}>
+          {t(
+            "未能完成自检，请检查主机连接后重试。",
+            "Could not run checks. Check your host connection and try again.",
+          )}
+        </Text>
+      );
+    if (data.state === "unconfigured")
+      return (
+        <Text style={text}>
+          {t(
+            "还没有连接飞书。请先在下方完成机器人设置。",
+            "Connect your Feishu bot below before running checks.",
+          )}
+        </Text>
+      );
+    if (data.state === "unavailable")
+      return (
+        <Text style={text}>
+          {t(
+            "插件服务尚未就绪。请查看下方的连接状态和错误提示，恢复后再检查。",
+            "The service is not ready. Check the connection details below and retry when ready.",
+          )}
+        </Text>
+      );
+    const features: Record<string, string> = {
+      "im:message:send_as_bot": t("发送回复", "Send replies"),
+      "im:message:readonly": t("读取消息和附件", "Read messages and attachments"),
+      "im:message.p2p_msg:readonly": t("接收私聊", "Receive direct messages"),
+      "im:message.group_at_msg:readonly": t("接收群内 @ 提及", "Receive group mentions"),
+      "im:message:update": t("更新进度卡", "Update progress cards"),
+    };
+    const rows = [
+      [
+        data.host,
+        t("Paseo 主机", "Paseo host"),
+        t(
+          "确认主机在线，配置指向当前主机。",
+          "Check that the host is online and the configured host matches.",
+        ),
+      ],
+      [
+        data.socket,
+        t("飞书长连接", "Event connection"),
+        t(
+          "检查网络和飞书长连接设置，等待机器人重新连接。",
+          "Check networking and long connection settings, then wait for reconnection.",
+        ),
+      ],
+      [
+        data.bot,
+        t("机器人身份", "Bot identity"),
+        t(
+          "请核对 App ID、凭据以及机器人能力是否已启用。",
+          "Check the App ID and credentials and make sure the bot is enabled.",
+        ),
+      ],
+      [
+        data.permissions,
+        t("消息权限", "Message permissions"),
+        data.permissions === "unknown"
+          ? t(
+              "无法读取授权列表，请在开放平台核对应用身份权限。",
+              "Could not read grants. Check app permissions in the developer console.",
+            )
+          : t(
+              "请核对以下权限或等效授权，变更后重新发布应用。",
+              "Check these scopes or equivalent grants. Publish the app after changes.",
+            ) +
+            "\n" +
+            data.missing
+              .map((scope) => (features[scope] ? features[scope] + "\n" + scope : scope))
+              .join("\n"),
+      ],
+      [
+        data.sessions,
+        t("固定会话", "Linked sessions"),
+        t(
+          "检查绑定的会话及工作区是否仍可用，必要时重新选择。",
+          "Check that the linked sessions and workspaces are available. Select a new destination if needed.",
+        ),
+      ],
+      [
+        data.workspace,
+        t("群聊工作区", "Group workspace"),
+        t(
+          "检查共享工作区是否已归档或迁移，必要时重新选择。",
+          "Check whether the shared workspace was archived or moved. Select it again if needed.",
+        ),
+      ],
+    ] as const;
+    const passed = rows.filter(([state]) => state === "ok").map(([, label]) => label);
+    return (
+      <>
+        {rows.map(([state, label, hint]) =>
+          !state || state === "ok" ? null : (
+            <View key={label} style={{ gap: 4 }}>
+              <Text
+                style={{
+                  ...text,
+                  color: state === "failed" ? c.statusDanger : c.statusWarning,
+                  fontWeight: "600",
+                }}
+              >
+                {label} ·{" "}
+                {state === "failed" ? t("需处理", "Needs attention") : t("未确认", "Unverified")}
+              </Text>
+              <Text selectable style={muted}>
+                {hint}
+              </Text>
+            </View>
+          ),
+        )}
+        {!!pending && (
+          <Text style={{ ...text, color: c.statusWarning }}>
+            {t("待确认群聊", "Groups pending approval")} · {pending} ·{" "}
+            {t("请在下方核对目标群。", "Review the groups below.")}
+          </Text>
+        )}
+        {!!passed.length && (
+          <Text style={{ ...text, color: c.statusSuccess }}>
+            {t("已通过", "Passed")} · {passed.join(english ? ", " : "、")}
+          </Text>
+        )}
+        <Text selectable style={muted}>
+          {t(
+            "自检不发送消息。若收不到回复，请在开放平台确认应用已发布并订阅 im.message.receive_v1。",
+            "No message was sent. If replies are missing, verify that the app is published and subscribed to im.message.receive_v1.",
+          )}
+          {data.groups
+            ? t(" 群聊请在新话题中 @ 机器人。", " In groups, mention the bot in a new topic.")
+            : ""}
+        </Text>
+      </>
+    );
+  }
+  return (
+    <>
+      <View style={line}>
+        <Text style={{ ...text, fontSize: theme.fontSize?.lg ?? 16, fontWeight: "600" }}>
+          {heading}
+        </Text>
+        <Pressable
+          accessibilityRole="button"
+          accessibilityState={{ disabled: busy, busy }}
+          hitSlop={8}
+          disabled={busy}
+          onPress={() => void check()}
+        >
+          <Text style={{ ...text, color: c.accent }}>
+            {busy ? t("检查中…", "Checking…") : t("连接自检", "Check connection")}
+          </Text>
+        </Pressable>
+      </View>
+      {report && (
+        <View
+          style={{
+            gap: 10,
+            padding: 12,
+            borderWidth: 1,
+            borderColor: c.border,
+            borderRadius: 12,
+            backgroundColor: c.surface1,
+          }}
+        >
+          <View style={line}>
+            <Text style={{ ...text, fontWeight: "600" }}>
+              {t("自检结果", "Check results")} · {report.time}
+            </Text>
+            <Pressable accessibilityRole="button" hitSlop={8} onPress={() => setReport(undefined)}>
+              <Text style={{ ...text, color: c.accent }}>{t("收起", "Dismiss")}</Text>
+            </Pressable>
+          </View>
+          {result(report.data)}
+        </View>
+      )}
+    </>
+  );
+}

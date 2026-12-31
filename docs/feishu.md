@@ -82,7 +82,9 @@ paseo plugin ls im-bridge
 paseo plugin logs im-bridge
 ```
 
-Open **Connections** in the IM Bridge settings. Look for **Connected** next to the service name. Send the bot a private message from an authorized account and verify the reply in the linked Paseo session.
+Open **IM Bridge → Settings → Connections** and choose **Check connection**. It checks the current host, event connection, bot identity and app permissions. It also checks fixed sessions and a shared group workspace when configured. An **Unverified** result means the check could not confirm the state. For **Needs attention**, follow the hint, publish any Feishu permission changes, then check again.
+
+The check sends no messages and cannot verify event subscriptions or app publication. If replies are missing, confirm that the published app subscribes to `im.message.receive_v1`. Send a new message from an authorized account or mention the bot in a new group topic.
 
 For read-only diagnostics, build the optional CLI from the checkout. The first command after the build verifies host identity and credential loading. The second checks app permissions and group bots.
 

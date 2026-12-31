@@ -4,7 +4,7 @@ import { reviewLogin } from "./private-queries.js";
 import { memoryIntent } from "./assistant.js";
 import { workspaceIntent } from "./workspaces.js";
 import { allowedTaskSender } from "./config.js";
-import { inspectFeishu } from "./diagnostics.js";
+import { inspectFeishu, diagnoseConnection } from "./diagnostics.js";
 import { taskProgress } from "./progress.js";
 import { TaskFeedback } from "./feedback.js";
 import { Store, acquireLease } from "./store.js";
@@ -27,6 +27,7 @@ export function stateIdentity(config: Config): string {
 }
 export interface BridgeService {
   context: BridgeContext;
+  diagnose(): ReturnType<typeof diagnoseConnection>;
   groups: AutoGroups;
   groupName(chatId: string): Promise<string | undefined>;
   close(pending?: Iterable<Promise<void>>): Promise<void>;
@@ -319,7 +320,13 @@ export async function startService(
     timer = setInterval(tick, 1000);
     tick();
     log("bridge_ready", { port: server ? config.port : 0, routes: config.routes.length });
-    return { context, close, groups, groupName: (chatId) => messages.groupName(chatId) };
+    return {
+      context,
+      close,
+      groups,
+      diagnose: () => diagnoseConnection(config, messages, agent),
+      groupName: (chatId) => messages.groupName(chatId),
+    };
   } catch (error) {
     await close();
     throw error;

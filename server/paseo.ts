@@ -208,6 +208,15 @@ export class Paseo implements AgentPort {
     }
     if (this.subscriptions.get(agentId) !== watch) throw new Error("timeline_connection_lost");
   }
+  async groupWorkspaceAvailable(id: string, cwd: string) {
+    const client = this.verified();
+    const list = await client.fetchWorkspaces({
+      filter: { idPrefix: id, includeBackground: false, includeInternal: false },
+      page: { limit: 1 },
+    });
+    if (this.verified() !== client) throw new Error("paseo_connection_changed");
+    return list.entries.some((w) => w.id === id && visible(w) && w.workspaceDirectory === cwd);
+  }
   async describe(
     agentId: string,
     projectId?: string,
@@ -544,25 +553,13 @@ export class Paseo implements AgentPort {
       throw new DestinationUnavailableError("agent_not_authorized");
     const agentId = knownId ?? defaultId;
     if (!agentId) throw new DestinationUnavailableError("agent_not_authorized");
-    if (route.automaticWorkspaceId) {
-      const list = await client.fetchWorkspaces({
-        filter: {
-          idPrefix: route.automaticWorkspaceId,
-          includeBackground: false,
-          includeInternal: false,
-        },
-        page: { limit: 1 },
-      });
-      const workspace = list.entries.find((w) => w.id === route.automaticWorkspaceId);
-      if (
-        !workspace ||
-        !visible(workspace) ||
-        route.agent?.kind !== "per-thread" ||
-        workspace.workspaceDirectory !== route.agent.cwd ||
-        this.verified() !== client
-      )
-        throw new DestinationUnavailableError("agent_not_authorized");
-    }
+    if (
+      route.automaticWorkspaceId &&
+      (route.agent?.kind !== "per-thread" ||
+        !(await this.groupWorkspaceAvailable(route.automaticWorkspaceId, route.agent.cwd)) ||
+        this.verified() !== client)
+    )
+      throw new DestinationUnavailableError("agent_not_authorized");
     let found = await lookupAgent(client, agentId);
     if (!found && !knownId && route.agent?.kind === "per-thread") {
       const agent = await client.createAgent({

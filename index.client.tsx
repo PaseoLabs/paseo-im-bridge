@@ -1,3 +1,4 @@
+import { ConnectionCheck } from "./client/diagnosis.js";
 import {
   defineTranslations,
   useTranslation,
@@ -26,6 +27,9 @@ const faults: Record<string, string> = {
   private_env_required: "请将 bridge.env 的权限设为 600。",
   app_identity_mismatch: "凭据文件与配置中的应用不一致。",
   missing_credential: "请检查主机的 bridge.env 和渠道凭据。",
+  feishu_bot_identity_failed: "无法核实飞书机器人，请检查应用凭据和机器人是否已启用。",
+  feishu_connection_failed: "飞书长连接失败，请检查网络、应用发布状态和长连接设置。",
+  feishu_startup_failed: "飞书连接未启动，请检查应用凭据及主机网络。",
   startup_failed: "请检查主机连接、应用凭据和兼容配置。",
 };
 const labels: Record<string, string> = {
@@ -148,19 +152,21 @@ export function BridgeSettings({ theme, layout, host, navigation }: PluginSurfac
   );
   return (
     <View style={{ gap: 16, paddingBottom: 16, backgroundColor: c.surface0 }}>
-      <View style={line}>
+      {editing ? (
         <Text style={{ ...title, fontSize: theme.fontSize?.lg ?? 16 }}>{translate("title")}</Text>
-        <Pressable
-          accessibilityRole="button"
-          onPress={() => void query.refetch()}
-          disabled={query.isFetching}
-          hitSlop={8}
-        >
-          <Text style={{ fontSize: base, color: c.accent }}>
-            {query.isFetching ? t("刷新中…", "Checking…") : t("检查连接", "Check status")}
-          </Text>
-        </Pressable>
-      </View>
+      ) : (
+        <ConnectionCheck
+          key={host.id + ":" + (info?.revision ?? info?.kind ?? "")}
+          theme={theme}
+          english={english}
+          heading={translate("title")}
+          pending={
+            query.data?.channels[0]?.groupDefaults?.groups.filter((g) => g.state === "pending")
+              .length ?? 0
+          }
+          refresh={() => void query.refetch()}
+        />
+      )}
       {query.isError && (
         <Text style={{ ...muted, color: c.statusDanger }}>
           {t(

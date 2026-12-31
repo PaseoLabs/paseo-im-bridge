@@ -1,7 +1,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { inspectFeishu, permissions } from "../server/diagnostics.js";
-import { config } from "./helpers.js";
+import { diagnosis } from "../shared/status.js";
+import { DestinationUnavailableError } from "../server/source.js";
+import { diagnoseConnection, inspectFeishu, permissions } from "../server/diagnostics.js";
+import { config, identity } from "./helpers.js";
 import type { Client } from "@larksuiteoapi/node-sdk";
 
 test("read-only discovery excludes self, paginates, and never authorizes a candidate", async () => {
@@ -82,4 +84,116 @@ test("no route requests permission to recall messages", () => {
   assert.equal(hasRecall(), false);
   route.chatType = "p2p";
   assert.equal(hasRecall(), false);
+});
+
+function checks() {
+  const cfg = config("/unused");
+  const calls: string[] = [];
+  const scopes = ["im:message", "im:message.group_at_msg:readonly"].map((scope_name) => ({
+    scope_name,
+    scope_type: "tenant",
+    grant_status: 1,
+  }));
+  const identityResponse = { code: 0, bot: { open_id: "ou_self" } };
+  const list = async () => {
+    calls.push("scopes");
+    return { code: 0, data: { scopes } };
+  };
+  const request = async ({ method, url }: { method: string; url: string }) => {
+    calls.push(method + " " + url);
+    return identityResponse;
+  };
+  const messages = {
+    botOpenId: "ou_self",
+    status: () => "connected",
+    client: { request, application: { v6: { scope: { list } } } } as unknown as Client,
+  };
+  const agent = {
+    capabilities: () => ({ connected: true }),
+    describe: async (id: string) => {
+      calls.push("session");
+      return identity(id);
+    },
+    groupWorkspaceAvailable: async () => {
+      calls.push("workspace");
+      return true;
+    },
+  };
+  return { cfg, calls, messages, agent, scopes };
+}
+
+test("connection checks only read app permissions, bot identity and fixed targets", async () => {
+  const { cfg, messages, agent, calls } = checks();
+  cfg.routes[0]!.chatType = "p2p";
+  const result = await diagnoseConnection(cfg, messages, agent);
+  assert.deepEqual(result, {
+    state: "checked",
+    host: "ok",
+    socket: "ok",
+    bot: "ok",
+    permissions: "ok",
+    missing: [],
+    sessions: "ok",
+    groups: false,
+  });
+  assert.deepEqual(calls.sort(), ["GET /open-apis/bot/v3/info", "scopes", "session"]);
+  assert.deepEqual(diagnosis.parse(result), result);
+});
+
+test("group-only setup checks group grants and shared workspace before any group joins", async () => {
+  const { cfg, messages, agent, calls, scopes } = checks();
+  cfg.routes = [];
+  cfg.groupDefaults = {
+    workspaceId: "w",
+    cwd: "/private",
+    ownerId: "ou_owner",
+    memberIds: [],
+    access: "owner",
+    requireConfirmation: true,
+  };
+  scopes[1]!.scope_type = "user";
+  agent.groupWorkspaceAvailable = async () => false;
+  const result = await diagnoseConnection(cfg, messages, agent);
+  assert.deepEqual(result.missing, ["im:message.group_at_msg:readonly"]);
+  assert.equal(result.permissions, "failed");
+  assert.equal(result.workspace, "failed");
+  assert.equal(result.sessions, undefined);
+  assert.equal(calls.includes("session"), false);
+  assert.doesNotMatch(JSON.stringify(result), /ou_owner|private|ou_self/);
+});
+
+test("an offline host and slow scope API cannot turn an unknown grant into a missing one", async () => {
+  const { cfg, messages, agent, calls } = checks();
+  agent.capabilities = () => ({ connected: false });
+  messages.status = () => "reconnecting";
+  messages.botOpenId = "other";
+  messages.client.application.v6.scope.list = () => new Promise(() => {});
+  const result = await diagnoseConnection(cfg, messages, agent, 20);
+  assert.equal(result.host, "failed");
+  assert.equal(result.socket, "failed");
+  assert.equal(result.bot, "failed");
+  assert.equal(result.sessions, "unknown");
+  assert.equal(calls.includes("session"), false);
+  assert.equal(result.permissions, "unknown");
+  assert.deepEqual(result.missing, []);
+});
+
+test("failed requests stay private and an archived session differs from a lookup error", async () => {
+  const { cfg, messages, agent } = checks();
+  messages.client.request = async () => {
+    throw Error("sensitive");
+  };
+  messages.client.application.v6.scope.list = async () => ({ code: 999, msg: "sensitive" });
+  agent.describe = async () => {
+    throw new DestinationUnavailableError("agent_unavailable");
+  };
+  const result = await diagnoseConnection(cfg, messages, agent);
+  assert.equal(result.bot, "unknown");
+  assert.equal(result.permissions, "unknown");
+  assert.equal(result.sessions, "failed");
+  assert.doesNotMatch(JSON.stringify(result), /sensitive|agent-a|ou_self/);
+  agent.describe = async () => {
+    throw new Error("sensitive");
+  };
+  assert.equal((await diagnoseConnection(cfg, messages, agent)).sessions, "unknown");
 });
