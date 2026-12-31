@@ -1,5 +1,11 @@
 # Changes
 
+## 0.2.0 (unreleased)
+
+- Find a linked session from recent incoming or outgoing activity in each chat. The last ten events omit message content and sender details.
+- Identify archived sessions with **Check connection**. On supported hosts, confirm before unarchiving a linked private session and checking again. Group sessions remain manual.
+- Upgrade and rollback require no database or configuration changes.
+
 ## 0.1.1
 
 - Choose **Check connection** in settings to diagnose host connectivity, Feishu permissions, bot identity and linked destinations without sending a message.

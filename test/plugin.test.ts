@@ -1005,3 +1005,42 @@ test("turning group access off and on never resumes older chats silently", (t) =
   assert.notEqual(record.id, original.id);
   assert.equal(restored.receive(input), undefined);
 });
+
+test("recent activity is scoped to active routes and omits message content, senders and errors", async (t) => {
+  const { cfg, path } = fixture(t);
+  const runtime = new FeishuRuntime(cfg, path, () => {});
+  const route = cfg.routes[0]!.id;
+  assert.equal(runtime.activity(route), null);
+  const rows = Array.from({ length: 15 }, (_, i) => ({
+    direction: i % 2 ? "inbox" : "outbox",
+    createdAt: 100 - i,
+    state: "queued",
+    agentId: i ? "a" : null,
+    text: "secret",
+    error: "sensitive",
+    senderId: "person",
+    messageId: "om_internal",
+  }));
+  let calls = 0;
+  Reflect.set(runtime, "current", {
+    context: {
+      config: cfg,
+      store: {
+        activity: (id: string) => {
+          calls++;
+          assert.equal(id, route);
+          return rows;
+        },
+      },
+    },
+  });
+  assert.equal(runtime.activity("inactive"), null);
+  const result = runtime.activity(route);
+  assert.equal(result?.length, 10);
+  assert.deepEqual(result?.[0], { direction: "outbox", at: 100, state: "queued", agent: null });
+  assert.deepEqual(result?.[1], { direction: "inbox", at: 99, state: "queued", agent: "a" });
+  assert.doesNotMatch(JSON.stringify(result), /secret|sensitive|person|om_internal/);
+  cfg.routes = [];
+  assert.equal(runtime.activity(route), null);
+  assert.equal(calls, 1);
+});

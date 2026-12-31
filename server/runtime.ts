@@ -122,6 +122,7 @@ export class FeishuRuntime implements ChannelRuntime {
           active: (counts["inbox.running"] ?? 0) + (counts["inbox.dispatching"] ?? 0),
           queued: (counts["inbox.queued"] ?? 0) + (counts["outbox.queued"] ?? 0),
           attention: issues.length,
+          hasActivity: Object.values(counts).some((n) => n > 0),
           issues: issues.slice(0, 5).map((item) => ({
             state: String(item.state),
             direction: String(item.direction),
@@ -133,9 +134,46 @@ export class FeishuRuntime implements ChannelRuntime {
     };
   }
 
+  activity(id: string) {
+    const ctx = this.current?.context;
+    if (!ctx || this.stop.signal.aborted || !ctx.config.routes.some((r) => r.id === id))
+      return null;
+    return ctx.store
+      .activity(id)
+      .slice(0, 10)
+      .map((row) => ({
+        direction: row.direction === "inbox" ? ("inbox" as const) : ("outbox" as const),
+        state: String(row.state),
+        at: Number(row.createdAt),
+        agent: typeof row.agentId === "string" ? row.agentId : null,
+      }));
+  }
+
+  private restoring = false;
+  async restoreSession(ticket: string) {
+    const service = this.current;
+    if (!service || this.stop.signal.aborted || this.checking || this.restoring) return false;
+    this.restoring = true;
+    const pending = service.restoreSession(ticket);
+    const drain = pending.then(
+      () => {},
+      () => {},
+    );
+    this.calls.add(drain);
+    try {
+      return await pending;
+    } catch {
+      return false;
+    } finally {
+      this.calls.delete(drain);
+      this.restoring = false;
+    }
+  }
+
   private checking?: Promise<Diagnosis>;
   async diagnose(): Promise<Diagnosis> {
-    if (!this.current || this.stop.signal.aborted) return { state: "unavailable" };
+    if (!this.current || this.stop.signal.aborted || this.restoring)
+      return { state: "unavailable" };
     this.checking ??= this.current.diagnose().finally(() => {
       delete this.checking;
     });

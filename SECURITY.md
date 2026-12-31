@@ -8,6 +8,8 @@ Use the setup page only on a trusted device over a protected connection to a tru
 
 The setup code grants access to the person who sends it once you confirm. Keep it private. Close setup if it appears in another chat. Use one event consumer per app. During setup, messages other than the verification code are discarded.
 
+Settings can show recent event times, states and linked session IDs. Connection checks read session titles for archived targets. Host administrators can explicitly unarchive a fixed private session on supported hosts. Confirm the intended session before restoring access. To revoke access, disable the bridge or remove the binding. Archiving an agent leaves its binding in place.
+
 The plugin runs with the daemon account’s access. Keep the configuration directory private, with mode 600 for the configuration and credential files. Chat text and attachments can reach your model provider. SQLite retains messages, chat bindings and delivery records without automatic expiry. Deleting the database removes duplicate protection. Protect backups as you would the original files.
 
 ## Disconnect or roll back

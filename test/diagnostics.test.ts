@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { diagnosis } from "../shared/status.js";
 import { DestinationUnavailableError } from "../server/source.js";
 import { diagnoseConnection, inspectFeishu, permissions } from "../server/diagnostics.js";
-import { config, identity } from "./helpers.js";
+import { config } from "./helpers.js";
 import type { Client } from "@larksuiteoapi/node-sdk";
 
 test("read-only discovery excludes self, paginates, and never authorizes a candidate", async () => {
@@ -110,9 +110,9 @@ function checks() {
   };
   const agent = {
     capabilities: () => ({ connected: true }),
-    describe: async (id: string) => {
+    checkSession: async (): Promise<{ label: string; ticket?: string } | undefined> => {
       calls.push("session");
-      return identity(id);
+      return undefined;
     },
     groupWorkspaceAvailable: async () => {
       calls.push("workspace");
@@ -178,13 +178,13 @@ test("an offline host and slow scope API cannot turn an unknown grant into a mis
   assert.deepEqual(result.missing, []);
 });
 
-test("failed requests stay private and an archived session differs from a lookup error", async () => {
+test("failed requests stay private and an unavailable session differs from a lookup error", async () => {
   const { cfg, messages, agent } = checks();
   messages.client.request = async () => {
     throw Error("sensitive");
   };
   messages.client.application.v6.scope.list = async () => ({ code: 999, msg: "sensitive" });
-  agent.describe = async () => {
+  agent.checkSession = async () => {
     throw new DestinationUnavailableError("agent_unavailable");
   };
   const result = await diagnoseConnection(cfg, messages, agent);
@@ -192,8 +192,28 @@ test("failed requests stay private and an archived session differs from a lookup
   assert.equal(result.permissions, "unknown");
   assert.equal(result.sessions, "failed");
   assert.doesNotMatch(JSON.stringify(result), /sensitive|agent-a|ou_self/);
-  agent.describe = async () => {
+  agent.checkSession = async () => {
     throw new Error("sensitive");
   };
   assert.equal((await diagnoseConnection(cfg, messages, agent)).sessions, "unknown");
+});
+
+test("an archived target is actionable even when another lookup fails", async () => {
+  const { cfg, messages, agent } = checks();
+  cfg.routes.push({
+    ...cfg.routes[0]!,
+    id: "second",
+    agent: { kind: "existing", agentId: "other" },
+  });
+  let calls = 0;
+  agent.checkSession = async () => {
+    if (calls++ === 0) throw new Error("sensitive");
+    return { label: "Chat · 01234567", ticket: "d6427dd1-bf3e-4d48-8b1a-dc7c9c67fe8d" };
+  };
+  const report = diagnosis.parse(await diagnoseConnection(cfg, messages, agent));
+  assert.equal(report.state, "checked");
+  assert.equal(report.sessions, "failed");
+  assert.equal(report.otherSessions, "unknown");
+  assert.equal(report.archived?.[0]?.label, "Chat · 01234567");
+  assert.doesNotMatch(JSON.stringify(report), /sensitive|agent-a|ou_self/);
 });

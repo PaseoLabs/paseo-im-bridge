@@ -1,5 +1,12 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
-import { preferences, statusRpc, groupRpc, diagnoseRpc } from "./shared/status.js";
+import {
+  preferences,
+  statusRpc,
+  groupRpc,
+  diagnoseRpc,
+  restoreRpc,
+  activityRpc,
+} from "./shared/status.js";
 import { connectRpc, type Management } from "./shared/connect.js";
 import { Connections, describe } from "./server/connect.js";
 import { configurationPath, pluginConfig } from "./server/plugin-config.js";
@@ -62,6 +69,12 @@ export default function contribute(server: PluginServerContext) {
   );
   server.handle(groupRpc, async ({ id, action }) => ({
     changed: runtime?.changeGroup(id, action) ?? false,
+  }));
+  server.handle(activityRpc, async ({ route }) => ({
+    events: stopped || switching ? null : (runtime?.activity(route) ?? null),
+  }));
+  server.handle(restoreRpc, async ({ ticket }) => ({
+    restored: !stopped && !switching && !!runtime && (await runtime.restoreSession(ticket)),
   }));
   server.handle(diagnoseRpc, async () => {
     if (management.kind === "new") return { state: "unconfigured" as const };

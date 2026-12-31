@@ -38,6 +38,12 @@ Private messages use the model and reasoning level of the session you select. To
 
 For a new group topic, the wizard uses Codex without specifying a model or reasoning level. Paseo uses the default model in the workspace’s Codex catalog, or the first listed model if none is marked as default. Follow-ups reuse the topic’s session.
 
+## Find a session
+
+Open **Plugins → IM Bridge → Settings**. Expand **Recent activity** under a chat to see up to ten recent events. Choose **Open session** on a linked event. The list shows local time, direction and status without showing message text or sender names. Choose **Refresh** to update it.
+
+If private replies stop, choose **Check connection**. When the linked session is archived, verify its name and short ID before choosing **Unarchive…** and confirming. This restores access for authorized senders. The bridge checks again without replaying messages. If the button is unavailable, open the archived agent in Paseo. Send a new message in Feishu to test delivery.
+
 ## Edit a connection
 
 The editor handles wizard-created connections. Advanced and legacy configurations stay file-managed. Before switching a private session, wait for open tasks to finish. The new session gets a separate binding. The first edit saves the original configuration as `config.json.before-edit`.

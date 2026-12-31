@@ -4,6 +4,8 @@ Message a dedicated Paseo session in Feishu or mention the bot in a group. Each 
 
 The plugin runs on the Paseo host and receives events over a long connection. Replies return to the original chat. Progress cards hide steps and tool activity by default. Settings follow the Paseo app language. For new connections, task status messages use the language of the setup wizard. Existing bots keep Chinese.
 
+Expand **Recent activity** to find a linked session without displaying message content. **Check connection** identifies archived sessions. On supported hosts, you can confirm to unarchive a linked private session.
+
 ## Setup
 
 Use Paseo 0.22.4 or later, Node.js 22.13 or later and the default plugin ID `im-bridge`. Open the plugin settings and choose **Connect Feishu**. Follow the [setup guide](https://github.com/PaseoLabs/paseo-im-bridge/blob/main/README.md#install) to grant permissions and verify your account. Select a private session, a group workspace or both. Ordinary replies require no separate skill.

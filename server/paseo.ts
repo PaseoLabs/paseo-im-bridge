@@ -116,6 +116,7 @@ export class Paseo implements AgentPort {
   async close(): Promise<void> {
     const client = this.client;
     this.client = undefined;
+    this.recovery.clear();
     this.subscriptions.clear();
     if (client) await client.close();
   }
@@ -264,28 +265,33 @@ export class Paseo implements AgentPort {
   }
   private async resolveWorkspace(agentId: string, client = this.verified()) {
     const found = await lookupAgent(client, agentId);
-    if (!found || found.agent.id !== agentId || found.agent.archivedAt || !found.agent.workspaceId)
+    if (!found || found.agent.id !== agentId || found.agent.archivedAt)
       throw new DestinationUnavailableError("agent_unavailable");
+    return this.findWorkspace(found.agent, client);
+  }
+  private async findWorkspace(agent: HostAgent, client: HostClient) {
+    const agentId = agent.id;
+    if (!agent.workspaceId) throw new DestinationUnavailableError("agent_unavailable");
     let cursor: string | undefined;
     const visited = new Set<string>();
     do {
       const workspaces = await client.fetchWorkspaces({
         includeBackground: true,
         filter: {
-          idPrefix: found.agent.workspaceId,
+          idPrefix: agent.workspaceId,
           includeBackground: true,
           includeInternal: true,
         },
         page: { limit: 100, ...(cursor ? { cursor } : {}) },
       });
-      const workspace = workspaces.entries.find((entry) => entry.id === found.agent.workspaceId);
+      const workspace = workspaces.entries.find((entry) => entry.id === agent.workspaceId);
       if (workspace) {
         if (workspace.archivingAt) throw new DestinationUnavailableError("agent_unavailable");
         if (this.verified() !== client) throw new Error("paseo_connection_changed");
         const identity: AgentIdentity = {
           serverId: this.config.paseo.serverId,
           agentId,
-          agentName: found.agent.title || agentId,
+          agentName: agent.title || agentId,
           workspaceId: workspace.id,
           workspaceName: workspace.title || workspace.name,
         };
@@ -299,6 +305,90 @@ export class Paseo implements AgentPort {
     } while (cursor);
     throw new DestinationUnavailableError("agent_unavailable");
   }
+
+  // A confirmation names one observed archive event. Never take an arbitrary agent ID from the UI.
+  private readonly recovery = new Map<
+    string,
+    { ticket: string; expires: number; workspace: string; archivedAt: string; route: string }
+  >();
+  private fixedPrivateRoute(id: string) {
+    return this.config.routes.find(
+      (r) =>
+        r.chatType === "p2p" &&
+        r.assistant !== "managed" &&
+        r.agent?.kind === "existing" &&
+        r.agent.agentId === id,
+    );
+  }
+
+  private async fixedTarget(id: string, client: HostClient) {
+    const agent = (await lookupAgent(client, id))?.agent;
+    if (!agent || agent.id !== id || !agent.workspaceId)
+      throw new DestinationUnavailableError("agent_unavailable");
+    const route = this.fixedPrivateRoute(id);
+    if (route) {
+      const binding = this.store.assistant(id);
+      if (
+        agent.labels?.feishuBridge ||
+        agent.labels?.feishuAssistant ||
+        agent.labels?.feishuConversation ||
+        (binding &&
+          (binding.route !== route.id ||
+            binding.owner !== route.userIds[0] ||
+            (binding.workspace && binding.workspace !== agent.workspaceId)))
+      )
+        throw new DestinationUnavailableError("agent_identity_collision");
+    }
+    const { workspace } = await this.findWorkspace(agent, client);
+    return { agent, workspace, route };
+  }
+
+  async checkSession(id: string) {
+    this.recovery.delete(id);
+    const client = this.verified();
+    const { agent, workspace, route } = await this.fixedTarget(id, client);
+    if (!agent.archivedAt) return;
+    const label =
+      (agent.title || agent.provider || "Paseo").replace(/[\r\n]+/g, " ").slice(0, 80) +
+      " · " +
+      id.slice(0, 8);
+    if (!route || client.getLastServerInfoMessage()?.features?.unarchiveAgent !== true)
+      return { label };
+    const ticket = randomUUID();
+    this.recovery.set(id, {
+      ticket,
+      workspace: workspace.id,
+      archivedAt: agent.archivedAt,
+      route: route.id,
+      expires: Date.now() + 300000,
+    });
+    return { label, ticket };
+  }
+
+  async restoreSession(ticket: string, signal: AbortSignal) {
+    const entry = [...this.recovery].find(([, record]) => record.ticket === ticket);
+    if (!entry) return false;
+    const [id, record] = entry;
+    this.recovery.delete(id);
+    if (signal.aborted || Date.now() >= record.expires) return false;
+    const client = this.verified();
+    const { agent, workspace, route } = await this.fixedTarget(id, client);
+    if (
+      !route ||
+      route.id !== record.route ||
+      workspace.id !== record.workspace ||
+      agent.archivedAt !== record.archivedAt ||
+      signal.aborted ||
+      Date.now() >= record.expires ||
+      client.getLastServerInfoMessage()?.features?.unarchiveAgent !== true ||
+      this.verified() !== client
+    )
+      return false;
+    await client.unarchiveAgent(id, { timeout: 6000 });
+    const current = await this.fixedTarget(id, client);
+    return !current.agent.archivedAt && current.workspace.id === record.workspace;
+  }
+
   private async reservedWorkspaces(client: HostClient) {
     const reserved = this.store.assistantWorkspaces();
     for (const other of this.config.routes) {

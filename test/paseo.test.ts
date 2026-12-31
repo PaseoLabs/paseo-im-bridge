@@ -1117,3 +1117,91 @@ test("automatic group topics reuse the verified workspace and refuse changed acc
   await assert.rejects(adapter.ensure(route, "om_three"), /agent_not_authorized/);
   assert.equal(agents.size, 2);
 });
+
+test("private recovery is explicit, bound to one archive and confirmed by a fresh read", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "bridge-recovery-"));
+  const store = new Store(dir, "test");
+  t.after(() => {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const cfg = config(dir),
+    route = cfg.routes[0]!;
+  const adapter = new Paseo(cfg, store, () => {});
+  const agent = {
+    id: "agent-a",
+    title: "Private",
+    workspaceId: "workspace",
+    archivedAt: "stamp" as string | null,
+    labels: {},
+  };
+  let supported = true,
+    wrongHost = false,
+    archiving = false,
+    ack = true;
+  const writes: string[] = [];
+  Reflect.set(adapter, "client", {
+    isConnected: true,
+    getLastServerInfoMessage: () => ({
+      serverId: wrongHost ? "wrong" : "server-a",
+      features: { unarchiveAgent: supported },
+    }),
+    fetchAgent: async () => ({ agent: { ...agent } }),
+    fetchWorkspaces: async () => ({
+      entries: [{ id: agent.workspaceId, archivingAt: archiving ? "now" : null }],
+    }),
+    unarchiveAgent: async (id: string) => {
+      writes.push(id);
+      if (ack) agent.archivedAt = null;
+    },
+  });
+  const signal = new AbortController().signal;
+  const check = () => adapter.checkSession(agent.id);
+  const ticket = async () => {
+    const result = await check();
+    assert.ok(result?.ticket);
+    return result.ticket;
+  };
+  const restore = (value: string) => adapter.restoreSession(value, signal);
+  assert.deepEqual(await check(), { label: "Private · agent-a" });
+  route.chatType = "p2p";
+  supported = false;
+  assert.deepEqual(await check(), { label: "Private · agent-a" });
+  supported = true;
+  assert.equal(await restore(agent.id), false);
+  const first = await ticket();
+  const second = await ticket();
+  assert.equal(await restore(first), false);
+  agent.archivedAt = "another";
+  assert.equal(await restore(second), false);
+  const moved = await ticket();
+  agent.workspaceId = "moved";
+  assert.equal(await restore(moved), false);
+  const changed = await ticket();
+  route.agent = { kind: "existing", agentId: "another" };
+  assert.equal(await restore(changed), false);
+  route.agent = { kind: "existing", agentId: agent.id };
+  const beforeAbort = await ticket();
+  assert.equal(await adapter.restoreSession(beforeAbort, AbortSignal.abort()), false);
+  const expired = await ticket();
+  const now = Date.now();
+  const clock = t.mock.method(Date, "now", () => now + 300001);
+  assert.equal(await restore(expired), false);
+  clock.mock.restore();
+  const unavailable = await ticket();
+  archiving = true;
+  await assert.rejects(restore(unavailable), DestinationUnavailableError);
+  archiving = false;
+  const wrong = await ticket();
+  wrongHost = true;
+  await assert.rejects(restore(wrong), /identity_mismatch/);
+  wrongHost = false;
+  assert.deepEqual(writes, []);
+  ack = false;
+  assert.equal(await restore(await ticket()), false);
+  ack = true;
+  const last = await ticket();
+  assert.deepEqual(await Promise.all([restore(last), restore(last)]), [true, false]);
+  assert.deepEqual(writes, ["agent-a", "agent-a"]);
+  assert.equal(await check(), undefined);
+});

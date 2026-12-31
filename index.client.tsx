@@ -1,3 +1,4 @@
+import { RecentActivity } from "./client/activity.js";
 import { ConnectionCheck } from "./client/diagnosis.js";
 import {
   defineTranslations,
@@ -147,6 +148,16 @@ export function BridgeSettings({ theme, layout, host, navigation }: PluginSurfac
         <Text style={muted}>
           {t("更多记录", "Additional records")} · {route.attention - route.issues.length}
         </Text>
+      )}
+      {route.hasActivity && (
+        <RecentActivity
+          key={JSON.stringify([host.id, info?.revision, route.id])}
+          host={host}
+          route={route.id}
+          theme={theme}
+          {...(navigation ? { navigation } : {})}
+          english={english}
+        />
       )}
     </>
   );

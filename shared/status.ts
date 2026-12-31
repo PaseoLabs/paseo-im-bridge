@@ -25,6 +25,7 @@ const route = z.object({
   active: z.number(),
   queued: z.number(),
   attention: z.number(),
+  hasActivity: z.boolean().optional(),
   issues: z.array(issue),
 });
 const channel = z.object({
@@ -69,7 +70,7 @@ export const groupRpc = defineRpc({
   output: z.object({ changed: z.boolean() }),
 });
 
-// Keep host identifiers, credentials and upstream errors out of diagnostic responses.
+// The settings UI receives a display label and a one-time confirmation, never raw host errors or credentials.
 const probe = z.enum(["ok", "failed", "unknown"]);
 export const diagnosis = z.discriminatedUnion("state", [
   z.object({ state: z.literal("unconfigured") }),
@@ -82,6 +83,10 @@ export const diagnosis = z.discriminatedUnion("state", [
     permissions: probe,
     missing: z.array(z.string()),
     sessions: probe.optional(),
+    archived: z
+      .array(z.object({ label: z.string(), ticket: z.string().uuid().optional() }))
+      .optional(),
+    otherSessions: probe.optional(),
     workspace: probe.optional(),
     groups: z.boolean(),
   }),
@@ -93,4 +98,28 @@ export const diagnoseRpc = defineRpc({
   name: "bridge.diagnose",
   input: z.object({}).strict(),
   output: diagnosis,
+});
+
+// Only the host settings surface can redeem a short-lived confirmation.
+export const restoreRpc = defineRpc({
+  name: "bridge.restore",
+  input: z.object({ ticket: z.string().uuid() }).strict(),
+  output: z.object({ restored: z.boolean() }),
+});
+export const activityRpc = defineRpc({
+  name: "bridge.activity",
+  input: z.object({ route: z.string().min(1).max(256) }).strict(),
+  output: z.object({
+    events: z
+      .array(
+        z.object({
+          direction: z.enum(["inbox", "outbox"]),
+          state: z.string(),
+          at: z.number(),
+          agent: z.string().nullable(),
+        }),
+      )
+      .max(10)
+      .nullable(),
+  }),
 });

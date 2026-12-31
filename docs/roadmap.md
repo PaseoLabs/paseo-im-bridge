@@ -1,6 +1,18 @@
 # Feishu roadmap
 
-Version 0.1.0 supports a trusted Feishu account, a dedicated private session and optional read-only group topics in an existing workspace. Verify first mentions, group approval, blocking and separate topics across restarts. Verify the first reply, a follow-up, a denied sender, a restart and a rollback. Project worktrees, proactive posts, workspace routing, approvals in chat and memory remain opt-in experiments. Use the remaining checks below before promoting them.
+## 0.2.0 · Find and recover linked sessions
+
+Help the host operator answer two questions from settings. Which session handled a message? Can the original private session still receive work?
+
+- Keep activity collapsed until requested. Show the last ten incoming and outgoing events per active route without exposing chat content, attachments, sender identities or raw API errors. Open a session only from a stored agent ID on the same host.
+- Keep connection checks read-only. Offer a separate confirmation for a dedicated, archived private session on a capable host. Reject a stale confirmation or changed target. Never unarchive a group session or workspace, switch the binding, or replay a message.
+- Verify compact and wide layouts in both languages, an unsupported host, expired confirmation, duplicate clicks, unavailable workspaces, and an upgrade and rollback from 0.1.1. Check a new direct message and group mention on an isolated bot before publishing.
+
+## After 0.2.0
+
+Prefer clearer delivery and approval diagnostics before adding retry actions. A delivery with an unknown outcome may already be visible in Feishu. Keep retries manual until duplicate prevention can be verified across restarts.
+
+Project worktrees, proactive posts, workspace routing, approvals in chat and memory remain opt-in experiments. Use the checks below before promoting them.
 
 ## Adding another channel
 
@@ -19,6 +31,6 @@ The current configuration and delivery ledger serve one Feishu application. Befo
 | Verify in Feishu | Exercise private and group replies, cancellation, concurrent topics, restarts and permission changes on an isolated app. Confirm message history, reaction and card behavior on both desktop and mobile. |
 | Improve routing | Test private project aliases, renamed workspaces and ambiguous requests with the configured model. Measure wrong-project choices and unnecessary clarification requests in automatic mode. |
 | Manage memory | Verify named notes, search, pagination and deletion in Feishu. Add retention controls. Keep delivery deduplication independent of content retention. Do not reuse private summaries in groups. |
-| Prepare for public release | Verify the workspace allowlist on a test group, monitor idle subscriptions and turn failures during extended use, then test Git installation and rollback on another host. |
+| Promote advanced routing | Verify the workspace allowlist on a test group, monitor idle subscriptions and turn failures during extended use, then test Git installation and rollback on another host. |
 
 Paseo owns workspace identity and lifecycle. A route grants access to metadata and execution separately from any human approval required by the agent. Never derive identity from a path or a display name. Keep session routing local to the host, app, route and sender. Use a dedicated private agent for an existing workspace and reuse a group agent only through its original verified task binding.

@@ -28,6 +28,7 @@ export function stateIdentity(config: Config): string {
 export interface BridgeService {
   context: BridgeContext;
   diagnose(): ReturnType<typeof diagnoseConnection>;
+  restoreSession(ticket: string): Promise<boolean>;
   groups: AutoGroups;
   groupName(chatId: string): Promise<string | undefined>;
   close(pending?: Iterable<Promise<void>>): Promise<void>;
@@ -325,6 +326,7 @@ export async function startService(
       close,
       groups,
       diagnose: () => diagnoseConnection(config, messages, agent),
+      restoreSession: (ticket) => agent.restoreSession(ticket, signal),
       groupName: (chatId) => messages.groupName(chatId),
     };
   } catch (error) {
