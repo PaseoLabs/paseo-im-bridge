@@ -1057,3 +1057,63 @@ test("a private command needs an authenticated click and the same live request",
   assert.equal(decisions.length, 2);
   assert.equal(store.delivery("permission:" + id)?.state, "sent");
 });
+
+test("automatic group topics reuse the verified workspace and refuse changed access", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "auto-group-"));
+  const store = new Store(dir, "test");
+  t.after(() => {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const cfg = config(dir);
+  const adapter = new Paseo(cfg, store, () => {});
+  const route = {
+    ...cfg.routes[0]!,
+    id: "automatic-test",
+    automaticWorkspaceId: "wks_group",
+    agent: { kind: "per-thread" as const, cwd: "/group", provider: "codex", modeId: "auto" },
+  };
+  const agents = new Map();
+  const workspace = {
+    id: "wks_group",
+    workspaceDirectory: "/group",
+    projectId: "prj_project",
+    background: false,
+  };
+  Reflect.set(adapter, "client", {
+    isConnected: true,
+    getLastServerInfoMessage: () => ({ serverId: "server-a" }),
+    fetchWorkspaces: async () => ({ entries: [workspace] }),
+    fetchAgent: async (id: string) => (agents.has(id) ? { agent: agents.get(id) } : null),
+    createAgent: async (input) => {
+      assert.equal(input.workspaceId, "wks_group");
+      assert.equal(input.cwd, "/group");
+      assert.equal(input.modeId, "auto");
+      assert.deepEqual(input.providerOptions, {
+        sandbox_mode: "read-only",
+        approval_policy: "on-request",
+      });
+      const agent = {
+        ...input,
+        id: input.agentId,
+        currentModeId: input.modeId,
+        options: input.providerOptions,
+      };
+      agents.set(agent.id, agent);
+      return agent;
+    },
+    fetchAgentTimeline: async () => ({ entries: [] }),
+  });
+  const first = await adapter.ensure(route, "om_one");
+  assert.equal(await adapter.ensure(route, "om_one", first), first);
+  assert.notEqual(await adapter.ensure(route, "om_two"), first);
+  assert.equal(agents.size, 2);
+  agents.get(first).options.sandbox_mode = "workspace-write";
+  await assert.rejects(adapter.ensure(route, "om_one", first), /agent_not_authorized/);
+  agents.get(first).options.sandbox_mode = "read-only";
+  agents.get(first).currentModeId = "full-access";
+  await assert.rejects(adapter.ensure(route, "om_one", first), /agent_not_authorized/);
+  workspace.background = true;
+  await assert.rejects(adapter.ensure(route, "om_three"), /agent_not_authorized/);
+  assert.equal(agents.size, 2);
+});

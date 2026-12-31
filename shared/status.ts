@@ -30,6 +30,21 @@ const channel = z.object({
   fault: z.string(),
   ready: z.boolean(),
   compatibilityHttp: z.boolean(),
+  groupDefaults: z
+    .object({
+      workspace: z.string(),
+      access: z.enum(["owner", "members", "all"]),
+      requireConfirmation: z.boolean(),
+      groups: z.array(
+        z.object({
+          id: z.string(),
+          chatId: z.string(),
+          name: z.string().optional(),
+          state: z.enum(["active", "blocked", "pending"]),
+        }),
+      ),
+    })
+    .optional(),
   routes: z.array(route),
 });
 export type ChannelSnapshot = z.infer<typeof channel>;
@@ -40,4 +55,11 @@ export const statusRpc = defineRpc({
   output: z.object({
     channels: z.array(channel),
   }),
+});
+
+// Owner-only RPC. The host defaults an omitted permission set to daemon.manage.
+export const groupRpc = defineRpc({
+  name: "bridge.group",
+  input: z.object({ id: z.string(), action: z.enum(["approve", "block", "restore"]) }).strict(),
+  output: z.object({ changed: z.boolean() }),
 });

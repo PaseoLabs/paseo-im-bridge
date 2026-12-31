@@ -377,6 +377,12 @@ export class Worker {
       task?.projectId ?? undefined,
       pin ? { id: pin.workspaceId, projectId: pin.projectId } : undefined,
     );
+    const route = this.config.routes.find((r) => r.id === job.routeId);
+    if (
+      !route ||
+      (route.automaticWorkspaceId && route.automaticWorkspaceId !== identity.workspaceId)
+    )
+      throw new DestinationUnavailableError("agent_not_authorized");
     if (pin && pin.workspaceId !== identity.workspaceId)
       throw new DestinationUnavailableError("agent_not_authorized");
     if (
@@ -896,6 +902,9 @@ export class Worker {
           ));
       const prompt =
         context +
+        (route.automaticWorkspaceId
+          ? "Your answer will be public to this Feishu group. Only answer about the selected workspace. Do not disclose private data, use other conversations, or post to other chats.\n"
+          : "") +
         agentPrompt(
           {
             messageId: job.messageId,
@@ -939,6 +948,10 @@ export class Worker {
           )
       )
         return;
+      if (route.automaticWorkspaceId && !allowedSender(route, job.senderId, job.senderType)) {
+        this.fail(job, "sender_revoked");
+        return;
+      }
       const dispatch = { ...job, agentId, anchor };
       this.store.setJob(job.messageId, "dispatching", agentId, anchor);
       let ack: void | "queued";
@@ -1225,6 +1238,10 @@ export class Worker {
             this.verifying.delete(delivery.id);
           }
           if (fenced() || this.store.delivery(delivery.id)?.state !== "queued") return;
+        }
+        if (!this.config.routes.includes(route)) {
+          this.store.deliveryFailed(delivery.id, "failed", "outbound_policy_revoked");
+          return;
         }
         this.store.sending(delivery.id, delivery.resultFormat);
         try {

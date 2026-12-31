@@ -43,7 +43,8 @@ export function savePairing(
   setup: {
     owner: DirectChat;
     url: string;
-    agentId: string;
+    agentId?: string;
+    groups?: { workspaceId: string; cwd: string; requireConfirmation: boolean };
     serverId: string;
     appId: string;
     secret: string;
@@ -58,15 +59,18 @@ export function savePairing(
     stateDir: "./state",
     feishu: { appId, appSecretEnv: "FEISHU_APP_SECRET", tenantKey, domain: "feishu" },
     paseo: { url, serverId },
-    routes: [
-      {
-        id: "personal",
-        chatId,
-        chatType: "p2p",
-        userIds: [userId],
-        agent: { kind: "existing", agentId },
-      },
-    ],
+    ...(setup.groups ? { groupDefaults: { ...setup.groups, ownerId: userId } } : {}),
+    routes: agentId
+      ? [
+          {
+            id: "personal",
+            chatId,
+            chatType: "p2p",
+            userIds: [userId],
+            agent: { kind: "existing", agentId },
+          },
+        ]
+      : [],
   };
   configSchema.parse(config);
   const dir = dirname(file);

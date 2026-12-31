@@ -544,6 +544,25 @@ export class Paseo implements AgentPort {
       throw new DestinationUnavailableError("agent_not_authorized");
     const agentId = knownId ?? defaultId;
     if (!agentId) throw new DestinationUnavailableError("agent_not_authorized");
+    if (route.automaticWorkspaceId) {
+      const list = await client.fetchWorkspaces({
+        filter: {
+          idPrefix: route.automaticWorkspaceId,
+          includeBackground: false,
+          includeInternal: false,
+        },
+        page: { limit: 1 },
+      });
+      const workspace = list.entries.find((w) => w.id === route.automaticWorkspaceId);
+      if (
+        !workspace ||
+        !visible(workspace) ||
+        route.agent?.kind !== "per-thread" ||
+        workspace.workspaceDirectory !== route.agent.cwd ||
+        this.verified() !== client
+      )
+        throw new DestinationUnavailableError("agent_not_authorized");
+    }
     let found = await lookupAgent(client, agentId);
     if (!found && !knownId && route.agent?.kind === "per-thread") {
       const agent = await client.createAgent({
@@ -551,14 +570,39 @@ export class Paseo implements AgentPort {
         provider: route.agent.provider,
         cwd: route.agent.cwd,
         modeId: route.agent.modeId,
-        title: `Feishu ${route.id}`,
+        // Codex exposes read-only through provider options, not the Paseo mode picker.
+        ...(route.automaticWorkspaceId
+          ? {
+              workspaceId: route.automaticWorkspaceId,
+              providerOptions: { sandbox_mode: "read-only", approval_policy: "on-request" },
+            }
+          : {}),
+        title: route.automaticWorkspaceId
+          ? `飞书 · ${route.chatId.slice(-6)} · ${conversation.slice(-6)}`
+          : `Feishu ${route.id}`,
         idempotencyKey: `feishu:${agentId}`,
-        labels: { feishuBridge: this.config.feishu.appId, feishuConversation: key },
+        labels: {
+          feishuBridge: this.config.feishu.appId,
+          feishuConversation: key,
+          ...(route.automaticWorkspaceId ? { feishuAutomaticGroup: route.id } : {}),
+        },
       });
       found = { agent, project: null };
     }
     if (!found || found.agent.archivedAt)
       throw new DestinationUnavailableError("agent_unavailable");
+    if (
+      route.automaticWorkspaceId &&
+      (found.agent.workspaceId !== route.automaticWorkspaceId ||
+        route.agent?.kind !== "per-thread" ||
+        found.agent.provider !== route.agent.provider ||
+        found.agent.currentModeId !== route.agent.modeId ||
+        found.agent.options?.sandbox_mode !== "read-only" ||
+        found.agent.options?.approval_policy !== "on-request" ||
+        found.agent.labels.feishuAutomaticGroup !== route.id ||
+        found.agent.cwd !== route.agent.cwd)
+    )
+      throw new DestinationUnavailableError("agent_not_authorized");
     if (route.reviewers) return agentId;
     if (
       route.agent?.kind === "per-thread" &&

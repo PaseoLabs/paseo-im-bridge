@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { readFileSync, statSync } from "node:fs";
-import { resolve, dirname } from "node:path";
+import { resolve, dirname, isAbsolute } from "node:path";
 import { z } from "zod";
 
 const id = z.string().min(1).max(256);
@@ -146,7 +146,21 @@ export const configSchema = z
         pluginTokenFile: id.optional(),
       })
       .strict(),
-    routes: z.array(routeSchema).min(1),
+    groupDefaults: z
+      .object({
+        ownerId: z.string().regex(/^ou_[a-zA-Z0-9_-]+$/),
+        workspaceId: id,
+        cwd: z.string().refine(isAbsolute),
+        access: z.enum(["owner", "members", "all"]).default("owner"),
+        memberIds: z
+          .array(z.string().regex(/^ou_[a-zA-Z0-9_-]+$/))
+          .max(256)
+          .default([]),
+        requireConfirmation: z.boolean(),
+      })
+      .strict()
+      .optional(),
+    routes: z.array(routeSchema),
   })
   .strict()
   .transform((config, ctx) => {
@@ -165,6 +179,21 @@ export const configSchema = z
     return config;
   })
   .superRefine((config, ctx) => {
+    if (!config.routes.length && !config.groupDefaults)
+      ctx.addIssue({
+        code: "custom",
+        path: ["routes"],
+        message: "Configure a chat or group defaults",
+      });
+    if (
+      config.groupDefaults &&
+      (config.groupDefaults.access === "members") !== Boolean(config.groupDefaults.memberIds.length)
+    )
+      ctx.addIssue({
+        code: "custom",
+        path: ["groupDefaults", "memberIds"],
+        message: "List additional users only for members access",
+      });
     for (const field of ["id", "chatId"] as const) {
       if (new Set(config.routes.map((r) => r[field])).size !== config.routes.length)
         ctx.addIssue({
@@ -351,8 +380,12 @@ export const configSchema = z
         path: ["paseo", "url"],
       });
   });
-export type Config = z.infer<typeof configSchema> & { hideProgressDetails?: boolean };
-export type Route = Config["routes"][number];
+type StaticConfig = z.infer<typeof configSchema>;
+export type Route = StaticConfig["routes"][number] & { automaticWorkspaceId?: string };
+export type Config = Omit<StaticConfig, "routes"> & {
+  routes: Route[];
+  hideProgressDetails?: boolean;
+};
 export interface Secrets {
   appSecret: string;
   paseoPassword?: string;

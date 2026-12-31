@@ -9,6 +9,8 @@ import { statSync, readFileSync, mkdtempSync, rmSync, writeFileSync, chmodSync }
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { AutoGroups } from "../server/auto-groups.js";
+import { addGroups } from "../server/setup.js";
 import { FeishuRuntime } from "../server/runtime.js";
 import { registerFeishuTools } from "../server/feishu-tools.js";
 import { pluginOptions } from "../server/plugin-config.js";
@@ -519,3 +521,249 @@ test("one-time verification isolates channels and bot accounts even with identic
   );
   assert.equal(closed, 2);
 });
+
+const groupDefaults = {
+  ownerId: "ou_person",
+  workspaceId: "wks_sample",
+  cwd: "/project",
+  requireConfirmation: false,
+};
+function groupFixture(t: TestContext, policy: object = groupDefaults) {
+  const { dir, cfg } = fixture(t);
+  const base = { ...cfg, groupDefaults: policy };
+  const store = new Store(dir, stateIdentity(cfg));
+  t.after(() => store.close());
+  const open = (options: object = base) => {
+    const config = configSchema.parse(options);
+    const groups = new AutoGroups(config, store);
+    const receive = (raw: unknown) => groups.normalize(raw, "ou_self");
+    return { groups, config, receive };
+  };
+  const input = event();
+  input.message.chat_id = "oc_new";
+  return { open, input, base, store, ...open() };
+}
+
+test("an authorized first mention handles the original request, persists and respects explicit groups", (t) => {
+  const { open, input, config, groups, receive } = groupFixture(t);
+  for (const change of [
+    { mentions: [] },
+    { chat_type: "p2p" },
+    { message_type: "file" },
+    { content: '{"text":"@_user_1"}' },
+    { chat_id: "bad" },
+  ])
+    assert.equal(receive({ ...input, message: { ...input.message, ...change } }), undefined);
+  for (const change of [
+    { sender_type: "app" },
+    { sender_type: "bot" },
+    { tenant_key: "different" },
+    { sender_id: { open_id: "ou_unknown" } },
+  ])
+    assert.equal(receive({ ...input, sender: { ...input.sender, ...change } }), undefined);
+  for (const change of [{ app_id: "another" }, { tenant_key: "other" }])
+    assert.equal(receive({ ...input, ...change }), undefined);
+  assert.equal(receive(event()), undefined);
+  assert.equal(config.routes.length, 2);
+  assert.deepEqual(groups.list(), []);
+  const accepted = receive(input)!;
+  assert.equal(accepted.incoming.text, "Please inspect");
+  assert.equal(accepted.route.chatType, "group");
+  assert.deepEqual(accepted.route.agent, {
+    kind: "per-thread",
+    provider: "codex",
+    modeId: "auto",
+    cwd: "/project",
+  });
+  assert.equal(receive(input)?.route.id, accepted.route.id);
+  assert.equal(config.routes.length, 3);
+  assert.equal(groups.list().length, 1);
+  assert.equal(open().receive(input)?.route.id, accepted.route.id);
+  assert.equal(
+    receive({ ...input, message: { ...input.message, chat_id: "oc_second" } })?.route.id !==
+      accepted.route.id,
+    true,
+  );
+});
+
+test("confirmation stores no prompt, blocking survives restart, stale actions cannot reopen a group", (t) => {
+  const { open, input, groups, receive, store, base } = groupFixture(t, {
+    ...groupDefaults,
+    requireConfirmation: true,
+  });
+  assert.equal(receive(input), undefined);
+  assert.equal(store.getJob(input.message.message_id), undefined);
+  const pending = groups.list()[0]!;
+  assert.equal(pending.state, "pending");
+  assert.equal(groups.change(pending.id, "approve"), true);
+  assert.equal(receive(input), undefined);
+  input.message.message_id = "om_new";
+  const active = receive(input)!;
+  assert.ok(active);
+  assert.equal(groups.change(pending.id, "block"), true);
+  assert.equal(groups.change(pending.id, "approve"), false);
+  assert.equal(receive(input), undefined);
+  assert.equal(open().receive(input), undefined);
+  assert.deepEqual(active.route.userIds, []);
+  const restored = open();
+  const blocked = restored.groups.list()[0]!;
+  assert.equal(restored.groups.change(blocked.id, "restore"), true);
+  input.message.message_id = "om_newer";
+  const restoredMessage = restored.receive(input)!;
+  assert.ok(restoredMessage);
+  assert.notEqual(restoredMessage.route.id, active.route.id);
+  const changed = open({ ...base, groupDefaults: { ...groupDefaults, workspaceId: "wks_other" } });
+  assert.equal(changed.groups.list()[0]?.state, "pending");
+  assert.equal(changed.receive(input), undefined);
+});
+
+test("membership is explicit and a manually configured group always wins", (t) => {
+  const { input, open, base, receive } = groupFixture(t, {
+    ...groupDefaults,
+    access: "members",
+    memberIds: ["ou_friend"],
+  });
+  input.sender.sender_id.open_id = "ou_friend";
+  assert.ok(receive(input));
+  const manual = open({ ...base, routes: [{ ...base.routes[0], chatId: input.message.chat_id }] });
+  assert.equal(manual.receive(input), undefined);
+  assert.deepEqual(manual.groups.list(), []);
+  assert.equal(open().receive(input), undefined);
+  const all = open({ ...base, groupDefaults: { ...groupDefaults, access: "all" } });
+  input.message.chat_id = "oc_public";
+  assert.equal(all.receive(input), undefined);
+  input.sender.sender_id.open_id = "ou_person";
+  assert.ok(all.receive(input));
+  input.sender.sender_id.open_id = "ou_unknown";
+  assert.ok(all.receive(input));
+  input.sender.sender_type = "bot";
+  assert.equal(all.receive(input), undefined);
+});
+
+test("setup supports group-only bots and adds defaults once without changing existing routes", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "setup-group-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const setup = {
+    appId: event().app_id,
+    owner: {
+      channel: "feishu",
+      accountId: event().app_id,
+      chatId: "oc_p",
+      userId: "ou_person",
+      tenantId: "tenant-a",
+    },
+    url: "ws://127.0.0.1:6767/ws",
+    secret: "fake_test_only",
+    serverId: "local",
+  };
+  const selected = { workspaceId: "wks_existing", cwd: "/workspace", requireConfirmation: false };
+  const groupOnly = join(dir, "group", "config.json");
+  savePairing(groupOnly, { ...setup, groups: selected });
+  assert.equal(loadConfig(groupOnly).routes.length, 0);
+  assert.equal(loadConfig(groupOnly).groupDefaults?.ownerId, "ou_person");
+  const file = join(dir, "old", "config.json");
+  savePairing(file, { ...setup, agentId: "private-agent" });
+  const original = readFileSync(file, "utf8");
+  addGroups(file, original, selected);
+  assert.equal(readFileSync(file + ".before-groups", "utf8"), original);
+  assert.deepEqual(JSON.parse(readFileSync(file, "utf8")).routes, JSON.parse(original).routes);
+  assert.equal(loadConfig(file).groupDefaults?.access, "owner");
+  assert.throws(() => addGroups(file, original, selected), /configuration_changed/);
+  assert.throws(
+    () => addGroups(file, readFileSync(file, "utf8"), selected),
+    /single_private_owner_required/,
+  );
+});
+
+test(
+  "live service accepts the first mention once, resumes a topic after reload and keeps disabled groups quiet",
+  { timeout: 18000 },
+  async (t) => {
+    const { cfg, path } = fixture(t);
+    const config = configSchema.parse({ ...cfg, groupDefaults });
+    const received: string[] = [];
+    t.mock.method(Feishu.prototype, "groupName", async () => "Demo Chat");
+    const replies: string[] = [];
+    let capture: (input: unknown) => void;
+    t.mock.method(Paseo.prototype, "connect", async () => {});
+    t.mock.method(Paseo.prototype, "capabilities", () => ({ connected: true }));
+    t.mock.method(
+      Paseo.prototype,
+      "ensure",
+      async (route, conversation, known) => known ?? "agent-" + conversation,
+    );
+    t.mock.method(Paseo.prototype, "describe", async (id) => ({
+      ...identity(id),
+      workspaceId: groupDefaults.workspaceId,
+    }));
+    t.mock.method(Paseo.prototype, "turnAccess", async () => "idle");
+    t.mock.method(Paseo.prototype, "anchor", async (agentId, messageId) =>
+      JSON.stringify({ agentId, messageId, epoch: "test", seq: 0, since: Date.now() }),
+    );
+    t.mock.method(Paseo.prototype, "send", async (agentId, messageId) => {
+      received.push(agentId + "-" + messageId);
+    });
+    t.mock.method(Paseo.prototype, "observe", async () => ({ state: "completed", text: "ok" }));
+    t.mock.method(Feishu.prototype, "start", async function (this: Feishu, accept) {
+      this.botOpenId = "ou_self";
+      capture = accept;
+    });
+    t.mock.method(Feishu.prototype, "status", () => "connected");
+    t.mock.method(Feishu.prototype, "send", async (route, delivery) => {
+      replies.push(route.chatId + "-" + delivery.replyTo + "-" + delivery.text);
+      return "om_out" + replies.length;
+    });
+    const waitFor = async (predicate: () => boolean) => {
+      for (let i = 0; i < 300 && !predicate(); i++) await delay(20);
+      assert.ok(predicate(), JSON.stringify({ received, replies }));
+    };
+    const start = async () => {
+      const runtime = new FeishuRuntime(config, path, () => {});
+      runtime.start();
+      t.after(() => runtime.close());
+      await waitFor(() => runtime.snapshot().ready);
+      return runtime;
+    };
+    const runtime = await start();
+    const input = event();
+    input.message.chat_id = "oc_actual";
+    capture(input);
+    capture(input);
+    await waitFor(() => replies.length > 0);
+    assert.deepEqual(received, ["agent-om_request-om_request"]);
+    assert.deepEqual(replies, ["oc_actual-om_request-ok"]);
+    const id = runtime.snapshot().groupDefaults!.groups[0]!.id;
+    await waitFor(() => runtime.snapshot().groupDefaults?.groups[0]?.name === "Demo Chat");
+    assert.equal(
+      (
+        await runtime.invoke(
+          "agent-om_request",
+          "team",
+          { kind: "send", input: { text: "stop", idempotencyKey: "unit_test_key" } },
+          new AbortController().signal,
+        )
+      ).isError,
+      true,
+    );
+    await runtime.close();
+    const next = await start();
+    assert.equal(next.snapshot().groupDefaults!.groups[0]!.id, id);
+    capture({
+      ...input,
+      message: {
+        ...input.message,
+        mentions: [],
+        parent_id: "om_out1",
+        message_id: "om_next",
+        content: '{"text":"next"}',
+      },
+    });
+    await waitFor(() => replies.length === 2);
+    assert.equal(received[1], "agent-om_request-om_next");
+    assert.equal(next.changeGroup(id, "block"), true);
+    capture({ ...input, message: { ...input.message, message_id: "om_blocked" } });
+    await next.close();
+    assert.equal(received.length, 2);
+    assert.equal(config.routes.length, 2);
+  },
+);

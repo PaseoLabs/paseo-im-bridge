@@ -20,7 +20,7 @@ export function registerFeishuTools(server: PluginServerContext, runtime: Feishu
   const hasPrivate = runtime.config.routes.some(
     (r) => r.chatType === "p2p" && r.agent?.kind === "existing",
   );
-  if (!routes.length && !hasPrivate) return () => {};
+  if (!routes.length && !hasPrivate && !runtime.config.groupDefaults) return () => {};
   const groups = (allowed: typeof routes) =>
     allowed
       .map(({ id, reviewers, people }) => {
@@ -143,6 +143,8 @@ export function registerFeishuTools(server: PluginServerContext, runtime: Feishu
 
   return server.addHook("agent.open.before", async ({ request }) => {
     if (request.purpose === "interactive" && request.workspaceId) {
+      if (request.labels?.feishuAutomaticGroup)
+        return { ...request, tools: [...request.tools, updates] };
       const workspaceId = request.workspaceId;
       const allowed = routes.filter((route) => allowsProactiveSend(route, workspaceId));
       return {

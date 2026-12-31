@@ -1,5 +1,5 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
-import { preferences, statusRpc } from "./shared/status.js";
+import { preferences, statusRpc, groupRpc } from "./shared/status.js";
 import { configurationPath, pluginConfig } from "./server/plugin-config.js";
 import { registerFeishuTools } from "./server/feishu-tools.js";
 import { FeishuRuntime, type ChannelRuntime } from "./server/runtime.js";
@@ -35,6 +35,7 @@ export default function contribute(server: PluginServerContext) {
   }
   const feishu = new FeishuRuntime(config, path, log);
   const channels: ChannelRuntime[] = [feishu];
+  server.handle(groupRpc, async ({ id, action }) => ({ changed: feishu.changeGroup(id, action) }));
   server.handle(statusRpc, async () => ({
     channels: channels.map((channel) => channel.snapshot()),
   }));

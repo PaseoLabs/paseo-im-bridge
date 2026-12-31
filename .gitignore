@@ -11,6 +11,8 @@ state/
 *.env
 *.token
 config.json
+config.json.before-groups
+config.json.new
 compatibility.json
 backups/
 .DS_Store

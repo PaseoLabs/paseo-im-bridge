@@ -10,7 +10,7 @@ import { TaskFeedback } from "./feedback.js";
 import { Store, acquireLease } from "./store.js";
 import { Feishu } from "./feishu.js";
 import { Paseo } from "./paseo.js";
-import { normalizeEvent } from "./inbound.js";
+import { AutoGroups } from "./auto-groups.js";
 import { Worker, type Log } from "./worker.js";
 import { listen } from "./http.js";
 import type { BridgeContext } from "./actions.js";
@@ -27,6 +27,8 @@ export function stateIdentity(config: Config): string {
 }
 export interface BridgeService {
   context: BridgeContext;
+  groups: AutoGroups;
+  groupName(chatId: string): Promise<string | undefined>;
   close(pending?: Iterable<Promise<void>>): Promise<void>;
 }
 interface ServiceOptions {
@@ -40,6 +42,15 @@ export async function startService(
   options: ServiceOptions,
 ): Promise<BridgeService> {
   const { secrets, signal } = options;
+  // Discovered routes live only for this service instance. Host preferences stay live.
+  const initial = config;
+  config = {
+    ...initial,
+    routes: [...initial.routes],
+    get hideProgressDetails() {
+      return initial.hideProgressDetails ?? true;
+    },
+  };
   let context: BridgeContext | undefined;
   const release = acquireLease(config.stateDir);
   let server: Awaited<ReturnType<typeof listen>> | undefined;
@@ -102,6 +113,7 @@ export async function startService(
       }
       store.bindRoute(route.id, JSON.stringify([route.chatId, route.chatType, identity]));
     }
+    const groups = new AutoGroups(config, store);
     paseo = new Paseo(config, store, log, secrets.paseoPassword);
     await paseo.connect();
     signal.throwIfAborted();
@@ -189,9 +201,8 @@ export async function startService(
       return result;
     };
     const onMessage = (event: unknown) => {
-      const normalized = normalizeEvent(
+      const normalized = groups.normalize(
         event,
-        config,
         messages.botOpenId,
         (routeId, id, isThreadId) =>
           config.routes.some((route) => route.id === routeId && route.chatType === "p2p") &&
@@ -306,7 +317,7 @@ export async function startService(
     timer = setInterval(tick, 1000);
     tick();
     log("bridge_ready", { port: server ? config.port : 0, routes: config.routes.length });
-    return { context, close };
+    return { context, close, groups, groupName: (chatId) => messages.groupName(chatId) };
   } catch (error) {
     await close();
     throw error;

@@ -97,6 +97,13 @@ export function acquireLease(dir: string): () => void {
   return () => lease.close();
 }
 
+export interface GroupRecord {
+  id: string;
+  chatId: string;
+  policy: string;
+  state: "pending" | "active" | "blocked";
+  firstMessage: string | null;
+}
 export class Store {
   private db: DatabaseSync;
   constructor(dir: string, identity: string) {
@@ -106,6 +113,9 @@ export class Store {
     this.db = new DatabaseSync(path);
     chmodSync(path, 0o600);
     this.db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=1000;
+      CREATE TABLE IF NOT EXISTS auto_groups(
+        chatId TEXT PRIMARY KEY, id TEXT UNIQUE NOT NULL, policy TEXT NOT NULL,
+        state TEXT NOT NULL, firstMessage TEXT);
       CREATE TABLE IF NOT EXISTS metadata(key TEXT PRIMARY KEY, value TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS private_assistants(agent_id TEXT PRIMARY KEY, route_id TEXT UNIQUE NOT NULL,
         owner TEXT NOT NULL, workspace_id TEXT UNIQUE);
@@ -234,6 +244,18 @@ export class Store {
   }
   close(): void {
     this.db.close();
+  }
+  autoGroups(): GroupRecord[] {
+    return this.db
+      .prepare("SELECT * FROM auto_groups ORDER BY rowid")
+      .all() as unknown as GroupRecord[];
+  }
+  putGroup(row: GroupRecord) {
+    this.db
+      .prepare(`INSERT INTO auto_groups(chatId,id,policy,state,firstMessage) VALUES (?,?,?,?,?)
+      ON CONFLICT(chatId) DO UPDATE SET id=excluded.id, policy=excluded.policy,
+        state=excluded.state, firstMessage=excluded.firstMessage`)
+      .run(row.chatId, row.id, row.policy, row.state, row.firstMessage);
   }
   bindRoute(routeId: string, descriptor: string): void {
     const key = `route:${routeId}`;
@@ -628,6 +650,14 @@ export class Store {
       // Queue admission can be momentary even for an idle Agent. Keep it on the card.
       else if (daemonQueued) this.observeActivity(job.messageId, null, "queued");
     });
+  }
+  automaticRoute(agentId: string): string | undefined {
+    const row = this.db
+      .prepare(
+        "SELECT route_id FROM conversations WHERE agent_id=? AND route_id GLOB 'automatic-????????-????-????-????-????????????' LIMIT 1",
+      )
+      .get(agentId);
+    return typeof row?.route_id === "string" ? row.route_id : undefined;
   }
   session(routeId: string, key: string): string | undefined {
     const row = this.db

@@ -70,6 +70,19 @@ export class FeishuRuntime implements ChannelRuntime {
     }
   }
 
+  private readonly groupNames = new Map<string, string | undefined>();
+  private displayName(chatId: string) {
+    const service = this.current;
+    if (service && !this.groupNames.has(chatId)) {
+      this.groupNames.set(chatId, undefined);
+      void service
+        .groupName(chatId)
+        .then((name) => this.groupNames.set(chatId, name))
+        .catch(() => {});
+    }
+    return this.groupNames.get(chatId);
+  }
+
   snapshot() {
     const ctx = this.current?.context;
     return {
@@ -79,7 +92,24 @@ export class FeishuRuntime implements ChannelRuntime {
       fault: this.fault,
       ready: ctx?.ready() ?? false,
       compatibilityHttp: this.compatibilityHttp,
-      routes: this.config.routes.map((route) => {
+      ...(this.config.groupDefaults
+        ? {
+            groupDefaults: {
+              workspace: this.config.groupDefaults.cwd,
+              access: this.config.groupDefaults.access,
+              requireConfirmation: this.config.groupDefaults.requireConfirmation,
+              groups:
+                this.current?.groups.list().map((group) => ({
+                  ...group,
+                  name:
+                    group.state === "blocked"
+                      ? this.groupNames.get(group.chatId)
+                      : this.displayName(group.chatId),
+                })) ?? [],
+            },
+          }
+        : {}),
+      routes: (ctx?.config.routes ?? this.config.routes).map((route) => {
         const counts = ctx?.store.counts(route.id) ?? {};
         const issues = ctx?.store.attention(route.id) ?? [];
         return {
@@ -100,10 +130,20 @@ export class FeishuRuntime implements ChannelRuntime {
     };
   }
 
+  changeGroup(id: string, action: "approve" | "block" | "restore") {
+    return this.current?.groups.change(id, action) ?? false;
+  }
+
   async invoke(agentId: string, group: string | undefined, action: Action, signal: AbortSignal) {
     const ctx = this.current?.context;
     if (!ctx || this.stop.signal.aborted || signal.aborted)
       return { isError: true, text: "IM Bridge unavailable" };
+    const automaticRoute = ctx.store.automaticRoute(agentId);
+    if (automaticRoute && (action.kind !== "updates" || group !== automaticRoute))
+      return {
+        isError: true,
+        text: "This agent can only read updates in its original group topic.",
+      };
     const privateRoute =
       ctx.store.assistant(agentId)?.route ??
       ctx.store.privateWorkspaceRoute(agentId) ??
@@ -114,10 +154,11 @@ export class FeishuRuntime implements ChannelRuntime {
       return { isError: true, text: "This agent is scoped to a private Feishu workspace." };
     const groups = this.config.routes.filter((r) => r.reviewers !== undefined);
     const id = group ?? (groups.length === 1 ? groups[0]?.id : undefined);
-    const route = this.config.routes.find(
+    const route = ctx.config.routes.find(
       (r) =>
         r.id === id &&
         (r.reviewers !== undefined ||
+          (action.kind === "updates" && r.automaticWorkspaceId && automaticRoute === id) ||
           (action.kind === "updates" &&
             r.chatType === "p2p" &&
             r.agent?.kind === "existing" &&

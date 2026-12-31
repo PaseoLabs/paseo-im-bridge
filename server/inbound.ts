@@ -151,6 +151,7 @@ export function normalizeEvent(
   ) => string | undefined,
   ignored?: (info: { route: string; messageId: string; type: string; reason: string }) => void,
   waiting?: (route: string, root: string, sender: string, parent?: string) => boolean,
+  discover?: (chatId: string, sender: string) => Route | undefined,
 ): AcceptedMessage | undefined {
   const parsed = eventSchema.safeParse(raw);
   if (!parsed.success) return undefined;
@@ -163,9 +164,15 @@ export function normalizeEvent(
     return undefined;
   if (data.tenant_key && data.sender.tenant_key && data.tenant_key !== data.sender.tenant_key)
     return undefined;
-  const route = config.routes.find(
-    (r) => r.chatId === data.message.chat_id && r.chatType === data.message.chat_type,
-  );
+  const configured = config.routes.find((r) => r.chatId === data.message.chat_id);
+  if (configured && configured.chatType !== data.message.chat_type) return;
+  const route =
+    configured ??
+    (data.message.chat_type === "group" &&
+    data.sender.sender_type === "user" &&
+    data.message.mentions?.some((m) => m.id.open_id === botOpenId)
+      ? discover?.(data.message.chat_id, data.sender.sender_id.open_id)
+      : undefined);
   if (!route) return undefined;
   const senderType = data.sender.sender_type === "app" ? "bot" : data.sender.sender_type;
   if (!allowedSender(route, data.sender.sender_id.open_id, senderType)) return undefined;

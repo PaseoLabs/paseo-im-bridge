@@ -399,6 +399,11 @@ export class Feishu implements MessagePort {
       });
     });
   }
+  async groupName(chatId: string): Promise<string | undefined> {
+    // Names are display-only. The app can operate without chat info access.
+    const result = await this.client.im.v1.chat.get({ path: { chat_id: chatId } });
+    if (result.code === 0) return result.data?.name?.trim().slice(0, 128);
+  }
   status(): string {
     return this.socket?.getConnectionStatus().state ?? "idle";
   }
@@ -778,6 +783,11 @@ export class Feishu implements MessagePort {
     return JSON.stringify({ file_key: key });
   }
   private checkOutput(delivery: Delivery): void {
+    if (
+      delivery.routeId.startsWith("automatic-") &&
+      !this.config.routes.some((r) => r.id === delivery.routeId)
+    )
+      throw new DeliveryError("superseded", "group_disabled");
     if (delivery.source.kind !== "agent") return;
     const reason = this.store.outputFence(
       delivery.routeId,

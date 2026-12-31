@@ -33,6 +33,14 @@ Create an internal app, enable the bot, and limit its availability to your inten
 
 Group-wide message access lets the app receive all group messages. Enable it only when you need follow-ups without a mention. For group use, add the bot to the target group and allow it to post.
 
+## Automatic group access
+
+For an existing local single-owner bot, run `npm run setup:groups` in the checkout. This adds `groupDefaults` to the host configuration and saves the original as `config.json.before-groups`. Reload with `paseo plugin reload im-bridge`. Fresh installations can select the same options during setup.
+
+Add the bot to a group and mention it in a new message. Automatic access handles the first question. With approval enabled, check the group under **消息渠道**, allow it and ask again. Use a new topic for a separate Codex session. Mention the bot again on follow-ups unless you enabled `im:message.group_msg`. Text and supported rich text work without a new worktree, file uploads or proactive posting. Disable a group in settings to stop new requests. Check existing work separately in Paseo.
+
+For manual setup, set the top-level `groupDefaults` to an object with the verified `ownerId`, a visible project’s `workspaceId`, its absolute `cwd` and a boolean `requireConfirmation`. The default `access` is `owner`. Use `members` with an explicit `memberIds` list for trusted users. With `all`, only the owner can introduce the bot, then any human member can ask. Replies are visible to everyone. Changes to the workspace or membership require fresh approval. Explicit routes take precedence. Removing defaults disables automatic access.
+
 ## 2. Configure the host manually
 
 On the Paseo host, copy [config.example.json](../config.example.json) into `~/.config/paseo-im-bridge/config.json`. Create `bridge.env` alongside it. Limit both files to their owner with mode `600`.
