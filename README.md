@@ -1,6 +1,6 @@
 # Paseo IM Bridge
 
-**English** · [简体中文](./README.zh-CN.md)
+**English** · [Simplified Chinese](./README.zh-CN.md)
 
 Talk to a [Paseo](https://paseo.sh) agent in Feishu. Message your bot privately or mention it in a group. Replies stay in the original chat.
 

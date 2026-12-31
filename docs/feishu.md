@@ -1,6 +1,6 @@
 # Connect a Feishu bot
 
-[Back to Paseo IM Bridge](../README.md) · [简体中文](./feishu.zh-CN.md)
+[Back to Paseo IM Bridge](../README.md) · [Simplified Chinese](./feishu.zh-CN.md)
 
 The settings page manages one Feishu app. To run two bots on one machine, use separate Paseo instances with distinct home directories, plugin configurations and state directories. Each bot needs its own app credentials.
 
@@ -43,7 +43,7 @@ From a checkout with development dependencies installed, run `npm run setup` on 
 
 For an existing wizard setup, open **Edit connection**. To add groups from the terminal to an eligible single-owner bot, run `npm run setup:groups` in the checkout. This adds `groupDefaults` to the host configuration and saves the original as `config.json.before-groups`. Reload with `paseo plugin reload im-bridge`. Fresh installations can select the same options during setup.
 
-Add the bot to a group and mention it in a new message. Automatic access handles the first question. With approval enabled, check the group under **消息渠道**, allow it and ask again. Use a new topic for a separate Codex session. Mention the bot again on follow-ups unless you enabled `im:message.group_msg`. Text and supported rich text work without a new worktree, file uploads or proactive posting. Disable a group in settings to stop new requests. Check existing work separately in Paseo.
+Add the bot to a group and mention it in a new message. Automatic access handles the first question. If approval is required, open **Connections**, select **Approve** for the pending group and confirm. Mention the bot again to ask your question. Use a new topic for a separate Codex session. Mention the bot again on follow-ups unless you enabled `im:message.group_msg`. Text and supported rich text work without a new worktree, file uploads or proactive posting. Disable a group in settings to stop new requests. Check existing work separately in Paseo.
 
 For manual setup, set the top-level `groupDefaults` to an object with the verified `ownerId`, a visible project’s `workspaceId`, its absolute `cwd` and a boolean `requireConfirmation`. The default `access` is `owner`. Use `members` with an explicit `memberIds` list for trusted users. With `all`, only the owner can introduce the bot, then any human member can ask. Replies are visible to everyone. Changes to the workspace or membership require fresh approval. Explicit routes take precedence. Removing defaults disables automatic access.
 
@@ -69,7 +69,7 @@ paseo plugin ls im-bridge
 paseo plugin logs im-bridge
 ```
 
-Open **消息渠道** (Messaging channels) in Paseo's plugin settings. Look for **已连接** (Connected) next to the configured service. Send the bot a private message from an authorized account and verify the reply in the linked Paseo session.
+Open **Connections** in the IM Bridge settings. Look for **Connected** next to the service name. Send the bot a private message from an authorized account and verify the reply in the linked Paseo session.
 
 For read-only diagnostics, build the optional CLI from the checkout. The first command after the build verifies host identity and credential loading. The second checks app permissions and group bots.
 
@@ -194,7 +194,7 @@ The plugin checks the caller when accepting a post and again before delivery. Re
 
 A reaction acknowledges the request. Short tasks reply directly. After ten seconds, an active private request or group task gets a progress card. The answer replaces the progress on that card. Additional parts stay in the same thread. A collapsed section can show public steps and recent activity categories.
 
-Step titles are visible to chat members. Turn on **仅显示任务状态** (Status only) to hide details across channels, or set `tasks.progress` to `false` for a group. Set `tasks.reactions` to `false` to disable group reactions independently.
+**Show status only** is on by default. It hides step descriptions and tool activity on progress cards. If you turn it off, chat members may see those details, subject to each group’s privacy settings. Set `tasks.progress` to `false` to disable progress cards for a group. Set `tasks.reactions` to `false` to disable group reactions independently.
 
 ## Troubleshooting
 
