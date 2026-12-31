@@ -1,4 +1,5 @@
 import { defineRpc, defineSettings } from "@getpaseo/plugin";
+import { management } from "./connect.js";
 import { z } from "zod";
 
 export const preferences = defineSettings({
@@ -18,6 +19,9 @@ const route = z.object({
   id: z.string(),
   type: z.enum(["p2p", "group"]),
   projects: z.number(),
+  users: z.number().optional(),
+  taskMode: z.string().optional(),
+  workspaceRouting: z.boolean().optional(),
   active: z.number(),
   queued: z.number(),
   attention: z.number(),
@@ -54,6 +58,7 @@ export const statusRpc = defineRpc({
   input: z.object({}),
   output: z.object({
     channels: z.array(channel),
+    management: management.optional(),
   }),
 });
 

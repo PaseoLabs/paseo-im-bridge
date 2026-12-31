@@ -1,6 +1,6 @@
 {
   "name": "paseo-im-bridge",
-  "version": "0.1.0-beta.1",
+  "version": "0.1.0-beta.2",
   "private": true,
   "type": "module",
   "engines": {
@@ -15,9 +15,9 @@
     "test": "tsx --test test/*.test.ts",
     "start": "node dist/cli.js",
     "typecheck": "tsc -p tsconfig.plugin.json && tsc -p tsconfig.client.json",
-    "lint": "oxlint index.client.tsx index.server.ts shared server",
-    "format": "oxfmt index.client.tsx index.server.ts shared server test",
-    "format:check": "oxfmt --check index.client.tsx index.server.ts shared server test",
+    "lint": "oxlint index.client.tsx index.server.ts client shared server",
+    "format": "oxfmt index.client.tsx index.server.ts client shared server test",
+    "format:check": "oxfmt --check index.client.tsx index.server.ts client shared server test",
     "setup": "tsx server/cli.ts setup",
     "setup:groups": "tsx server/cli.ts setup-groups"
   },

@@ -16,3 +16,5 @@ config.json.new
 compatibility.json
 backups/
 .DS_Store
+config.json.before-edit
+config.json.*.tmp

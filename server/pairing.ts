@@ -19,39 +19,117 @@ export interface DirectMessageSource {
   ): () => void;
 }
 
+export class Verification {
+  private close?: () => void;
+  private timer?: NodeJS.Timeout;
+  private active = true;
+  private code: string | undefined;
+  ready = false;
+  owner?: DirectChat;
+  failed = false;
+
+  constructor(
+    private source: DirectMessageSource,
+    private notify: (v: Verification) => void = () => {},
+  ) {}
+  start() {
+    const source = this.source;
+    const notify = () => this.notify(this);
+    this.expire(30_000, notify);
+    try {
+      this.close = source.listen(
+        () => {
+          if (!this.active || this.ready) return;
+          this.ready = true;
+          // Publishers may need an administrator to approve the app first.
+          this.expire(30 * 60_000, notify);
+          notify();
+        },
+        (chat, text) => {
+          if (
+            !this.active ||
+            !this.code ||
+            text !== this.code ||
+            chat.channel !== source.channel ||
+            chat.accountId !== source.accountId ||
+            !chat.chatId ||
+            !chat.userId
+          )
+            return;
+          this.owner = chat;
+          this.stop();
+          notify();
+        },
+        () => this.fail(notify),
+      );
+      if (!this.active) this.close();
+    } catch {
+      this.fail(notify);
+    }
+  }
+  private expire(ms: number, notify: () => void) {
+    clearTimeout(this.timer);
+    this.timer = setTimeout(() => this.fail(notify), ms);
+    this.timer.unref();
+  }
+  private fail(notify: () => void) {
+    if (!this.active) return;
+    this.failed = true;
+    this.stop();
+    notify();
+  }
+  issue() {
+    if (!this.active || !this.ready) throw new Error("connection_not_ready");
+    this.code = "paseo-" + randomBytes(10).toString("hex");
+    const code = this.code;
+    clearTimeout(this.timer);
+    this.timer = setTimeout(() => {
+      this.code = undefined;
+      this.expire(30 * 60_000, () => this.notify(this));
+      this.notify(this);
+    }, 300_000);
+    this.timer.unref();
+    return code;
+  }
+  current() {
+    return this.code;
+  }
+  stop() {
+    if (!this.active) return;
+    this.active = false;
+    clearTimeout(this.timer);
+    this.code = undefined;
+    this.close?.();
+  }
+}
+
 export async function verifyOwner(
   source: DirectMessageSource,
   showCode: (code: string) => void,
   signal: AbortSignal,
+  waitForPublication?: () => Promise<void>,
 ) {
-  const code = "paseo-" + randomBytes(10).toString("hex");
-  let close: (() => void) | undefined;
-  let timer: NodeJS.Timeout | undefined;
+  let verification: Verification | undefined;
   let cancel: (() => void) | undefined;
+  let issued = false;
   try {
     return await new Promise<DirectChat>((resolve, reject) => {
       signal.throwIfAborted();
       cancel = () => reject(new Error("pairing_cancelled"));
       signal.addEventListener("abort", cancel, { once: true });
-      timer = setTimeout(() => reject(new Error("pairing_timeout")), 300000);
-      close = source.listen(
-        () => showCode(code),
-        (chat, text) => {
-          if (
-            text === code &&
-            chat.channel === source.channel &&
-            chat.accountId === source.accountId &&
-            chat.chatId &&
-            chat.userId
-          )
-            resolve(chat);
-        },
-        () => reject(new Error("channel_connection_failed")),
-      );
+      verification = new Verification(source, (v) => {
+        if (v.owner) return resolve(v.owner);
+        if (v.failed) return reject(new Error("channel_connection_failed"));
+        if (issued) return reject(new Error("pairing_timeout"));
+        issued = true;
+        const issue = () => showCode(v.issue());
+        if (waitForPublication) void waitForPublication().then(issue).catch(reject);
+        else issue();
+      });
+      verification.start();
     });
   } finally {
-    clearTimeout(timer);
     if (cancel) signal.removeEventListener("abort", cancel);
-    close?.();
+    verification?.stop();
   }
 }

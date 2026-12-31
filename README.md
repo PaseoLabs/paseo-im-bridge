@@ -2,39 +2,41 @@
 
 **English** · [简体中文](./README.zh-CN.md)
 
-Message a [Paseo](https://paseo.sh) agent in Feishu or add the bot to a group and mention it. Replies stay in the original chat.
+Talk to a [Paseo](https://paseo.sh) agent in Feishu. Message your bot privately or mention it in a group. Replies stay in the original chat.
+
+This source preview supports one dedicated Feishu bot per host. No separate skill, MCP server or public webhook is needed. The settings page offers English and Chinese. The terminal wizard and bot status messages use Chinese.
 
 ## Install
 
-This source preview uses a local Paseo 0.22.4+ host, Node.js 22.13+ and a **new, dedicated Feishu bot**. You do not need a skill, a separate MCP server or a public webhook. The setup prompts and status messages are in Chinese.
+Use Paseo 0.22.4+ and Node.js 22.13+. The in-app wizard expects a local, passwordless Paseo host. For Lark, password-protected hosts or custom routing, see [manual setup](./docs/feishu.md#2-configure-the-host-manually).
 
-1. For private messages, prepare a dedicated Paseo session. For groups, choose an existing workspace suitable for sharing and set up Codex.
-2. Create an [internal Feishu app](https://open.feishu.cn/app), enable the bot, restrict access to yourself and request the [direct message permissions](./docs/feishu.md#1-create-the-app). For groups also request `im:message.group_at_msg:readonly`. Use a bot with no other event consumer.
-3. Run these commands on the Paseo host.
+1. Review [permissions and storage](./SECURITY.md). Trusted plugins run with your host account's permissions. On the intended host, turn on **Settings → Plugins → Enable plugins**.
+2. Run these commands on that host. Keep the checkout in place.
 
 ```sh
 git clone https://github.com/PaseoLabs/paseo-im-bridge.git
 cd paseo-im-bridge
 npm ci --ignore-scripts
-npm run setup
-```
-
-Select a private session by number, or enter `0` for groups only. Choose `1` for automatic group access, `2` for approval per group or Enter to skip groups. Select an existing workspace if prompted. Enter the App ID and App Secret. Keep the terminal open while enabling long connections, subscribing to `im.message.receive_v1` and publishing the app. Send the one-time code in a **direct message** to your bot, even for a group-only setup. Type `yes` in the terminal to save. The code verifies your identity and gets no chat reply. If approval takes over five minutes, repeat setup after approval.
-
-Once saved, install from the same directory. Keep the checkout in place.
-
-```sh
 paseo plugin install "$PWD"
 ```
 
-In Paseo plugin settings, open **消息渠道** and check for **已连接**. Send a private message or invite your bot to a group and mention it in a new message.
+3. Open **Plugins → Paseo IM Bridge → Settings**. Choose **Connect Feishu**. Switch to **English** at the top if needed. On a shared or untrusted connection, use the [host terminal instead](./docs/feishu.md#terminal-setup).
+4. Create a [dedicated internal app](https://open.feishu.cn/app), enable the bot and restrict it to yourself. Grant the [required permissions](./docs/feishu.md#1-create-the-app). Enter its App ID and App Secret. Do not reuse a bot connected to another service.
+5. Keep the page open or choose **Continue later** on the same client. Return within 30 minutes. Restarting the client or host ends the local draft. In Feishu, enable long connections and subscribe to `im.message.receive_v1`. Publish the app. After approval, generate a code and send it **privately** to your bot within five minutes. This also verifies a groups-only setup. The bot does not reply to the code.
+6. Select a dedicated private session, a group workspace or both. Review the permissions and confirm only if you sent the code. Check for **Connected**, then send a new message to verify the reply.
 
 ## Use the bot in groups
 
-Automatic access handles your first mention in each group. Only you can ask by default, but **everyone in the group sees replies**. Each topic gets a separate read-only Codex session in the same workspace. For sensitive workspaces choose approval per group. Approve the group under **消息渠道** and ask again. You can also disable and restore groups there.
+Choose **Edit connection → Group chats** and select an existing workspace safe to share. Set up Codex on the host. Invite the bot to a group and mention it in a new message. Leave approval on to review each new group in settings, then ask again. Turn approval off to accept your first mention immediately.
 
-For an existing single-owner bot, run `npm run setup:groups` followed by `paseo plugin reload im-bridge`. Existing manual routes take precedence. See [group settings](./docs/feishu.md#automatic-group-access).
+Only you can ask by default. **Everyone in the group sees the answers.** Each topic gets a separate read-only Codex session in the shared workspace. Changing the workspace or policy, or turning groups off and back on, requires approval again. You can disable or restore individual groups. [Manual rules](./docs/feishu.md#automatic-group-access) take precedence.
 
-For existing installations, Lark, custom ports or password-protected hosts, see [manual setup and advanced features](./docs/feishu.md). The selected agent and model provider may receive your messages. The local database retains them. Read [Access and data](./SECURITY.md) before connecting other users.
+The editor handles wizard-created connections. Advanced and legacy configurations stay file-managed. Before switching a private session, wait for open tasks to finish. The new session gets a separate binding. The first edit saves the original configuration as `config.json.before-edit`.
 
-[MIT license](./LICENSE)
+## Upgrade or uninstall
+
+For a directory installation, wait for tasks and deliveries to finish. Disable the plugin with `paseo plugin disable im-bridge`. Back up the full configuration and state directory while stopped. From the original checkout run `git pull --ff-only` on the branch you follow, then `npm ci --ignore-scripts` and `paseo plugin enable im-bridge`. Check the connection before resuming. Use the [rollback guide](./SECURITY.md#disconnect-or-roll-back) if needed.
+
+To uninstall, disable the plugin, run `paseo plugin remove im-bridge` and revoke the bot in Feishu. The checkout and external host files remain. Protect `~/.config/paseo-im-bridge/` or the legacy `~/.config/paseo-feishu-bridge/` directory. Deleting the database removes message history and duplicate protection.
+
+[Advanced and experimental features](./docs/roadmap.md) · [Contributing](./CONTRIBUTING.md) · [MIT license](./LICENSE)

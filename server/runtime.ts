@@ -116,6 +116,9 @@ export class FeishuRuntime implements ChannelRuntime {
           id: route.id,
           type: route.chatType,
           projects: route.tasks?.projects.length ?? 0,
+          users: route.userIds.length,
+          workspaceRouting: Boolean(route.workspaceRouting),
+          ...(route.tasks ? { taskMode: route.tasks.provider + " · " + route.tasks.modeId } : {}),
           active: (counts["inbox.running"] ?? 0) + (counts["inbox.dispatching"] ?? 0),
           queued: (counts["inbox.queued"] ?? 0) + (counts["outbox.queued"] ?? 0),
           attention: issues.length,
@@ -186,6 +189,22 @@ export class FeishuRuntime implements ChannelRuntime {
     } finally {
       this.calls.delete(call);
     }
+  }
+
+  canReconfigure() {
+    if (!this.current || this.calls.size) return false;
+    const ctx = this.current.context;
+    return ctx.config.routes.every((route) => {
+      const counts = ctx.store.counts(route.id);
+      return ![
+        "inbox.running",
+        "inbox.dispatching",
+        "inbox.permission",
+        "inbox.queued",
+        "outbox.queued",
+        "outbox.sending",
+      ].some((k) => counts[k]);
+    });
   }
 
   async close() {

@@ -767,3 +767,224 @@ test(
     assert.equal(config.routes.length, 2);
   },
 );
+
+import { Connections, describe, revise } from "../server/connect.js";
+import { Verification, type DirectChat } from "../server/pairing.js";
+import { privateAgents } from "../server/destinations.js";
+import type { HostClient } from "../server/host.js";
+import type { Command } from "../shared/connect.js";
+
+const testBot = "cli_0123456789abcdef";
+const ownerChat = {
+  channel: "feishu",
+  accountId: testBot,
+  tenantId: "tenant",
+  userId: "ou_test",
+  chatId: "oc_test",
+};
+function onboarding(t: TestContext) {
+  const home = mkdtempSync(join(tmpdir(), "im-setup-"));
+  const file = join(home, "config", "config.json");
+  let receive: (chat: DirectChat, text: string) => void = () => assert.fail("no listener");
+  let closes = 0;
+  const manager = new Connections(
+    file,
+    () => ({
+      channel: "feishu",
+      accountId: testBot,
+      listen(ready, onMessage) {
+        receive = onMessage;
+        ready();
+        return () => {
+          closes++;
+        };
+      },
+    }),
+    async () => ({
+      url: "ws://127.0.0.1:6767/ws",
+      host: "local",
+      agents: [
+        { id: "a", label: "A" },
+        { id: "b", label: "B" },
+      ],
+      workspaces: [{ id: "w", label: "W", cwd: "/verified" }],
+    }),
+    file,
+    () => file,
+  );
+  t.after(() => {
+    manager.close();
+    rmSync(home, { recursive: true, force: true });
+  });
+  let applied = 0;
+  const run = (cmd: Command, allow = true) =>
+    manager.handle(
+      cmd,
+      describe(file, file),
+      () => allow,
+      async () => {
+        applied++;
+      },
+    );
+  const start = async () => {
+    const result = await run({ action: "start", appId: testBot, secret: "example_secret" });
+    assert.equal(result.state, "connecting");
+    assert.ok(!JSON.stringify(result).includes("example_secret"));
+    return result.session;
+  };
+  return {
+    run,
+    start,
+    file,
+    manager,
+    closes: () => closes,
+    applied: () => applied,
+    receive: (text: string, chat = ownerChat) => receive(chat, text),
+  };
+}
+
+test("settings keep a private, single-use verification and recheck targets before writing", async (t) => {
+  const f = onboarding(t);
+  const session = await f.start();
+  const check = () => f.run({ action: "check", session });
+  assert.equal((await check()).state, "publish");
+  assert.equal((await f.run({ action: "issue", session: "wrong" })).state, "error");
+  const target = { agent: "a", workspace: "w", workspaceLabel: "W", confirm: true };
+  const save = { action: "save", session, revision: null, target } as const;
+  assert.equal((await f.run(save)).state, "error");
+  const first = await f.run({ action: "issue", session });
+  const next = await f.run({ action: "issue", session });
+  assert.equal(first.state, "code");
+  assert.equal(next.state, "code");
+  f.receive(first.code);
+  f.receive(next.code, { ...ownerChat, accountId: "other" });
+  assert.equal((await check()).state, "code");
+  f.receive(next.code);
+  assert.equal((await check()).state, "verified");
+  assert.equal(f.closes(), 1);
+  assert.equal(
+    (await f.run({ ...save, target: { ...target, workspace: "unknown" } })).state,
+    "error",
+  );
+  assert.equal(describe(f.file, f.file).kind, "new");
+  assert.deepEqual(await f.run({ ...save, target: { ...target, workspaceLabel: "changed" } }), {
+    state: "error",
+    reason: "target",
+  });
+  assert.equal((await f.run(save)).state, "saved");
+  assert.equal(f.applied(), 1);
+  assert.equal((await f.run(save)).state, "error");
+  const info = describe(f.file, f.file);
+  assert.equal(info.kind, "simple");
+  assert.ok(info.revision);
+  assert.ok(!JSON.stringify(info).includes("example_secret"));
+  assert.equal(loadConfig(f.file).groupDefaults?.cwd, "/verified");
+  assert.equal(loadConfig(f.file).groupDefaults?.access, "owner");
+  assert.equal(statSync(f.file).mode & 0o777, 0o600);
+  const change = {
+    action: "save",
+    session: null,
+    revision: info.revision,
+    target: { agent: "b", workspace: null, workspaceLabel: null, confirm: true },
+  } as const;
+  assert.deepEqual(await f.run(change, false), { state: "error", reason: "busy" });
+  assert.equal((await f.run(change)).state, "saved");
+  const cfg = loadConfig(f.file);
+  assert.equal(cfg.groupDefaults, undefined);
+  assert.notEqual(cfg.routes[0]?.id, "personal");
+  assert.deepEqual(cfg.routes[0]?.agent, { kind: "existing", agentId: "b" });
+  assert.equal(describe(f.file, f.file).kind, "simple");
+  assert.equal(loadConfig(f.file + ".before-edit").routes[0]?.id, "personal");
+  assert.equal((await f.run(change)).state, "error");
+  assert.throws(() => revise(f.file, info.revision!, "b", undefined), /conflict/);
+});
+
+test("cancellation removes the listener without writing and blocks stale confirmation", async (t) => {
+  const f = onboarding(t);
+  const session = await f.start();
+  const code = await f.run({ action: "issue", session });
+  assert.equal(code.state, "code");
+  await f.run({ action: "cancel", session });
+  f.receive(code.code);
+  assert.equal((await f.run({ action: "check", session })).state, "error");
+  assert.equal(f.closes(), 1);
+  assert.equal(describe(f.file, f.file).kind, "new");
+  const next = await f.start();
+  assert.notEqual(next, session);
+  f.manager.close();
+  assert.equal(f.closes(), 2);
+});
+
+test("advanced and legacy configurations cannot be simplified by the settings page", async (t) => {
+  const f = onboarding(t);
+  savePairing(f.file, {
+    owner: ownerChat,
+    agentId: "a",
+    appId: testBot,
+    serverId: "local",
+    secret: "example",
+    url: "ws://127.0.0.1:6767/ws",
+  });
+  assert.equal(describe(f.file).kind, "advanced");
+  const data = JSON.parse(readFileSync(f.file, "utf8"));
+  data.routes[0].userIds.push("ou_other");
+  const raw = JSON.stringify(data);
+  writeFileSync(f.file, raw);
+  assert.equal(describe(f.file, f.file).kind, "advanced");
+  assert.deepEqual(await f.run({ action: "options" }), { state: "error", reason: "manual" });
+  assert.equal(readFileSync(f.file, "utf8"), raw);
+});
+
+test("app approval time does not consume the five-minute code window", (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let deliver: (chat: DirectChat, text: string) => void = () => {};
+  const v = new Verification({
+    channel: "feishu",
+    accountId: testBot,
+    listen(ready, receive) {
+      deliver = receive;
+      ready();
+      return () => {};
+    },
+  });
+  v.start();
+  t.mock.timers.tick(600_000);
+  assert.equal(v.current(), undefined);
+  const expired = v.issue();
+  t.mock.timers.tick(300_001);
+  deliver(ownerChat, expired);
+  assert.equal(v.owner, undefined);
+  deliver(ownerChat, v.issue());
+  assert.deepEqual(v.owner, ownerChat);
+});
+
+test("private session chooser reads later pages and excludes bridge-owned or archived sessions", async () => {
+  const agents = await privateAgents({
+    fetchAgents: async ({ page }: { page: { cursor?: string } }) =>
+      page.cursor
+        ? { entries: [{ agent: { id: "later", provider: "codex" } }], pageInfo: { hasMore: false } }
+        : {
+            entries: [
+              { agent: { id: "group", labels: { feishuBridge: "bot" } } },
+              { agent: { id: "old", archivedAt: "today" } },
+            ],
+            pageInfo: { hasMore: true, nextCursor: "next" },
+          },
+  } as unknown as HostClient);
+  assert.deepEqual(
+    agents.map((a) => a.id),
+    ["later"],
+  );
+});
+
+test("turning group access off and on never resumes older chats silently", (t) => {
+  const { base, receive, open, input, groups } = groupFixture(t);
+  assert.ok(receive(input));
+  const original = groups.list()[0]!;
+  open({ ...base, groupDefaults: undefined });
+  const restored = open();
+  const record = restored.groups.list()[0]!;
+  assert.equal(record.state, "pending");
+  assert.notEqual(record.id, original.id);
+  assert.equal(restored.receive(input), undefined);
+});

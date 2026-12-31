@@ -1,7 +1,8 @@
 import { mkdirSync, writeFileSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { DirectChat, DirectMessageSource } from "./pairing.js";
-import * as lark from "@larksuiteoapi/node-sdk";
+import { localRequire } from "./sdk.js";
+const lark: typeof import("@larksuiteoapi/node-sdk") = localRequire("@larksuiteoapi/node-sdk");
 import { configSchema } from "./config.js";
 import { eventSchema } from "./inbound.js";
 const logger = { trace() {}, debug() {}, info() {}, warn() {}, error() {} };

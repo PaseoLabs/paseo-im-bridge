@@ -7,16 +7,16 @@ import {
   unlinkSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join, isAbsolute } from "node:path";
+import { dirname, join } from "node:path";
 import { createInterface } from "node:readline/promises";
 import { Writable } from "node:stream";
 import { createHostClient } from "@getpaseo/client/node";
 import { configSchema, type Config } from "./config.js";
-import { visible } from "./workspaces.js";
+import { privateAgents, groupWorkspaces } from "./destinations.js";
 import { configurationPath } from "./plugin-config.js";
 import { verifyOwner } from "./pairing.js";
 import { feishuSource, savePairing } from "./feishu-setup.js";
-const url = "ws://127.0.0.1:6767/ws";
+import { localHost } from "./local-host.js";
 const logger = { trace() {}, debug() {}, info() {}, warn() {}, error() {} };
 
 type Selection = { workspaceId: string; cwd: string; requireConfirmation: boolean };
@@ -30,28 +30,10 @@ async function chooseGroups(
   const mode = await ask("群聊接入 [1 直接使用 / 2 新群需确认 / 回车 跳过] > ");
   if (!mode) return;
   if (mode !== "1" && mode !== "2") throw new Error("invalid_group_mode");
-  const entries: Selection[] = [];
-  let cursor: string | undefined;
-  do {
-    const page = await client.fetchWorkspaces({
-      filter: { includeInternal: false, includeBackground: false },
-      page: { limit: 100, ...(cursor ? { cursor } : {}) },
-    });
-    for (const row of page.entries) {
-      if (!visible(row) || !row.workspaceDirectory || !isAbsolute(row.workspaceDirectory)) continue;
-      entries.push({
-        workspaceId: row.id,
-        cwd: row.workspaceDirectory,
-        requireConfirmation: mode === "2",
-      });
-      console.log(
-        entries.length,
-        JSON.stringify(row.title || row.name),
-        JSON.stringify(row.workspaceDirectory),
-      );
-    }
-    cursor = page.pageInfo?.hasMore ? (page.pageInfo.nextCursor ?? undefined) : undefined;
-  } while (cursor);
+  const entries: Selection[] = (await groupWorkspaces(client)).map((row, i) => {
+    console.log(i + 1, JSON.stringify(row.label));
+    return { workspaceId: row.id, cwd: row.cwd, requireConfirmation: mode === "2" };
+  });
   if (!entries.length) throw new Error("no_visible_workspace");
   const chosen = entries[Number(await ask("选择用于群聊的工作区编号 > ")) - 1];
   if (!chosen) throw new Error("invalid_workspace_choice");
@@ -139,10 +121,7 @@ export async function setup(groupsOnly = false) {
         ? "为本机已有的飞书机器人启用群聊。手工配置的群保持原样。"
         : "首次连接飞书 · 请使用专用机器人和本机 Paseo。",
     );
-    const serverId = readFileSync(
-      join(process.env.PASEO_HOME || join(homedir(), ".paseo"), "server-id"),
-      "utf8",
-    ).trim();
+    const { serverId, url } = localHost();
     if (
       existing &&
       (existing.paseo.url !== url ||
@@ -172,15 +151,9 @@ export async function setup(groupsOnly = false) {
         );
         return;
       }
-      const page = await client.fetchAgents({
-        sort: [{ key: "created_at", direction: "desc" }],
-        page: { limit: 20 },
-      });
-      const agents = page.entries.map((entry) => entry.agent).filter((agent) => !agent.archivedAt);
+      const agents = await privateAgents(client);
       console.log("0 仅群聊，不绑定私聊会话");
-      agents.forEach((agent, i) =>
-        console.log(i + 1, JSON.stringify(agent.title || agent.provider), agent.id.slice(0, 8)),
-      );
+      agents.forEach((agent, i) => console.log(i + 1, JSON.stringify(agent.label)));
       const selected = await ask("选择私聊的默认会话编号（请使用专用会话） > ");
       if (selected !== "0") {
         agentId = agents[Number(selected) - 1]?.id;
@@ -205,6 +178,9 @@ export async function setup(groupsOnly = false) {
       (code) =>
         console.log("请在 5 分钟内只向新机器人的私聊发送以下验证码。不要在群里发送。\n" + code),
       cancel.signal,
+      async () => {
+        await ask("长连接已建立。请等待应用发布获批，完成后按回车生成验证码 > ");
+      },
     );
     console.log("已收到验证码。该账号将可以使用你选定的会话或工作区，消息可能发送给模型提供商。");
     if ((await ask("如验证码是你本人在私聊中发送的，输入 yes 保存配置 > ")) !== "yes")

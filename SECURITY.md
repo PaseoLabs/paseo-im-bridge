@@ -4,7 +4,9 @@ Use a dedicated bot and a dedicated Paseo session. Anyone you authorize can requ
 
 Automatic group access lets verified users introduce the bot in any group they can invite it to. Replies are visible to all participants, even when a single user may ask questions. Choose a workspace safe to share or require confirmation for each group. Topic sessions share files. Codex receives a read-only sandbox setting. Review the provider’s tools and host integrations separately before sharing access.
 
-The setup code grants access to the person who sends it once you confirm locally. Keep it private. Close setup if it appears in another chat. Use one event consumer per app. During setup, messages other than the verification code are discarded.
+Use the setup page only on a trusted device over a protected connection to a trusted host. The App Secret travels to the daemon during setup. The plugin keeps it in memory during verification, writes it to the host credential file on confirmation and never returns it to the settings page. Use the terminal wizard if you prefer to keep credential entry on the host.
+
+The setup code grants access to the person who sends it once you confirm. Keep it private. Close setup if it appears in another chat. Use one event consumer per app. During setup, messages other than the verification code are discarded.
 
 The plugin runs with the daemon account’s access. Keep the configuration directory private, with mode 600 for the configuration and credential files. Chat text and attachments can reach your model provider. SQLite retains messages, chat bindings and delivery records without automatic expiry. Deleting the database removes duplicate protection. Protect backups as you would the original files.
 

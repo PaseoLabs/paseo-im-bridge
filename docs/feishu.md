@@ -6,7 +6,7 @@ Start with a private chat and one dedicated agent. Once that works, add a group 
 
 ## 1. Create the app
 
-For the [setup wizard](../README.md#install), request the first four scopes below. Reactions are optional. Leave group permissions and card callbacks off. The wizard discovers the chat, sender and tenant and writes the host files for you. Skip manual configuration and go to [verification](#3-verify-the-connection).
+For the [setup wizard](../README.md#install), request the first four scopes below. Reactions are optional. For groups also request the mention scope. Keep card callbacks off for basic use. The wizard discovers the chat, sender and tenant and writes the host files for you. Skip manual configuration and go to [verification](#3-verify-the-connection).
 
 Choose the service domain where your organization registered the app.
 
@@ -33,9 +33,13 @@ Create an internal app, enable the bot, and limit its availability to your inten
 
 Group-wide message access lets the app receive all group messages. Enable it only when you need follow-ups without a mention. For group use, add the bot to the target group and allow it to post.
 
+## Terminal setup
+
+From a checkout with development dependencies installed, run `npm run setup` on the host. Keep the terminal open until publication is approved, then press Enter to generate the code. A code expires in five minutes. Confirm with `yes` only if you sent it. Install the directory or reload an existing installation with `paseo plugin reload im-bridge`. Do not start the terminal wizard and the page wizard together.
+
 ## Automatic group access
 
-For an existing local single-owner bot, run `npm run setup:groups` in the checkout. This adds `groupDefaults` to the host configuration and saves the original as `config.json.before-groups`. Reload with `paseo plugin reload im-bridge`. Fresh installations can select the same options during setup.
+For an existing wizard setup, open **Edit connection**. To add groups from the terminal to an eligible single-owner bot, run `npm run setup:groups` in the checkout. This adds `groupDefaults` to the host configuration and saves the original as `config.json.before-groups`. Reload with `paseo plugin reload im-bridge`. Fresh installations can select the same options during setup.
 
 Add the bot to a group and mention it in a new message. Automatic access handles the first question. With approval enabled, check the group under **消息渠道**, allow it and ask again. Use a new topic for a separate Codex session. Mention the bot again on follow-ups unless you enabled `im:message.group_msg`. Text and supported rich text work without a new worktree, file uploads or proactive posting. Disable a group in settings to stop new requests. Check existing work separately in Paseo.
 

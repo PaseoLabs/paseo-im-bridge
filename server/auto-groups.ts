@@ -17,7 +17,12 @@ export class AutoGroups {
       const manual = config.routes.some((r) => r.chatId === row.chatId || r.id === row.id);
       if (manual && row.state !== "blocked")
         store.putGroup({ ...row, id: this.id(), state: "blocked" });
-      if (manual || !defaults) continue;
+      if (manual) continue;
+      if (!defaults) {
+        // Turning groups off and back on must not silently reactivate old chats.
+        if (row.state === "active") store.putGroup({ ...row, id: this.id(), state: "pending" });
+        continue;
+      }
       // A changed destination or membership must not inherit an older group's approval or context.
       if (row.policy !== this.policy) {
         row.id = this.id();

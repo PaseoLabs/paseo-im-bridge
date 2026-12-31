@@ -15,13 +15,13 @@ const idempotencyKey = z
     "Use one unique key per message. Reuse it to check delivery or retry the identical message.",
   );
 
-export function registerFeishuTools(server: PluginServerContext, runtime: FeishuRuntime) {
-  const routes = runtime.config.routes.filter((r) => r.reviewers !== undefined);
-  const hasPrivate = runtime.config.routes.some(
-    (r) => r.chatType === "p2p" && r.agent?.kind === "existing",
-  );
-  if (!routes.length && !hasPrivate && !runtime.config.groupDefaults) return () => {};
-  const groups = (allowed: typeof routes) =>
+export function registerFeishuTools(
+  server: PluginServerContext,
+  source: FeishuRuntime | (() => FeishuRuntime | undefined),
+) {
+  const current = () => (typeof source === "function" ? source() : source);
+  type Routes = FeishuRuntime["config"]["routes"];
+  const groups = (allowed: Routes) =>
     allowed
       .map(({ id, reviewers, people }) => {
         const names = [...Object.keys(people), ...Object.keys(reviewers ?? {})];
@@ -30,6 +30,8 @@ export function registerFeishuTools(server: PluginServerContext, runtime: Feishu
       .join("; ");
 
   function call(context: AgentToolContext, group: string | undefined, action: Action) {
+    const runtime = current();
+    if (!runtime) return { isError: true, text: "Bridge unavailable" };
     return runtime.invoke(context.agent.id, group, action, context.signal);
   }
 
@@ -46,7 +48,7 @@ export function registerFeishuTools(server: PluginServerContext, runtime: Feishu
     .min(1)
     .max(256)
     .describe("The Feishu messageId to quote from this session's thread.");
-  const send = (allowed: typeof routes) =>
+  const send = (allowed: Routes) =>
     defineAgentTool({
       name: "feishu_send",
       description: `Send an authorized message as the shared Feishu bot. Use this tool directly for new group posts. The Bridge already returns ordinary incoming tasks’ final answers. Specify the requested person or agent as recipient; if the alias is missing, report that instead of sending an unaddressed message. Groups and recipient aliases: ${groups(allowed)}. If queued or unconfirmed, check feishu_delivery_status with the same key. Only sent with a message ID confirms delivery. Finish the turn after sending.`,
@@ -142,6 +144,15 @@ export function registerFeishuTools(server: PluginServerContext, runtime: Feishu
   });
 
   return server.addHook("agent.open.before", async ({ request }) => {
+    const runtime = current();
+    if (!runtime) return;
+    const routes = runtime.config.routes.filter((r) => r.reviewers !== undefined);
+    if (
+      !routes.length &&
+      !runtime.config.groupDefaults &&
+      !runtime.config.routes.some((r) => r.chatType === "p2p" && r.agent?.kind === "existing")
+    )
+      return;
     if (request.purpose === "interactive" && request.workspaceId) {
       if (request.labels?.feishuAutomaticGroup)
         return { ...request, tools: [...request.tools, updates] };
