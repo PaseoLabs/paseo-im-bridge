@@ -14,7 +14,7 @@ Use Paseo 0.22.4+ and Node.js 22.13+. The in-app wizard expects a local, passwor
 2. Run these commands on that host. Keep the checkout in place.
 
 ```sh
-git clone https://github.com/PaseoLabs/paseo-im-bridge.git
+git clone --branch release/0.1.0-rc.1 https://github.com/PaseoLabs/paseo-im-bridge.git
 cd paseo-im-bridge
 npm ci --ignore-scripts
 paseo plugin install "$PWD"

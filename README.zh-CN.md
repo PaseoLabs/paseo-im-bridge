@@ -14,7 +14,7 @@
 2. 在运行 Paseo 的主机上执行以下命令。请保留该目录。
 
 ```sh
-git clone https://github.com/PaseoLabs/paseo-im-bridge.git
+git clone --branch release/0.1.0-rc.1 https://github.com/PaseoLabs/paseo-im-bridge.git
 cd paseo-im-bridge
 npm ci --ignore-scripts
 paseo plugin install "$PWD"
