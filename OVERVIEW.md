@@ -1,4 +1,4 @@
-# Paseo IM Bridge
+# IM Bridge
 
 Message a dedicated Paseo session in Feishu or mention the bot in a group. Each group topic gets a separate read-only Codex session in the workspace you select. By default, only you can ask. Everyone in the group sees the answers.
 

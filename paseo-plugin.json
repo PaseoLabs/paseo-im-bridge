@@ -1,6 +1,6 @@
 {
   "id": "im-bridge",
-  "name": "Paseo IM Bridge",
+  "name": "IM Bridge",
   "description": "Connect Paseo agents and workspaces to your team chat for threaded conversations and live task updates.",
   "requirements": { "paseo": ">=0.22.4" },
   "build": [["npm", "ci", "--omit=dev", "--ignore-scripts"]]
