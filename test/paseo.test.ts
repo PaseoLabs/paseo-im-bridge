@@ -94,6 +94,7 @@ test("completion received during history fetch cannot promote interim text to th
             epoch: "epoch-a",
             seq: 10,
             since: Date.now(),
+            idleBoundary: true,
           });
           if (finalReadFails)
             await assert.rejects(
@@ -110,7 +111,7 @@ test("completion received during history fetch cannot promote interim text to th
     }
 });
 
-test("registered sender reply never falls back or recreates an unavailable original Agent", async (t) => {
+test("existing session reply never falls back or recreates an unavailable original Agent", async (t) => {
   const dir = mkdtempSync(join(tmpdir(), "feishu-target-")),
     store = new Store(dir, "test"),
     cfg = config(dir);
@@ -118,7 +119,7 @@ test("registered sender reply never falls back or recreates an unavailable origi
     store.close();
     rmSync(dir, { recursive: true, force: true });
   });
-  cfg.routes[0]!.senders.push({ agentId: "agent-b", tokenEnv: "TOKEN_B" });
+  cfg.routes[0]!.agent = { kind: "existing", agentId: "agent-b" };
   const adapter = new Paseo(cfg, store, () => {}),
     fetched: string[] = [],
     loaded: string[] = [];
@@ -144,14 +145,11 @@ test("registered sender reply never falls back or recreates an unavailable origi
   assert.deepEqual(fetched, ["agent-b"]);
   assert.deepEqual(loaded, ["agent-b"]);
   unavailable = true;
-  for (const kind of ["existing", "per-thread"] as const) {
-    if (kind === "per-thread")
-      cfg.routes[0]!.agent = { kind, provider: "codex", cwd: "/tmp", modeId: "auto" };
-    await assert.rejects(
-      adapter.ensure(cfg.routes[0]!, "om_from_b", "agent-b"),
-      (error) => error instanceof DestinationUnavailableError && error.code === "agent_unavailable",
-    );
-  }
+  await assert.rejects(
+    adapter.ensure(cfg.routes[0]!, "om_from_b", "agent-b"),
+    (error) => error instanceof DestinationUnavailableError && error.code === "agent_unavailable",
+  );
+  cfg.routes[0]!.agent = { kind: "per-thread", provider: "codex", cwd: "/tmp", modeId: "auto" };
   await assert.rejects(
     adapter.ensure(cfg.routes[0]!, "om_from_b", "unregistered"),
     (error) =>
@@ -495,6 +493,7 @@ test("idle admissions use the host user queue even if another turn races; old ho
     epoch: "epoch-a",
     seq: 10,
     since: 0,
+    idleBoundary: true,
   });
   assert.deepEqual(await adapter.observe("agent-a", oldAnchor), { state: "running" });
 });
@@ -528,6 +527,7 @@ test("live tool activity follows only the verified prompt and starts over after 
     epoch: "epoch-a",
     seq: 10,
     since: 0,
+    idleBoundary: true,
   };
   const add = (seq: number, name: string, output: unknown = null) =>
     page.entries.push({
@@ -595,6 +595,7 @@ test("a failed or released timeline subscription is replaced without replaying t
         epoch: "epoch-a",
         seq: 10,
         since: 0,
+        idleBoundary: true,
       }),
     );
   await assert.rejects(observe(), /timeout/);
@@ -649,6 +650,7 @@ function timelineFixture(t: import("node:test").TestContext) {
         epoch: "epoch-a",
         seq: 10,
         since: Date.now(),
+        idleBoundary: true,
       }),
     );
   return { store, port, listeners, logs, observe, released };
@@ -718,344 +720,6 @@ test("idle subscriptions release once, active agents stay subscribed, and stale 
   await f.port.close();
   f.listeners[1]!("turn_canceled");
   assert.equal(f.store.terminal("agent-b", "turn-a"), undefined);
-});
-
-test("only explicitly listed private housekeeping tools get one-time approval on their owning turn", async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), "im-approval-"));
-  const store = new Store(dir, "test");
-  t.after(() => {
-    store.close();
-    rmSync(dir, { recursive: true, force: true });
-  });
-  const base = config(dir);
-  const policy = {
-    projectIds: ["p"],
-    provider: "codex",
-    modeId: "auto-review",
-    autoApproveTools: [
-      "feishu_check_updates",
-      "progress_start",
-      "progress_ticker",
-      "progress_finish",
-    ],
-  };
-  const route = {
-    id: "personal",
-    chatId: "oc_private",
-    chatType: "p2p",
-    userIds: ["ou_person"],
-    assistant: "existing",
-    agent: { kind: "existing", agentId: "agent-a" },
-    workspaceRouting: policy,
-  };
-  const parsed = (r: typeof route) => configSchema.safeParse({ ...base, routes: [r] });
-  assert.equal(
-    parsed({ ...route, workspaceRouting: { ...policy, autoApproveTools: ["feishu_send"] } })
-      .success,
-    false,
-  );
-  assert.equal(parsed({ ...route, chatType: "group" }).success, false);
-  assert.equal(parsed({ ...route, userIds: ["ou_person", "ou_other"] }).success, false);
-  const cfg = configSchema.parse({ ...base, routes: [route] });
-  const active = cfg.routes[0]!;
-  const settings = active.workspaceRouting;
-  assert.ok(settings && settings !== true);
-  const agentId = "agent-a",
-    messageId = "om_request";
-  const anchor = JSON.stringify({
-    agentId,
-    messageId,
-    epoch: "epoch-a",
-    seq: 10,
-    since: Date.now(),
-    idleBoundary: true,
-  });
-  const input = {
-    routeId: route.id,
-    messageId,
-    conversation: messageId,
-    senderId: "ou_person",
-    senderType: "user" as const,
-    text: "look up",
-    privateReceipt: true as const,
-  };
-  store.accept(input);
-  store.bind(route.id, messageId, agentId);
-  store.setJob(messageId, "running", agentId, anchor);
-  const port = new Paseo(cfg, store, () => {});
-  const tool = "feishu_check_updates",
-    name = "paseo." + tool;
-  const request = {
-    id: "perm",
-    name,
-    provider: "codex",
-    kind: "tool",
-    mcp: { server: "paseo", tool },
-    actions: [{ id: "allow_once", behavior: "allow" }],
-  };
-  const page = history("");
-  const agent = {
-    ...page.agent,
-    provider: "codex",
-    workspaceId: "workspace",
-    labels: {},
-    pendingPermissions: [request],
-  };
-  page.agent = agent;
-  let latest = agent;
-  function call(toolName: string, args: Record<string, string>) {
-    page.entries[1]!.item = {
-      type: "tool_call",
-      callId: "call",
-      name: "paseo." + toolName,
-      mcp: { server: "paseo", tool: toolName },
-      status: "running",
-      detail: { type: "unknown", input: args, output: null },
-      error: null,
-    };
-  }
-  const valid = { group: route.id, afterMessageId: messageId };
-  call(tool, valid);
-  const approvals: unknown[] = [];
-  Reflect.set(port, "client", {
-    isConnected: true,
-    getLastServerInfoMessage: () => ({ serverId: "server-a" }),
-    subscribeAgentTimeline: () => ({ ready: Promise.resolve(), release: async () => {} }),
-    fetchAgentTimeline: async () => page,
-    fetchAgent: async () => ({ agent: latest }),
-    fetchWorkspaces: async () => ({ entries: [{ id: "workspace", title: "workspace" }] }),
-    respondToPermissionAndWait: async (id: string, rid: string, resolution: unknown) => {
-      approvals.push([id, rid, resolution]);
-      return { resolution };
-    },
-  });
-  const observe = () => port.observe(agentId, anchor);
-  const blocked = async () => {
-    assert.deepEqual(await observe(), { state: "permission" });
-    assert.equal(approvals.length, 0);
-  };
-  const list = settings.autoApproveTools!;
-  delete settings.autoApproveTools;
-  await blocked();
-  settings.autoApproveTools = list;
-  active.userIds = ["ou_other"];
-  await blocked();
-  active.userIds = ["ou_person"];
-  for (const args of [
-    { ...valid, group: "team" },
-    { ...valid, afterMessageId: "other" },
-    { ...valid, path: "file" },
-  ]) {
-    call(tool, args);
-    await blocked();
-  }
-  call(tool, valid);
-  latest = { ...agent, pendingPermissions: [{ ...request, id: "replaced" }] };
-  await blocked();
-  latest = agent;
-  agent.pendingPermissions = [request, { ...request, id: "other" }];
-  await blocked();
-  agent.pendingPermissions = [{ ...request, mcp: { ...request.mcp, server: "fake" } }];
-  await blocked();
-  agent.pendingPermissions = [
-    { ...request, actions: [{ id: "mcp_persist_always", behavior: "allow" }] },
-  ];
-  await blocked();
-  for (const other of [
-    "feishu_send",
-    "feishu_reply",
-    "feishu_reply_file",
-    "CodexBash",
-    "progress_question_answer",
-  ]) {
-    agent.pendingPermissions = [
-      { ...request, name: "paseo." + other, mcp: { server: "paseo", tool: other } },
-    ];
-    call(other, valid);
-    await blocked();
-  }
-  agent.pendingPermissions = [request];
-  call(tool, valid);
-  page.entries[1]!.turnId = "unrelated";
-  await blocked();
-  page.entries[1]!.turnId = "turn-a";
-  store.accept({ ...input, messageId: "follow", text: "correction" });
-  const worker = new Worker(cfg, store, port, { send: async () => "unused" }, () => {});
-  await worker.dispatchTick();
-  assert.equal(store.delivery("deferred_permission:follow"), undefined);
-  assert.deepEqual(approvals, [
-    [agentId, "perm", { behavior: "allow", selectedActionId: "allow_once" }],
-  ]);
-  for (const [toolName, key] of [
-    ["progress_start", "title"],
-    ["progress_ticker", "text"],
-    ["progress_finish", "outcome"],
-  ] as const) {
-    agent.pendingPermissions = [
-      {
-        ...request,
-        id: toolName,
-        name: "paseo." + toolName,
-        mcp: { server: "paseo", tool: toolName },
-      },
-    ];
-    call(toolName, { [key]: "checking" });
-    assert.deepEqual(await observe(), { state: "running" });
-  }
-  assert.equal(approvals.length, 4);
-});
-
-test("a private command needs an authenticated click and the same live request", async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), "im-card-"));
-  const store = new Store(dir, "test");
-  t.after(() => {
-    store.close();
-    rmSync(dir, { recursive: true, force: true });
-  });
-  const cfg = configSchema.parse({
-    ...config(dir),
-    routes: [
-      {
-        id: "private",
-        chatType: "p2p",
-        chatId: "oc_dm",
-        userIds: ["ou_owner"],
-        assistant: "existing",
-        agent: { kind: "existing", agentId: "agent-a" },
-        workspaceRouting: {
-          provider: "codex",
-          projectIds: ["p"],
-          modeId: "auto-review",
-          approvalCards: true,
-        },
-      },
-    ],
-  });
-  const id = "om_request",
-    agentId = "agent-a";
-  const anchor = JSON.stringify({
-    agentId,
-    messageId: id,
-    epoch: "epoch-a",
-    seq: 10,
-    since: Date.now(),
-    idleBoundary: true,
-  });
-  store.accept({
-    messageId: id,
-    conversation: id,
-    routeId: "private",
-    senderId: "ou_owner",
-    senderType: "user",
-    privateReceipt: true,
-    text: "check",
-  });
-  store.bind("private", id, agentId);
-  store.setJob(id, "running", agentId, anchor);
-  const page = history("");
-  const agent = { ...page.agent, provider: "codex", workspaceId: "workspace", labels: {} };
-  page.agent = agent;
-  function command(key: string, command = "gh pr list") {
-    agent.pendingPermissions = [
-      {
-        id: "permission-" + key,
-        provider: "codex",
-        kind: "tool",
-        name: "CodexBash",
-        input: { command, cwd: "/project" },
-      },
-    ];
-    page.entries[1]!.item = {
-      type: "tool_call",
-      status: "running",
-      name: "shell",
-      callId: key,
-      error: null,
-      detail: { type: "shell", command },
-    };
-  }
-  const sent: unknown[] = [],
-    decisions: unknown[] = [];
-  const port = new Paseo(cfg, store, () => {});
-  Reflect.set(port, "client", {
-    isConnected: true,
-    getLastServerInfoMessage: () => ({ serverId: "server-a" }),
-    subscribeAgentTimeline: () => ({ ready: Promise.resolve(), release: async () => {} }),
-    fetchAgentTimeline: async () => page,
-    fetchAgent: async () => ({ agent }),
-    fetchWorkspaces: async () => ({ entries: [{ id: "workspace", title: "workspace" }] }),
-    respondToPermissionAndWait: async (a: string, r: string, resolution: unknown) => {
-      decisions.push([a, r, resolution]);
-      agent.pendingPermissions = [];
-      return { resolution };
-    },
-  });
-  const worker = new Worker(
-    cfg,
-    store,
-    port,
-    {
-      send: async (_r, d) => {
-        sent.push(d.approval);
-        return "om_card";
-      },
-    },
-    () => {},
-  );
-  function event(decision = "allow") {
-    const card = port.approvals.card(id)!;
-    return {
-      app_id: cfg.feishu.appId,
-      tenant_key: cfg.feishu.tenantKey,
-      operator: { open_id: "ou_owner" },
-      context: { open_chat_id: "oc_dm", open_message_id: "om_card" },
-      action: {
-        tag: "button",
-        value: { action: "im_bridge.permission", request: id, token: card.token, decision },
-      },
-    };
-  }
-  command("first");
-  await worker.dispatchTick();
-  assert.equal(port.approvals.click(event())?.toast.type, "info");
-  await worker.deliverTick();
-  assert.deepEqual(sent, [port.approvals.card(id)]);
-  assert.match(port.approvals.card(id)!.summary, /gh pr list/);
-  assert.equal(store.delivery("permission:" + id), undefined);
-  const click = event();
-  for (const other of [
-    { app_id: "fake" },
-    { tenant_key: "wrong" },
-    { operator: { open_id: "ou_other" } },
-    { context: { ...click.context, open_chat_id: "oc_other" } },
-    { context: { ...click.context, open_message_id: "om_other" } },
-  ]) {
-    assert.equal(port.approvals.click({ ...click, ...other })?.toast.type, "info");
-  }
-  const now = Date.now();
-  const clock = t.mock.method(Date, "now", () => now + 610000);
-  assert.equal(port.approvals.click(click)?.toast.type, "info");
-  clock.mock.restore();
-  assert.equal(port.approvals.click(click)?.toast.type, "success");
-  assert.equal(port.approvals.click(click)?.toast.type, "info");
-  command("replaced");
-  await worker.tick();
-  assert.deepEqual(decisions, []);
-  assert.equal(port.approvals.click(click)?.toast.type, "info");
-  assert.equal(port.approvals.click(event("deny"))?.toast.type, "success");
-  await worker.tick();
-  assert.deepEqual(decisions, [[agentId, "permission-replaced", { behavior: "deny" }]]);
-  command("last");
-  await worker.tick();
-  assert.equal(port.approvals.click(event())?.toast.type, "success");
-  await worker.tick();
-  assert.deepEqual(decisions.at(-1), [agentId, "permission-last", { behavior: "allow" }]);
-  assert.equal(store.getJob(id)?.state, "running");
-  command("hidden", "echo password=abc");
-  await worker.tick();
-  assert.equal(port.approvals.card(id), undefined);
-  assert.equal(decisions.length, 2);
-  assert.equal(store.delivery("permission:" + id)?.state, "sent");
 });
 
 test("automatic group topics reuse the verified workspace and refuse changed access", async (t) => {

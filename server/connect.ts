@@ -79,12 +79,7 @@ export function describe(file: string, standardPath = standard()): Management {
         }
       : {}),
   };
-  if (
-    !expected ||
-    !lstatSync(file).isFile() ||
-    existsSync(join(dirname(file), "compatibility.json")) ||
-    !editable.safeParse(data).success
-  )
+  if (!expected || !lstatSync(file).isFile() || !editable.safeParse(data).success)
     return { kind: "advanced", ...info, revision: digest(raw) };
   return { kind: "simple", ...info, revision: digest(raw) };
 }
@@ -150,6 +145,7 @@ async function catalog() {
 }
 
 type Pending = {
+  claimed: boolean;
   session: string;
   appId: string;
   secret: string;
@@ -216,19 +212,35 @@ export class Connections {
         if (management.kind !== "new" || !fresh()) return failure("conflict");
         if (!/^cli_[a-fA-F0-9]{16}$/.test(cmd.appId) || !/^[-\w]+$/.test(cmd.secret))
           return failure("credentials");
-        if (this.pending && !this.pending.verification.failed) return failure("in_use");
+        const previous = this.pending;
+        if (previous && !previous.verification.failed) {
+          // A lost start response leaves no client able to poll or cancel. Only
+          // retry that same setup before the first authenticated poll.
+          if (previous.claimed || previous.appId !== cmd.appId || previous.secret !== cmd.secret)
+            return failure("in_use");
+          previous.session = randomUUID();
+          return { state: "connecting", session: previous.session };
+        }
         this.cancel();
         const verification = new Verification(this.source(cmd.appId, cmd.secret));
         const session = randomUUID();
         const expiry = setTimeout(() => this.cancel(), 45 * 60_000);
         expiry.unref();
-        this.pending = { appId: cmd.appId, secret: cmd.secret, session, verification, expiry };
+        this.pending = {
+          claimed: false,
+          appId: cmd.appId,
+          secret: cmd.secret,
+          session,
+          verification,
+          expiry,
+        };
         verification.start();
         return { state: "connecting", session };
       }
       const pending = this.pending;
       if (cmd.action !== "save") {
         if (!pending || cmd.session !== pending.session) return failure("expired");
+        pending.claimed = true;
         const { session, verification: v } = pending;
         if (v.failed) {
           this.cancel();
@@ -237,7 +249,7 @@ export class Connections {
         if (v.owner) return { state: "verified", session };
         if (!v.ready) return { state: "connecting", session };
         const code = cmd.action === "issue" ? v.issue() : v.current();
-        return code ? { state: "code", session, code } : { state: "publish", session };
+        return code ? { state: "code", session, code } : { state: "code_expired", session };
       }
       if (management.kind === "new") {
         if (!pending || pending.session !== cmd.session || !pending.verification.owner || !fresh())

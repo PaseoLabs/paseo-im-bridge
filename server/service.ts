@@ -1,14 +1,16 @@
-import { commandKey, newTaskInput, groupNotice, groupQuery } from "./chat-commands.js";
-import { isQuestion } from "./recall.js";
+import {
+  commandKey,
+  newTaskInput,
+  groupNotice,
+  groupQuery,
+  manualGroupNotice,
+} from "./chat-commands.js";
+import { isQuestion } from "./inbound.js";
 import type { Incoming } from "./store.js";
 import type { Config, Secrets, Route } from "./config.js";
 import { CommandCards } from "./command-card.js";
-import { handleChoice } from "./choice-card.js";
-import { reviewLogin } from "./private-queries.js";
-import { memoryIntent } from "./assistant.js";
-import { workspaceIntent } from "./workspaces.js";
 import { allowedTaskSender } from "./config.js";
-import { inspectFeishu, diagnoseConnection } from "./diagnostics.js";
+import { diagnoseConnection } from "./diagnostics.js";
 import { taskProgress } from "./progress.js";
 import { TaskFeedback } from "./feedback.js";
 import { Store, acquireLease } from "./store.js";
@@ -16,7 +18,6 @@ import { Feishu } from "./feishu.js";
 import { Paseo } from "./paseo.js";
 import { AutoGroups } from "./auto-groups.js";
 import { Worker, type Log } from "./worker.js";
-import { listen } from "./http.js";
 import type { BridgeContext } from "./actions.js";
 
 // Split only informational questions to a dedicated DM. Corrections, stops,
@@ -30,7 +31,6 @@ export function privateFollowUp(
   if (
     route.chatType !== "p2p" ||
     route.agent?.kind !== "existing" ||
-    route.assistant ||
     route.userIds.length !== 1 ||
     route.userIds[0] !== input.senderId ||
     !input.privateReceipt ||
@@ -44,7 +44,7 @@ export function privateFollowUp(
   )
     return input;
   const text = input.text.trim();
-  const explicit = /^(?:追问[：:]\s*|\/ask\s+)\S/iu.test(text);
+  const explicit = /^追问[：:]\s*\S/u.test(text);
   if (
     !explicit &&
     ((!isQuestion(text) && !/是不是|有没有|能不能|可不可以|么[。！]?$/.test(text)) ||
@@ -78,7 +78,6 @@ export function stateIdentity(config: Config): string {
     config.feishu.tenantKey,
     config.feishu.domain,
     config.paseo.serverId,
-    config.port,
   ]);
 }
 export interface BridgeService {
@@ -97,7 +96,6 @@ export interface BridgeService {
 interface ServiceOptions {
   englishStatus?: boolean;
   secrets: Secrets;
-  compatibilityHttp: boolean;
   signal: AbortSignal;
 }
 export async function startService(
@@ -113,15 +111,13 @@ export async function startService(
     englishStatus: options.englishStatus ?? initial.englishStatus ?? false,
     routes: [...initial.routes],
     get hidePrivateProgressDetails() {
-      return initial.hidePrivateProgressDetails ?? initial.hideProgressDetails ?? true;
+      return initial.hidePrivateProgressDetails ?? true;
     },
     get hideProgressDetails() {
       return initial.hideProgressDetails ?? true;
     },
   };
-  let context: BridgeContext | undefined;
   const release = acquireLease(config.stateDir);
-  let server: Awaited<ReturnType<typeof listen>> | undefined;
   let store: Store | undefined;
   let paseo: Paseo | undefined;
   let feishu: Feishu | undefined;
@@ -136,13 +132,9 @@ export async function startService(
     if (closing) return closing;
     closing = (async () => {
       stopping = true;
-      context = undefined;
       clearInterval(timer);
       feishu?.close();
-      // Stop accepting HTTP, then drain accepted requests before closing their SQLite connection.
       try {
-        const http = server;
-        if (http) await new Promise<void>((resolve) => http.close(() => resolve()));
         await Promise.allSettled([...dispatches, ...deliveries, ...pending]);
         await paseo?.close();
       } finally {
@@ -156,12 +148,6 @@ export async function startService(
     return closing;
   };
   try {
-    if (options.compatibilityHttp) server = await listen(config.port, () => context);
-    else if (config.paseo.pluginTokenFile) {
-      // Old standalone builds only lock the HTTP port. Check before recovering their queue.
-      const reservation = await listen(config.port, () => undefined);
-      await new Promise<void>((resolve) => reservation.close(() => resolve()));
-    }
     signal.throwIfAborted();
     store = new Store(config.stateDir, stateIdentity(config), config.englishStatus);
     for (const route of config.routes) {
@@ -171,12 +157,7 @@ export async function startService(
         : agent.kind === "existing"
           ? { kind: agent.kind, agentId: agent.agentId }
           : { kind: agent.kind, provider: agent.provider, cwd: agent.cwd };
-      if (route.assistant && agent?.kind === "existing") {
-        store.reserveAssistant(route.id, route.userIds[0]!, agent.agentId);
-      } else if (
-        (agent?.kind === "existing" && store.assistant(agent.agentId)) ||
-        route.senders.some((s) => store!.assistant(s.agentId))
-      ) {
+      if (agent?.kind === "existing" && store.reservedPrivateAgent(agent.agentId)) {
         throw new Error("private_assistant_reserved");
       }
       store.bindRoute(route.id, JSON.stringify([route.chatId, route.chatType, identity]));
@@ -205,7 +186,6 @@ export async function startService(
             : await agent.describeTaskWorkspace(id, workspace, project);
         return taskProgress(verified.directory, workspace, id, since, config.englishStatus);
       },
-      agent.approvals,
     );
     let updating: Promise<void> | undefined;
     const connect = () =>
@@ -274,21 +254,13 @@ export async function startService(
         deliveries.add(update);
       },
     );
-    const onChoice = (event: unknown) => {
-      const query = cards.click(event);
-      if (query) return query;
-      const approval = agent.approvals.click(event);
-      if (approval) {
-        if (approval.toast.type === "success") dispatchInput();
-        return approval;
-      }
-      const result = handleChoice(config, durable, event);
-      if (result.toast.type === "success") {
-        log("workspace_choice_accepted", {});
-        dispatchInput();
-      }
-      return result;
-    };
+    const onChoice = (event: unknown) =>
+      cards.click(event) ?? {
+        toast: {
+          type: "info" as const,
+          content: config.englishStatus ? "This card is no longer active." : "这张卡片已失效。",
+        },
+      };
     const onMessage = (event: unknown) => {
       const normalized = groups.normalize(
         event,
@@ -323,48 +295,10 @@ export async function startService(
         durable.acceptCommand(incoming, key);
         return;
       }
-      const askAssistant =
-        route.assistant &&
-        normalized.standalonePrivate &&
-        /^(?:助手[，,：:\s]|\/assistant\b)/i.test(incoming.text);
-      const memory =
-        route.assistant &&
-        incoming.senderType === "user" &&
-        !incoming.mediaKind &&
-        memoryIntent(incoming.text);
-      const command =
-        route.workspaceRouting &&
-        incoming.senderType === "user" &&
-        !incoming.mediaKind &&
-        workspaceIntent(incoming.text, route);
-      // Keep independent commands out of correction routing even before a worker binds them.
-      const independent =
-        memory ||
-        (command && (command.kind === "background" || command.kind === "tasks")) ||
-        (normalized.standalonePrivate && reviewLogin(route, incoming));
-      if (independent) incoming.detached = true;
-      if (
-        independent ||
-        (route.assistant && command && command.kind === "pick" && command.confirmation)
-      ) {
-        if (incoming.conversation !== incoming.messageId)
-          incoming.replyOrigin = incoming.conversation;
-        incoming.conversation = incoming.messageId;
-      }
-      if (
-        !askAssistant &&
-        !independent &&
-        (!command || (command.kind === "resume" && !command.query)) &&
-        normalized.standalonePrivate &&
-        route.agent?.kind === "existing"
-      ) {
+      if (normalized.standalonePrivate && route.agent?.kind === "existing") {
         incoming.conversation =
-          durable.openPrivateTopic(
-            route.id,
-            incoming.senderId,
-            route.agent.agentId,
-            !!route.workspaceRouting,
-          ) ?? incoming.conversation;
+          durable.openPrivateTopic(route.id, incoming.senderId, route.agent.agentId) ??
+          incoming.conversation;
       }
       const pin = durable.workspacePin(route.id, incoming.conversation);
       if (pin && (pin.owner !== incoming.senderId || incoming.senderType !== "user")) return;
@@ -385,15 +319,17 @@ export async function startService(
         )
           return;
       }
-      const request =
-        command || independent || askAssistant
-          ? incoming
-          : privateFollowUp(durable, route, incoming, !!normalized.standalonePrivate);
+      const notice = manualGroupNotice(route, incoming, config.englishStatus);
+      if (notice) {
+        durable.groupNotice(incoming, notice);
+        return;
+      }
+      const request = privateFollowUp(durable, route, incoming, !!normalized.standalonePrivate);
       const result = durable.accept(
         request,
         normalized.route.reviewers !== undefined,
         Boolean(route.tasks && incoming.conversation === incoming.messageId),
-        command || independent || askAssistant || request.questionFor
+        request.questionFor
           ? 0
           : normalized.standalonePrivate ||
               task ||
@@ -414,14 +350,11 @@ export async function startService(
     };
     await messages.start(onMessage, signal, onChoice);
     signal.throwIfAborted();
-    context = {
+    const context: BridgeContext = {
       config,
-      secrets,
       store: durable,
-      inspectFeishu: (route) => inspectFeishu(messages.client, route, messages.botOpenId),
       readUpdates: (route, id, after) => worker.readUpdates(route, id, after),
       ready: () => !stopping && messages.status() === "connected" && agent.capabilities().connected,
-      status: () => ({ feishu: messages.status(), paseo: agent.capabilities() }),
       describeAgent: (agentId) => agent.describe(agentId),
       describeTaskWorkspace: (agentId, workspaceId, projectId) =>
         agent.describeTaskWorkspace(agentId, workspaceId, projectId),
@@ -431,7 +364,7 @@ export async function startService(
     };
     timer = setInterval(tick, 1000);
     tick();
-    log("bridge_ready", { port: server ? config.port : 0, routes: config.routes.length });
+    log("bridge_ready", { routes: config.routes.length });
     return {
       context,
       close,

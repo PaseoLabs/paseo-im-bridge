@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { configSchema } from "../server/config.js";
-import { type HttpContext } from "../server/http.js";
+import type { BridgeContext } from "../server/actions.js";
 import { normalizeEvent } from "../server/inbound.js";
 import { Store } from "../server/store.js";
 import { Worker } from "../server/worker.js";
@@ -17,7 +17,6 @@ test("two auto-attached sessions send with the same key and receive only their o
   const baseConfig = config(dir);
   const cfg = configSchema.parse({
     ...baseConfig,
-    paseo: { ...baseConfig.paseo, pluginTokenFile: "unused.token" },
     routes: [
       { ...baseConfig.routes[0], id: "private", chatType: "p2p", chatId: "oc_private" },
       {
@@ -32,15 +31,10 @@ test("two auto-attached sessions send with the same key and receive only their o
     ],
   });
   const route = cfg.routes[1]!;
-  const context: HttpContext = {
+  const context: BridgeContext = {
     config: cfg,
     store,
-    secrets: {
-      appSecret: "unused",
-      tokens: new Map([["FEISHU_TEAM_TOKEN", "separate-token-".repeat(4)]]),
-    },
     ready: () => true,
-    status: () => ({}),
     validateReply: async () => {},
     describeAgent: async (id) => identity(id),
   };
@@ -225,7 +219,6 @@ test("one silent reply per confirmed review, exact sender, topic, parent and exp
   const base = config(dir);
   const cfg = configSchema.parse({
     ...base,
-    paseo: { ...base.paseo, pluginTokenFile: "unused" },
     routes: [
       {
         id: "team",
@@ -318,13 +311,11 @@ test("proactive sends require a live authorized workspace at admission and again
         rmSync(dir, { recursive: true, force: true });
       });
       let live = identity("alice");
-      const context: HttpContext = {
+      const context: BridgeContext = {
         config: cfg,
         store,
         ready: () => true,
-        status: () => ({}),
         validateReply: async () => {},
-        secrets: { appSecret: "unused", tokens: new Map() },
         describeAgent: async (id) => identity(id),
       };
       const input = { text: "hello", idempotencyKey: "proactive-check" };

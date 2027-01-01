@@ -18,7 +18,7 @@ const incoming = (messageId: string, senderType: "user" | "bot" = "user"): Incom
 });
 function fixture(t: TestContext) {
   const dir = mkdtempSync(join(tmpdir(), "feishu-store-"));
-  const store = new Store(dir, "app:tenant:server:18767");
+  const store = new Store(dir, "app:tenant:server");
   t.after(() => {
     try {
       store.close();
@@ -33,7 +33,7 @@ test("acceptance is durable and message replay cannot create another job", (t) =
   assert.equal(store.accept(incoming("message-a")), "accepted");
   assert.equal(store.accept(incoming("message-a")), "duplicate");
   store.close();
-  const reopened = new Store(dir, "app:tenant:server:18767");
+  const reopened = new Store(dir, "app:tenant:server");
   try {
     assert.equal(reopened.accept(incoming("message-a")), "duplicate");
     assert.equal(reopened.jobs(["queued"]).length, 1);
@@ -43,30 +43,24 @@ test("acceptance is durable and message replay cannot create another job", (t) =
   }
 });
 
-test("legacy text jobs and queued media survive inbox migration and restart without changing replay semantics", (t) => {
+test("text jobs and queued media survive restart without changing replay semantics", (t) => {
   const { store, dir } = fixture(t);
   store.accept(incoming("old-text"));
   store.close();
-  const legacy = new DatabaseSync(join(dir, "bridge.sqlite"));
+  const restored = new Store(dir, "app:tenant:server");
   try {
-    legacy.exec("ALTER TABLE inbox DROP COLUMN media_kind");
-  } finally {
-    legacy.close();
-  }
-  const migrated = new Store(dir, "app:tenant:server:18767");
-  try {
-    assert.equal(migrated.getJob("old-text")?.text, "request");
-    assert.equal(migrated.getJob("old-text")?.mediaKind, undefined);
+    assert.equal(restored.getJob("old-text")?.text, "request");
+    assert.equal(restored.getJob("old-text")?.mediaKind, undefined);
     for (const kind of ["images", "merge_forward"] as const) {
       assert.equal(
-        migrated.accept({ ...incoming(kind), mediaKind: kind, text: "图文" }),
+        restored.accept({ ...incoming(kind), mediaKind: kind, text: "图文" }),
         "accepted",
       );
     }
   } finally {
-    migrated.close();
+    restored.close();
   }
-  const reopened = new Store(dir, "app:tenant:server:18767");
+  const reopened = new Store(dir, "app:tenant:server");
   try {
     assert.equal(reopened.accept(incoming("images")), "duplicate");
     assert.deepEqual(
@@ -87,7 +81,7 @@ test("crash at dispatch boundary is unknown, never queued for replay", (t) => {
   store.accept(incoming("message-a"));
   store.setJob("message-a", "dispatching", "agent-a", "anchor");
   store.close();
-  const reopened = new Store(dir, "app:tenant:server:18767");
+  const reopened = new Store(dir, "app:tenant:server");
   try {
     assert.equal(reopened.getJob("message-a")?.state, "unknown");
     assert.deepEqual(reopened.jobs(["queued"]), []);
@@ -173,7 +167,7 @@ test("document retries use the first snapshot and uploaded key across restart, t
   store.sending(first.id);
   store.setDocumentFileKey(first.id, "file_uploaded");
   store.close();
-  const reopened = new Store(dir, "app:tenant:server:18767");
+  const reopened = new Store(dir, "app:tenant:server");
   try {
     const [pending] = reopened.due();
     assert.equal(pending?.documentPath, path);
@@ -202,7 +196,7 @@ test("document retries use the first snapshot and uploaded key across restart, t
   }
 });
 
-test("legacy text outbox remains readable and cannot become a file with the same idempotency key", (t) => {
+test("text outbox remains readable after restart and cannot become a file with the same idempotency key", (t) => {
   const { store, dir } = fixture(t);
   const input = {
     id: "original",
@@ -215,25 +209,19 @@ test("legacy text outbox remains readable and cannot become a file with the same
   };
   const text = store.requestDelivery(input);
   store.close();
-  const db = new DatabaseSync(join(dir, "bridge.sqlite"));
+  const restored = new Store(dir, "app:tenant:server");
   try {
-    db.exec("DROP TABLE outbox_documents; ALTER TABLE outbox DROP COLUMN document_path");
-  } finally {
-    db.close();
-  }
-  const migrated = new Store(dir, "app:tenant:server:18767");
-  try {
-    assert.deepEqual(migrated.requestDelivery(input), text);
-    assert.deepEqual(migrated.due(), [text]);
+    assert.deepEqual(restored.requestDelivery(input), text);
+    assert.deepEqual(restored.due(), [text]);
     const document = { path: "file.docx", data: Buffer.from("snapshot") };
-    assert.throws(() => migrated.requestDelivery({ ...input, document }), /different request/);
-    assert.throws(() => migrated.documentData(input.id), /document_data_missing/);
+    assert.throws(() => restored.requestDelivery({ ...input, document }), /different request/);
+    assert.throws(() => restored.documentData(input.id), /document_data_missing/);
     assert.equal(
-      migrated.requestDelivery({ ...input, id: "new", document }).documentPath,
+      restored.requestDelivery({ ...input, id: "new", document }).documentPath,
       document.path,
     );
   } finally {
-    migrated.close();
+    restored.close();
   }
 });
 
@@ -294,7 +282,7 @@ test("same-millisecond messages retain acceptance order across restart", (t) => 
     ["om_z", "om_a"],
   );
   store.close();
-  const reopened = new Store(dir, "app:tenant:server:18767");
+  const reopened = new Store(dir, "app:tenant:server");
   try {
     assert.deepEqual(
       reopened.jobs(["queued"]).map((job) => job.messageId),
@@ -401,7 +389,7 @@ test("a lost successor ACK quarantines both possible owners across restart, not 
   store.setJob("other", "running", "agent-a", "other");
   store.setJob("second", "dispatching", "agent-a", "a2");
   store.close();
-  const recovered = new Store(dir, "app:tenant:server:18767");
+  const recovered = new Store(dir, "app:tenant:server");
   try {
     assert.equal(recovered.dispatchUncertain("agent-a"), true);
     assert.equal(recovered.getJob("first")?.error, "successor_ack_unknown");
@@ -448,7 +436,7 @@ test("a batch claim and its replay receipt commit atomically and survive restart
   store.setJob("b", "queued", null, null);
   store.claimInputs(owner, pending, "new-anchor");
   store.close();
-  const reopened = new Store(dir, "app:tenant:server:18767");
+  const reopened = new Store(dir, "app:tenant:server");
   try {
     assert.deepEqual(
       reopened.readReceipt("root").map((j) => [j.messageId, j.state]),
@@ -483,7 +471,7 @@ test("review loop pauses once per thread, survives restart and ignores replay af
   });
   for (let n = 1; n <= 5; n++) assert.equal(store.accept(bot(n), true), "accepted");
   store.close();
-  const reopened = new Store(dir, "app:tenant:server:18767");
+  const reopened = new Store(dir, "app:tenant:server");
   t.after(() => reopened.close());
   assert.equal(reopened.accept(bot(6), true), "bot_limit");
   assert.equal(reopened.accept({ ...bot(7), conversation: "parallel" }, true), "accepted");
@@ -559,22 +547,21 @@ test("retry-dispatch restores private feedback even when no card was opened", (t
   assert.equal(store.pendingFeedback()[0]?.id, "om_private");
 });
 
-test("legacy groups retain topic mode and a mode change survives reopening", (t) => {
+test("unsupported databases are rejected without changing schema or data", (t) => {
   const { store, dir } = fixture(t);
   store.close();
-  const legacy = new DatabaseSync(join(dir, "bridge.sqlite"));
-  legacy.exec(
-    "ALTER TABLE auto_groups DROP COLUMN mode; INSERT INTO auto_groups VALUES('oc_old','r','p','active',NULL)",
-  );
-  legacy.close();
-  const db = new Store(dir, "app:tenant:server:18767");
-  const [old] = db.autoGroups();
-  assert.equal(old!.mode, "thread");
-  db.putGroup({ ...old!, mode: "chat" });
-  db.close();
-  const next = new Store(dir, "app:tenant:server:18767");
-  assert.deepEqual({ ...next.autoGroups()[0] }, { ...old, mode: "chat" });
-  next.close();
+  const db = new DatabaseSync(join(dir, "bridge.sqlite"));
+  try {
+    for (const version of [0, 99]) {
+      db.exec("PRAGMA user_version=" + version);
+      const snapshot = db.prepare("SELECT * FROM sqlite_schema").all();
+      assert.throws(() => new Store(dir, "app:tenant:server"), /unsupported_state_schema/);
+      assert.deepEqual(db.prepare("SELECT * FROM sqlite_schema").all(), snapshot);
+      assert.equal(db.prepare("PRAGMA user_version").get()?.user_version, version);
+    }
+  } finally {
+    db.close();
+  }
 });
 test("group questions stay separate and a status request cannot suppress a task answer", (t) => {
   const { store } = fixture(t);
@@ -584,6 +571,7 @@ test("group questions stay separate and a status request cannot suppress a task 
   store.setJob("om_a", "running", "agent-a", "anchor");
   const active = store.getJob("om_a")!;
   store.accept({ ...first, messageId: "om_b", senderId: "ou_other" });
+  store.accept({ ...first, messageId: "om_again", text: "改成只跑测试" });
   assert.deepEqual(store.pendingInputs(active), []);
   assert.equal(store.hasPendingSuccessor(active), false);
   store.complete(active, ["first"], identity());
@@ -609,7 +597,7 @@ test("group questions stay separate and a status request cannot suppress a task 
   assert.equal(store.conversationForMessage("team", "om_q"), "om_task");
 });
 
-test("upgrade isolates an ambiguous group reply without releasing its tail or bypassing topic ordering", (t) => {
+test("delivery failure isolates an ambiguous group reply without releasing its tail or bypassing topic ordering", (t) => {
   const { store, dir } = fixture(t);
   for (const id of ["first", "next", "topic"]) {
     const conversation = id === "topic" ? id : "group-chat";
@@ -623,11 +611,9 @@ test("upgrade isolates an ambiguous group reply without releasing its tail or by
   );
   store.sending("result:first:0");
   assert.deepEqual(store.due(), []);
+  store.deliveryFailed("result:first:0", "unknown", "lost");
   store.close();
-  const legacy = new DatabaseSync(join(dir, "bridge.sqlite"));
-  legacy.exec("UPDATE outbox SET state='unknown',error='lost' WHERE id='result:first:0'");
-  legacy.close();
-  const reopened = new Store(dir, "app:tenant:server:18767");
+  const reopened = new Store(dir, "app:tenant:server");
   t.after(() => reopened.close());
   assert.equal(reopened.delivery("result:first:0")?.state, "unknown");
   assert.equal(reopened.delivery("result:first:1")?.state, "superseded");
@@ -681,7 +667,7 @@ test("group commands show the latest follow-up receipt and bypass a blocked task
   assert.doesNotMatch(groupNotice(store, { ...list, senderId: "ou_other" })!, /review PR/);
 });
 
-test("archiving waits for the retry receipt after restart and recognizes older confirmed parts", (t) => {
+test("archiving waits for the retry receipt after restart", (t) => {
   const { store, dir } = fixture(t);
   const root = { ...incoming("om_restart"), newTask: true as const, detached: true as const };
   store.accept(root);
@@ -691,7 +677,7 @@ test("archiving waits for the retry receipt after restart and recognizes older c
   const part = "result:om_restart:0";
   store.sending(part);
   store.close();
-  const reopened = new Store(dir, "app:tenant:server:18767");
+  const reopened = new Store(dir, "app:tenant:server");
   try {
     assert.equal(reopened.delivery(part)?.writeUnconfirmed, true);
     assert.equal(reopened.finishedTasks("team").length, 0);
@@ -700,18 +686,6 @@ test("archiving waits for the retry receipt after restart and recognizes older c
     assert.equal(reopened.finishedTasks("team").length, 1);
   } finally {
     reopened.close();
-  }
-  const legacy = new DatabaseSync(join(dir, "bridge.sqlite"));
-  try {
-    legacy.prepare("UPDATE outbox SET write_unconfirmed=1 WHERE id=?").run(part);
-  } finally {
-    legacy.close();
-  }
-  const upgraded = new Store(dir, "app:tenant:server:18767");
-  try {
-    assert.equal(upgraded.finishedTasks("team").length, 1);
-  } finally {
-    upgraded.close();
   }
 });
 

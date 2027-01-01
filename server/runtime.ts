@@ -1,3 +1,4 @@
+import { shortId } from "./workspaces.js";
 import { supportsNewTask } from "./chat-commands.js";
 import type { ChannelSnapshot, Diagnosis } from "../shared/status.js";
 import type { Config } from "./config.js";
@@ -26,7 +27,6 @@ export class FeishuRuntime implements ChannelRuntime {
   private failures = 0;
   state: RuntimeState = "starting";
   fault = "";
-  compatibilityHttp = false;
   constructor(
     readonly config: Config,
     private path: string,
@@ -45,7 +45,6 @@ export class FeishuRuntime implements ChannelRuntime {
   private async open() {
     try {
       const options = pluginOptions(this.path, this.config, this.isolated);
-      this.compatibilityHttp = options.compatibilityHttp;
       const service = await startService(this.config, this.log, {
         ...options,
         signal: this.stop.signal,
@@ -94,7 +93,6 @@ export class FeishuRuntime implements ChannelRuntime {
       state: this.state,
       fault: this.fault,
       ready: ctx?.ready() ?? false,
-      compatibilityHttp: this.compatibilityHttp,
       ...(this.config.groupDefaults
         ? {
             groupDefaults: {
@@ -131,6 +129,9 @@ export class FeishuRuntime implements ChannelRuntime {
             state: String(item.state),
             direction: String(item.direction),
             code: String(item.error ?? ""),
+            ...(item.direction === "inbox" && typeof item.id === "string"
+              ? { request: shortId(item.id) }
+              : {}),
             agent: item.agentId ? String(item.agentId) : null,
           })),
         };
@@ -149,6 +150,9 @@ export class FeishuRuntime implements ChannelRuntime {
         direction: row.direction === "inbox" ? ("inbox" as const) : ("outbox" as const),
         state: String(row.state),
         at: Number(row.createdAt),
+        ...(row.direction === "inbox" && typeof row.messageId === "string"
+          ? { request: shortId(row.messageId) }
+          : {}),
         agent: typeof row.agentId === "string" ? row.agentId : null,
       }));
   }
@@ -190,7 +194,7 @@ export class FeishuRuntime implements ChannelRuntime {
     return this.checking;
   }
 
-  changeGroup(id: string, action: "approve" | "block" | "restore" | "chat" | "thread") {
+  changeGroup(id: string, action: "approve" | "block" | "restore") {
     return this.current?.groups.change(id, action) ?? false;
   }
 
@@ -198,7 +202,7 @@ export class FeishuRuntime implements ChannelRuntime {
     const store = this.stop.signal.aborted ? undefined : this.current?.context.store;
     return !!(
       store?.automaticRoute(agentId) ||
-      store?.assistant(agentId) ||
+      store?.reservedPrivateAgent(agentId) ||
       store?.privateWorkspaceRoute(agentId) ||
       this.config.routes.some((r) => r.agent?.kind === "existing" && r.agent.agentId === agentId)
     );
@@ -214,8 +218,9 @@ export class FeishuRuntime implements ChannelRuntime {
         isError: true,
         text: "This agent can only read updates in its original group topic.",
       };
+    if (ctx.store.reservedPrivateAgent(agentId))
+      return { isError: true, text: "This private Feishu workspace is retired." };
     const privateRoute =
-      ctx.store.assistant(agentId)?.route ??
       ctx.store.privateWorkspaceRoute(agentId) ??
       this.config.routes.find(
         (r) => r.chatType === "p2p" && r.agent?.kind === "existing" && r.agent.agentId === agentId,
@@ -244,7 +249,7 @@ export class FeishuRuntime implements ChannelRuntime {
           : "Request unconfirmed. Check delivery with the same idempotency key before retrying.",
     };
     let result = unknown;
-    const call = executeAction(ctx, { route, agentId, plugin: true }, action, (code, body) => {
+    const call = executeAction(ctx, { route, agentId }, action, (code, body) => {
       result = { isError: code >= 400, text: JSON.stringify(body) };
     });
     this.calls.add(call);

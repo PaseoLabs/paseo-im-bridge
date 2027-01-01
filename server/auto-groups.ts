@@ -1,13 +1,14 @@
 import { commandKey, taskCommand } from "./chat-commands.js";
 import { randomUUID } from "node:crypto";
-import { GROUP_CHAT, stableAgentId, type Config, type Route } from "./config.js";
+import { DIRECT_CHAT, GROUP_CHAT, stableAgentId, type Config, type Route } from "./config.js";
 import { normalizeEvent } from "./inbound.js";
 import type { GroupRecord, Store } from "./store.js";
 
 export class AutoGroups {
   private readonly records = new Map<string, GroupRecord>();
   private readonly policy: string;
-  private readonly direct = new Map<string, string>();
+  private readonly direct = new Set<string>();
+  private readonly identity: string;
 
   constructor(
     private readonly config: Config,
@@ -15,14 +16,14 @@ export class AutoGroups {
   ) {
     const defaults = config.groupDefaults;
     this.policy = stableAgentId(JSON.stringify(defaults ?? null));
-    const identity = stableAgentId(
+    this.identity = stableAgentId(
       JSON.stringify([defaults?.ownerId, defaults?.workspaceId, defaults?.cwd, defaults?.profile]),
     );
     const allowed = new Set(defaults?.direct ? [defaults.ownerId, ...defaults.memberIds] : []);
-    for (const row of store.sharedDMs(this.policy, identity, allowed)) {
+    for (const row of store.sharedDMs(this.identity, allowed)) {
       if (config.routes.some((r) => r.chatId === row.chatId || r.id === row.id)) continue;
       config.routes.push(this.route(row.id, row.chatId, row.sender));
-      this.direct.set(row.id, row.firstMessage);
+      this.direct.add(row.id);
     }
     for (const row of store.autoGroups()) {
       const manual = config.routes.some((r) => r.chatId === row.chatId || r.id === row.id);
@@ -59,7 +60,6 @@ export class AutoGroups {
       automaticWorkspaceId: policy.workspaceId,
       userIds: sender ? [sender] : [policy.ownerId, ...policy.memberIds],
       botIds: [],
-      senders: [],
       mentionUserIds: [],
       people: {},
       allowGroupUserReplies: policy.access === "all",
@@ -105,12 +105,9 @@ export class AutoGroups {
     )
       return;
     if (route.chatType === "p2p") {
-      const first = this.direct.get(route.id);
-      // A query, stop or failed first dispatch may never bind an agent.
-      const defaultRoot = first ?? "direct-chat";
-      if (!first) {
-        this.store.bindDM(route.chatId, route.id, this.policy, incoming.senderId, defaultRoot);
-        this.direct.set(route.id, defaultRoot);
+      if (!this.direct.has(route.id)) {
+        this.store.bindDM(route.chatId, route.id, this.identity, incoming.senderId);
+        this.direct.add(route.id);
         this.config.routes.push(route);
       }
       if (result.unresolvedReply) {
@@ -127,7 +124,7 @@ export class AutoGroups {
         !commandKey(route, incoming) &&
         !this.store.independentTask(route.id, incoming.conversation)
       )
-        incoming.conversation = defaultRoot;
+        incoming.conversation = DIRECT_CHAT;
       return result;
     }
     const existing = this.records.get(route.chatId);
@@ -136,7 +133,6 @@ export class AutoGroups {
     if (!existing) {
       // Do not persist content or allocate an agent for pending groups.
       const record: GroupRecord = {
-        mode: "chat",
         id: route.id,
         chatId: route.chatId,
         policy: this.policy,
@@ -151,7 +147,6 @@ export class AutoGroups {
     const root = this.store.getJob(incoming.conversation);
     if (root?.routeId === route.id && root.newTask && root.senderId !== incoming.senderId) return;
     if (
-      (existing?.mode ?? "chat") === "chat" &&
       !incoming.threadId &&
       incoming.messageId === incoming.conversation &&
       taskCommand(incoming.text) === undefined
@@ -161,30 +156,23 @@ export class AutoGroups {
   }
 
   list() {
-    return [...this.records.values()].map(({ id, chatId, state, mode }) => ({
+    return [...this.records.values()].map(({ id, chatId, state }) => ({
       id,
       chatId,
       state,
-      mode,
     }));
   }
 
-  change(id: string, action: "approve" | "block" | "restore" | "chat" | "thread") {
+  change(id: string, action: "approve" | "block" | "restore") {
     const row = [...this.records.values()].find((r) => r.id === id);
     if (
       !row ||
+      !["approve", "restore", "block"].includes(action) ||
       (action === "approve" && row.state !== "pending") ||
       (action === "restore" && row.state !== "blocked") ||
       (action === "block" && row.state === "blocked")
     )
       return false;
-    if (action === "chat" || action === "thread") {
-      if (row.state === "blocked") return false;
-      const next = { ...row, mode: action };
-      this.store.putGroup(next);
-      this.records.set(row.chatId, next);
-      return true;
-    }
     if (action === "block") {
       const next: GroupRecord = { ...row, state: "blocked", id: this.id() };
       this.store.putGroup(next);
@@ -196,10 +184,12 @@ export class AutoGroups {
         route!.allowGroupUserReplies = false;
       }
     } else {
-      const next: GroupRecord = { ...row, state: "active" };
+      // A stale Reject or confirmation from another screen must not disable a
+      // newly approved group. The active route keeps its ID across restarts.
+      const next: GroupRecord = { ...row, id: this.id(), state: "active" };
       this.store.putGroup(next);
       this.records.set(row.chatId, next);
-      this.config.routes.push(this.route(row.id, row.chatId));
+      this.config.routes.push(this.route(next.id, next.chatId));
     }
     return true;
   }

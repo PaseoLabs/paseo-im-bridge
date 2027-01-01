@@ -2,14 +2,14 @@
 
 ## 0.3.0 (candidate)
 
-- Connect multiple Feishu bots to one Paseo host. Choose a shared workspace and a Codex or OMP profile for each bot. Individual DMs keep separate sessions, including when you change group approval settings or other members.
-- Mention the bot in a new group to share one conversation. Existing groups keep topic mode. Switch modes per group in **Connections**.
-- Send `/task` to start a separate agent in a topic. Reply there to continue. New messages in the main chat still reach your usual agent. Use `/help`, `/tasks` and `/status` to follow work. In DMs, use `/result` with the request ID to read a confirmed reply.
-- Match the topic ID in **Manage separate tasks** and confirm up to ten idle tasks for archiving. To resume, restore the agent in Paseo and reply in the original topic.
-- Open linked sessions from **Recent activity** without displaying message contents. **Check connection** identifies archived sessions and offers to restore a linked private session on supported hosts.
-- Keep group conversations moving after an interrupted reply. Status queries reflect the latest follow-up and require a receipt for every part before showing **Replied**.
+- Connect multiple Feishu bots to one Paseo host. Choose a workspace and a Codex or OMP profile for each bot. Individual DMs stay separate when group settings change.
+- Mention the bot to chat with your group. Start a separate topic with `/task` and reply there to continue. Ordinary private messages still reach your usual agent.
+- Use `/help`, `/status` and `/tasks` without interrupting the agent. In DMs, `/result` retrieves confirmed replies. Only confirmed delivery of every part counts as replied.
+- Send corrections during a task. The agent can read them between steps. Both `/stop` and `／stop` request a stop. Handle permission requests in Paseo.
+- Manage finished tasks and open linked sessions from **Connections**. **Check connection** can restore a linked private session after confirmation on supported hosts.
+- Use the settings wizard and native Paseo tools. Removed the standalone dashboard, terminal setup wizard, external send API, MCP adapter, workspace picker, assistant routing, background commands, Bridge memory, review queries and in-chat tool approvals.
 
-Before upgrading from 0.1.1, [back up the existing configuration and state](SECURITY.md#disconnect-or-roll-back). The first bot keeps its files. The bridge updates its local SQLite tables on startup. To use the new card buttons, subscribe to `card.action.trigger` and grant `im:message:update` for in-place edits. Text commands work without callbacks.
+**Upgrade from 0.1.1** requires an [offline export](docs/feishu.md#upgrading-an-existing-connection) before enabling the new version. Automatically connected groups require fresh approval before sharing a conversation. Subscribe to `card.action.trigger` and grant `im:message:update` to use card controls. Text commands work without callbacks.
 
 ## 0.1.1
 

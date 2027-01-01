@@ -5,12 +5,7 @@ import { lookupAgent, type HostAgent, type HostClient } from "./host.js";
 import type { Store } from "./store.js";
 import { permitted, shortId, type WorkspacePin } from "./workspaces.js";
 
-export function workspaceAgentKey(
-  config: Config,
-  route: Route,
-  pin: WorkspacePin,
-  separate: boolean,
-) {
+export function workspaceAgentKey(config: Config, route: Route, pin: WorkspacePin) {
   return JSON.stringify([
     "private-workspace",
     config.feishu.appId,
@@ -20,7 +15,8 @@ export function workspaceAgentKey(
     pin.owner,
     pin.projectId,
     pin.workspaceId,
-    ...(separate ? ["task", pin.request] : []),
+    "task",
+    pin.request,
   ]);
 }
 export function conversationKey(config: Config, route: Route, root: string) {
@@ -76,11 +72,7 @@ export class TaskArchive {
       agent.labels?.["paseo.parent-agent-id"] ||
       agent.labels?.feishuBridge !== this.config.feishu.appId ||
       !agent.updatedAt ||
-      this.config.routes.some(
-        (r) =>
-          (r.agent?.kind === "existing" && r.agent.agentId === t.agent) ||
-          r.senders.some((s) => s.agentId === t.agent),
-      )
+      this.config.routes.some((r) => r.agent?.kind === "existing" && r.agent.agentId === t.agent)
     )
       return false;
     const pin = this.store.workspacePin(route.id, t.root);
@@ -101,7 +93,7 @@ export class TaskArchive {
     )
       return false;
     const key = pin
-      ? workspaceAgentKey(this.config, route, pin, true)
+      ? workspaceAgentKey(this.config, route, pin)
       : conversationKey(this.config, route, t.root);
     return stableAgentId(key) === agent.id && agent.labels.feishuConversation === key;
   }

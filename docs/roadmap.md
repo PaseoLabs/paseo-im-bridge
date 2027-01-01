@@ -15,7 +15,7 @@ Keep each bot’s credentials and conversations separate. Preserve individual DM
 
 Prefer clearer delivery and approval diagnostics before adding retry actions. A delivery with an unknown outcome may already be visible in Feishu. Keep retries manual until duplicate prevention can be verified across restarts.
 
-Project worktrees, proactive posts, workspace routing, approvals in chat and memory remain opt-in experiments. Use the checks below before promoting them.
+Keep project worktrees and proactive posts opt-in. Configure the agent and its permissions in Paseo.
 
 ## Adding another channel
 
@@ -27,13 +27,9 @@ Each Feishu connection owns its credentials, conversation bindings, receipts and
 
 | Milestone | Acceptance check |
 | --- | --- |
-| Find work | A trusted sender can list permitted projects, search active workspaces and distinguish duplicate names. A group sees only eligible tasks started by that sender in the same chat. |
-| Resume work | An explicit continuation with one match reaches the correct workspace. A choice survives a restart. Revoked access, an archived target, conflicting matches or a lost acknowledgment never redirect work to the default agent. |
-| Private assistant | Reuse one dedicated agent after restart. Show only the owner’s permitted work, respect the configured routing mode and forward the request once. |
-| Background tasks | Start a task while automatic routing is off. Confirm that a new DM reaches the assistant and a threaded reply reaches the original workspace. Verify one-time selection and status across reloads. |
+| Start a task | Send `/task` while the main agent is busy. Verify a separate agent handles the request and ordinary messages keep their original destination. |
+| Continue a task | Reply in the same topic after restart. Check the binding, original sender and workspace access before delivery. |
+| Request permission | Show the waiting state in Feishu. Verify only a decision in Paseo resumes the task. |
 | Verify in Feishu | Exercise private and group replies, cancellation, concurrent topics, restarts and permission changes on an isolated app. Confirm message history, reaction and card behavior on both desktop and mobile. |
-| Improve routing | Test private project aliases, renamed workspaces and ambiguous requests with the configured model. Measure wrong-project choices and unnecessary clarification requests in automatic mode. |
-| Manage memory | Verify named notes, search, pagination and deletion in Feishu. Add retention controls. Keep delivery deduplication independent of content retention. Do not reuse private summaries in groups. |
-| Promote advanced routing | Verify the workspace allowlist on a test group, monitor idle subscriptions and turn failures during extended use, then test Git installation and rollback on another host. |
 
 Paseo owns workspace identity and lifecycle. A route grants access to metadata and execution separately from any human approval required by the agent. Never derive identity from a path or a display name. Keep session routing local to the host, app, route and sender. Use a dedicated private agent for an existing workspace and reuse a group agent only through its original verified task binding.

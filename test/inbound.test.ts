@@ -16,7 +16,19 @@ test("private messages without mentions or replies are accepted for the configur
   const prompt = agentPrompt(accepted.incoming, "inquiry");
   assert.match(prompt, /Bridge posts your final response/);
   assert.match(prompt, /Do not send the same answer/);
-  assert.doesNotMatch(prompt, /send-feishu-message/);
+  assert.match(prompt, /skip the final check for quick read-only answers/);
+  assert.deepEqual(JSON.parse(prompt.split("\n").at(-1)!), {
+    routeId: accepted.route.id,
+    messageId: input.message.message_id,
+    senderType: "user",
+    senderId: input.sender.sender_id.open_id,
+    text: "你好",
+  });
+  const task = agentPrompt({ ...accepted.incoming, text: '改成 "只测试"\n不发布' }, "task");
+  assert.equal(JSON.parse(task.split("\n").at(-1)!).text, '改成 "只测试"\n不发布');
+  assert.doesNotMatch(task, /skip the final check/);
+  assert.match(task, /before external actions/);
+  assert.match(task, /Wait for the owner in Paseo/);
   assert.equal(accepted.incoming.conversation, input.message.message_id);
   assert.deepEqual(accepted.route.agent, { kind: "existing", agentId: "agent-a" });
 });

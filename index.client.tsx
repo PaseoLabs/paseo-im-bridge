@@ -227,10 +227,7 @@ function ChannelDetails({
   const [busy, setBusy] = useState(false);
   const [failure, setFailure] = useState(false);
   const [confirm, setConfirm] = useState<string | null>(null);
-  const update = async (
-    id: string,
-    action: "approve" | "restore" | "block" | "chat" | "thread",
-  ) => {
+  const update = async (id: string, action: "approve" | "restore" | "block") => {
     if (busy) return;
     setBusy(true);
     setConfirm(null);
@@ -248,19 +245,15 @@ function ChannelDetails({
 
   const section = { gap: 8, paddingTop: 14, borderTopWidth: 1, borderTopColor: c.border };
   const inline = { ...line, justifyContent: "flex-start" as const, rowGap: 4, columnGap: 12 };
-  const taskCounts = (route: RouteStatus) => (
-    <View style={{ ...inline, columnGap: 18 }}>
-      <Text style={muted}>
-        {t("执行中", "Active")} {route.active}
-      </Text>
-      <Text style={muted}>
-        {t("排队", "Queued")} {route.queued}
-      </Text>
-      <Text style={route.attention ? { ...muted, color: c.statusWarning } : muted}>
-        {t("需关注", "Attention")} {route.attention}
-      </Text>
-    </View>
-  );
+  const taskCounts = (route: RouteStatus) => {
+    const summary = [
+      route.active > 0 && t("执行中 ", "Active ") + route.active,
+      route.queued > 0 && t("排队 ", "Queued ") + route.queued,
+    ]
+      .filter(Boolean)
+      .join(" · ");
+    return summary ? <Text style={muted}>{summary}</Text> : null;
+  };
   const issues = (route: RouteStatus) => (
     <>
       {route.attention > 0 && (
@@ -270,7 +263,9 @@ function ChannelDetails({
           onPress={() => setExpanded(expanded === route.id ? null : route.id)}
           style={{ paddingVertical: 6 }}
         >
-          <Text style={{ color: c.accent }}>
+          <Text style={{ color: c.statusWarning }}>
+            {t("需关注 ", "Attention ")}
+            {route.attention} ·{" "}
             {expanded === route.id
               ? t("收起记录 ▴", "Hide issues ▴")
               : t("查看记录 ▾", "Show issues ▾")}
@@ -282,6 +277,7 @@ function ChannelDetails({
           <View key={i} style={line}>
             <Text selectable style={{ ...muted, flex: 1 }}>
               {issue.direction === "outbox" ? t("发出", "Outgoing") : t("接收", "Incoming")} ·{" "}
+              {issue.request && issue.request + " · "}
               {english ? issue.state : (labels[issue.state] ?? issue.state)} {issue.code}
             </Text>
             {issue.agent && navigation && (
@@ -547,7 +543,7 @@ function ChannelDetails({
                   <Text style={muted}>
                     {t("指定用户", "Named users")} {route.users}
                     {route.workspaceRouting
-                      ? t(" · 已启用工作区路由", " · Workspace routing on")
+                      ? t(" · 已配置工作区授权", " · Workspace access configured")
                       : ""}
                     {route.taskMode
                       ? t(" · 任务权限模式 · ", " · Task mode · ") + route.taskMode
@@ -601,20 +597,19 @@ function ChannelDetails({
                 {channel.groupDefaults.groups.filter((g) => g.state === "pending").length}
               </Text>
             </View>
-            <Text style={muted}>{t("答复全群可见", "Replies are visible to everyone")}</Text>
             <Text style={muted}>
-              {channel.groupDefaults.groups.some((g) => g.state === "active")
-                ? t(
-                    "@机器人 直接提问，发送 @机器人 /task 任务内容 开启独立话题。",
-                    "Mention the bot to chat. Mention it with /task and a description for a separate topic.",
-                  )
-                : t(
+              {t(
+                "普通 @ 共享本群上下文，答复全群可见。独立任务用 /task。",
+                "Mentions share group context. Everyone can see replies. Use /task for a separate topic. ",
+              )}
+              {channel.groupDefaults.requireConfirmation &&
+              channel.groupDefaults.groups.some((g) => g.state === "pending")
+                ? t("确认接入后，请重新 @机器人 提问。", "Approve pending groups, then ask again.")
+                : !channel.groupDefaults.groups.some((g) => g.state === "active") &&
+                  t(
                     "将机器人加入群聊，在新消息中 @机器人 提问。",
                     "Invite the bot to a group and mention it in a new message.",
                   )}
-              {channel.groupDefaults.requireConfirmation &&
-                channel.groupDefaults.groups.some((g) => g.state === "pending") &&
-                t("请先确认待接入的群，再重新提问。", "Approve pending groups, then ask again.")}
             </Text>
             {channel.groupDefaults.groups.map((group) => {
               const route = channel.routes.find((r) => r.id === group.id);
@@ -653,34 +648,6 @@ function ChannelDetails({
                           : t("已停用", "Disabled")}
                     </Text>
                   </View>
-                  {group.mode && (active || pending) && (
-                    <View style={line}>
-                      <View style={{ flex: 1, gap: 4 }}>
-                        <Text style={title}>{t("对话模式", "Conversation mode")}</Text>
-                        <Text style={muted}>
-                          {group.mode === "chat"
-                            ? t(
-                                "普通 @ 共享本群上下文，直接在群里回复。独立任务用 /task。",
-                                "Mentions share this group’s context and replies appear in chat. Use /task for a separate topic.",
-                              )
-                            : t(
-                                "话题模式 · 每次新 @ 都开启独立话题。",
-                                "Topic mode · Each new mention starts a separate topic.",
-                              )}
-                        </Text>
-                      </View>
-                      <Switch
-                        accessibilityLabel={
-                          t("对话模式", "Conversation mode") +
-                          " · " +
-                          (group.name || group.chatId.slice(-8))
-                        }
-                        disabled={busy}
-                        value={group.mode === "chat"}
-                        onValueChange={(v) => void update(group.id, v ? "chat" : "thread")}
-                      />
-                    </View>
-                  )}
                   {confirm === group.id && (
                     <>
                       <Text selectable style={muted}>
@@ -693,8 +660,8 @@ function ChannelDetails({
                               "New requests and replies stop. Submitted tasks may still run in Paseo.",
                             )
                           : t(
-                              "确认目标群可查看该工作区的答复。此前忽略的消息不会重放，请重新 @机器人。",
-                              "Confirm this group can see answers from this workspace. Mention the bot again. Ignored messages are not replayed.",
+                              "确认群成员可以共享对话并查看该工作区的答复。此前忽略的消息不会重放，请重新 @机器人。",
+                              "Confirm this group can share context and see answers from this workspace. Mention the bot again. Ignored messages are not replayed.",
                             )}
                       </Text>
                     </>
@@ -863,11 +830,6 @@ function ChannelDetails({
               </Pressable>
             )}
           </View>
-        )}
-        {channel.compatibilityHttp && (
-          <Text style={muted}>
-            {t("本机 CLI / MCP 兼容接口已启用", "Local CLI / MCP compatibility enabled")}
-          </Text>
         )}
       </View>
     </View>

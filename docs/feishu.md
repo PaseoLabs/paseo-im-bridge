@@ -4,7 +4,7 @@
 
 Use **Add connection** for each additional Feishu app on this host. Follow the [workspace and profile guide](../README.md#connect-another-bot). Verify every app separately. A profile belongs to Paseo, and each app has its own user IDs.
 
-The first app keeps its original files. Additional apps use `config.json.connections/<id>/` next to the original configuration, each with its own `config.json`, `bridge.env` and `state/`. The terminal setup and optional compatibility server still target the original configuration. Private chat and group progress preferences apply across all connections on this host.
+The first app keeps its original files. Additional apps use `config.json.connections/<id>/` next to the original configuration, each with its own `config.json`, `bridge.env` and `state/`. Private chat and group progress preferences apply across all connections on this host.
 
 Start with a private chat and one dedicated agent. Once that works, add a group for project tasks or reviews. The bot receives events over a persistent connection, so you don't need a public webhook.
 
@@ -19,7 +19,7 @@ Choose the service domain where your organization registered the app.
 | [Feishu](https://open.feishu.cn/app) | `feishu` (default) |
 | [Lark](https://open.larksuite.com/app) | `lark` |
 
-Create an internal app, enable the bot, and limit its availability to your intended users. Select a long connection for event delivery and subscribe to `im.message.receive_v1`. For [interactive choices](https://open.feishu.cn/document/feishu-cards/configuring-card-interactions), also select a long connection under **Callbacks** and subscribe to `card.action.trigger`. Enable the scopes for the features you use. Publish your changes and get administrator approval.
+Create an internal app, enable the bot, and limit its availability to your intended users. Start the connection in IM Bridge before saving the subscription in Feishu. Select a long connection for event delivery and subscribe to `im.message.receive_v1`. For [interactive choices](https://open.feishu.cn/document/feishu-cards/configuring-card-interactions), also select a long connection under **Callbacks** and subscribe to `card.action.trigger`. Enable the scopes for the features you use. Publish your changes and get administrator approval. If the published app already has the subscriptions and scopes it needs, send the verification code directly.
 
 | Capability | App scope |
 | --- | --- |
@@ -39,7 +39,7 @@ Group-wide message access lets the app receive all group messages. Enable it onl
 
 ## Source installation
 
-For development or terminal setup, use a separate checkout. Skip the last command if you already installed from the registry. Keep the directory in place for a directory installation.
+For development, use a separate checkout. Skip the last command if you already installed from the registry. Keep the directory in place for a directory installation.
 
 ```sh
 git clone https://github.com/PaseoLabs/paseo-im-bridge.git
@@ -48,21 +48,38 @@ npm ci --ignore-scripts
 paseo plugin install "$PWD"
 ```
 
-## Terminal setup
-
-From a checkout with development dependencies installed, run `npm run setup` on the host. Keep the terminal open until publication is approved, then press Enter to generate the code. A code expires in five minutes. Confirm with `yes` only if you sent it. Install the directory or reload an existing installation with `paseo plugin reload im-bridge`. Do not start the terminal wizard and the page wizard together.
-
 ## Automatic group access
 
-For an existing wizard setup, open **Edit connection**. To add groups from the terminal to an eligible single-owner bot, run `npm run setup:groups` in the checkout. This adds `groupDefaults` to the host configuration and saves the original as `config.json.before-groups`. Reload with `paseo plugin reload im-bridge`. Fresh installations can select the same options during setup.
+Choose a workspace suitable for sharing when you connect the bot. For a connection created in Paseo, open **Edit connection** to enable groups later.
 
-Add the bot to a group and mention it in a new message. Automatic access handles the first question. If approval is required, open **Connections**, select **Approve** for the pending group and confirm. Mention the bot again to ask your question. New groups start in **Conversation mode**. New mentions share one session in that group and receive inline replies. Each mention waits for the previous turn. Existing groups keep topic mode, where a new mention opens a separate session. Change the switch for each group in **Connections**. Existing topics keep their bindings.
+Add the bot to a group and mention it in a new message. Automatic access handles the first question. If approval is required, open **Connections**, select **Approve** for the pending group and confirm. Mention the bot again to ask your question. Ordinary mentions share one session per group. The bot handles them in order and replies inline.
 
-Mention the bot with `/task Review PR #123` in a new message for an independent topic. Only the initiator can continue or request a stop with `/stop`. Mention the bot on follow-ups unless you enabled `im:message.group_msg`. Mention the bot with `/help` for group commands. Use `/status` in a topic to check that task. In the main chat, `/status` and `/tasks` list your five most recent separate tasks in the group. The group can see these titles and replies. Status reflects the latest follow-up. **Replied** requires a Feishu receipt for every part. If delivery is unconfirmed, check Paseo before resubmitting. Other mentions in Conversation mode can continue.
+Mention the bot with `/task Review PR #123` in a new message for an independent topic. Only the initiator can continue or request a stop with `/stop`. Mention the bot on follow-ups unless you enabled `im:message.group_msg`.
+
+- Mention the bot with `/status` in the main chat to check your last ordinary question. The reply includes a reference and status and omits the question text.
+- In a separate task topic, `/status` checks that task. Use `/tasks` to list your last five separate tasks. The group can see these titles.
+- **Replied** requires a Feishu receipt for every part. If the outcome is uncertain, ask the bot owner to check before resubmitting. The owner can match the request reference and time under **Connections → Show issues** or **Recent activity** for that chat and open the original session when available.
 
 Text and supported rich text work without a new worktree, file uploads or proactive posting. Disable a group in settings to stop new requests. Check existing work separately in Paseo.
 
 For manual setup, set the top-level `groupDefaults` to an object with the verified `ownerId`, a visible project’s `workspaceId`, its absolute `cwd` and a boolean `requireConfirmation`. The default `access` is `owner`. Use `members` with an explicit `memberIds` list for trusted users. With `all`, only the owner can introduce the bot, then any human member can ask. Replies are visible to everyone. Changes to the workspace or membership require fresh approval. Explicit routes take precedence. Removing defaults disables automatic access.
+
+### Upgrading an existing connection
+
+The plugin only opens the current database format. To move from **0.1.1**, use the [one-time export](./upgrade-0.1.1.mjs) in a separate 0.3.0 source checkout. For a different schema, keep the existing installation disabled until you verify a conversion for that version.
+
+1. Finish pending tasks, deliveries, reviews and feedback. Disable the plugin. [Back up the entire installation](../SECURITY.md#disconnect-or-roll-back), including the database and any WAL files. Keep the old source and a separate copy of the backup for export.
+2. Prepare a copy of `config.json` with a new, unused `stateDir` such as `./state-0.3.0` under the private configuration directory. Preserve bot, tenant, host and unchanged route IDs. Remove `port`, `paseo.pluginTokenFile`, route fields `senders`, `viewerTokenFile`, `assistant` and group `workspaceRouting`. Use a fresh agent and route ID for a former assistant. For dedicated DMs, keep only [the supported workspace fields](#authorize-separate-tasks-in-an-existing-private-chat).
+3. In the 0.3.0 checkout, run the export with the backup database and prepared configuration paths. The parent of the new state directory must exist. No bot or host connection is needed.
+
+```sh
+npm ci --ignore-scripts
+node --import tsx docs/upgrade-0.1.1.mjs /path/to/backup/state/bridge.sqlite /path/to/prepared/config.json
+```
+
+4. If the export fails, leave the new plugin disabled. Keep the old database intact. After success, place the prepared configuration and `bridge.env` in `~/.config/paseo-im-bridge/` with mode 600. Keep the same absolute destination for `stateDir` when moving the file. Enable one instance, check the connection and review pending groups. Previously active automatic groups need fresh approval to share a conversation. Blocked groups stay blocked.
+
+Before new traffic, roll back by restoring the previous source, configuration and original database together. After new traffic, reconcile deliveries first. Never attach an existing bot to an empty database.
 
 ## 2. Configure the host manually
 
@@ -72,7 +89,7 @@ On the Paseo host, copy [config.example.json](../config.example.json) into `~/.c
 - Set `paseo.serverId` from `$PASEO_HOME/server-id`, normally `~/.paseo/server-id`. Set the route's `agent.agentId` to the full ID of the dedicated Paseo agent.
 - In `bridge.env`, set `FEISHU_APP_SECRET` to the app secret. If Paseo requires a password, set `paseo.passwordEnv` to the name of another variable in that file. Keep credentials out of Git.
 
-For a different config path, set `PASEO_IM_BRIDGE_CONFIG` in the host environment. When the default file is absent, the plugin also checks `~/.config/paseo-feishu-bridge/config.json`.
+For a different config path, set `PASEO_IM_BRIDGE_CONFIG` in the host environment.
 
 **Access and privacy.** Only authorize senders you trust with the agent's existing permissions. Messages and attachments may reach the configured model provider. The local SQLite database retains message text and conversation mappings without automatic expiry. Use separate low-privilege accounts or containers for independent trust boundaries. Requests that cannot be verified in chat stay in Paseo.
 
@@ -100,11 +117,9 @@ node dist/cli.js doctor
 node --env-file="$HOME/.config/paseo-im-bridge/bridge.env" dist/cli.js inspect-feishu
 ```
 
-## Find and resume workspaces
+## Authorize separate tasks in an existing private chat
 
-Workspace routing is off by default. Enable it on an existing route and reload the plugin. Start with one trusted user and one test project.
-
-For a private chat, add this field to the `personal` route with a single authorized user, an existing default agent and no additional bots. Use an ID from `paseo project ls --json`. Choose a provider and permission mode available on this host.
+For a single-owner route with a dedicated existing agent and no other bots, add the following field to allow `/task` in the agent’s own workspace. Use a project ID from `paseo project ls --json` and a provider and permission mode available on this host. Reload the plugin after editing. To continue a task, reply in its original topic.
 
 ```json
 {
@@ -116,87 +131,7 @@ For a private chat, add this field to the `personal` route with a single authori
 }
 ```
 
-You can add `"projectAliases": {"prj_REPLACE": ["Shop", "Enterprise"]}` inside `workspaceRouting`. Try `/workspaces Shop` or `/resume Shop Redis, check memory usage`. A leading alias narrows the search to the mapped projects. It never grants access. Any remaining ambiguity requires a choice. Reload after edits and request fresh choices.
-
-For Codex hosts that offer `auto-review`, set `workspaceRouting.modeId` to `"auto-review"` to send eligible requests to Codex for review. The workspace sandbox stays in place. Some requests can still need your decision. This setting applies at creation. Change an existing agent’s mode in Paseo.
-
-Using `"all"` instead of the array explicitly grants access to current and future projects, including permission to start agents. A private conversation gets a dedicated agent in the selected workspace. It shares files with other sessions but does not import their transcripts.
-
-For a group task route, add `"workspaceRouting": true` alongside `tasks`. Mention the bot in a new thread. Results include only tasks you started in that group for projects still on the route. The group can see the returned titles and branches. Only the initiating user can direct the resumed thread.
-
-| Message | Action |
-| --- | --- |
-| `/projects` | Count visible active workspaces by project |
-| `/workspaces Redis` | Find up to eight matches by workspace, branch or project |
-| `/recent` | List previously used workspaces by the latest completed turn on this route |
-| `/resume Redis, check memory usage` | Continue a unique match or request a choice |
-| `/choose 2` | Pick the second original candidate within ten minutes. Stay in the same group thread. |
-| `/resume #12345678` | Use the short code shown in a listing |
-| `/resume` | Continue the most recent completed workspace task |
-
-In private chats, use `/resume NAME` to target a workspace. A Chinese continuation instruction without a space before the verb stays with the current agent. Existing threads keep their bindings. In a new group thread, use `/resume` followed by a full GitHub PR link to find a previous task agent. Regular messages retain their existing routes.
-
-Lookups read metadata without starting an agent. Internal, background and archiving workspaces are excluded. Task bindings, request references and candidate IDs persist locally in SQLite. Removing permission or losing a target does not redirect the request. Disabling routing leaves existing records on disk.
-
-## Private assistant
-
-Enable this optional feature on a single-owner private route with no other bots or outbound senders. For a local host, replace the example `personal` route with the following route. Set a fresh route ID if you change the default agent. Use a restricted provider mode and start with one project.
-
-```json
-{
-  "id": "personal-assistant",
-  "chatId": "oc_REPLACE",
-  "chatType": "p2p",
-  "userIds": ["ou_REPLACE"],
-  "assistant": "managed",
-  "workspaceRouting": {
-    "projectIds": ["prj_REPLACE"],
-    "provider": "codex",
-    "modeId": "auto"
-  }
-}
-```
-
-The first ordinary message creates a dedicated Paseo workspace and agent. Reloads reuse them. Idle time requires no model calls. To select a dedicated agent yourself, use `"assistant": "existing"` and add `"agent": {"kind":"existing","agentId":"REPLACE"}`. Its existing history stays available. Use a separate workspace and never share that agent with another route or person.
-
-The following private assistant options are independent and off by default. Set them inside `workspaceRouting`. They work with automatic routing disabled.
-
-| Option | What it does |
-| --- | --- |
-| `"reviewLogin": "your-github-login"` | Send `/reviews` in a new DM to see up to ten recently updated open PRs requesting your personal review. The plugin runs a fixed read-only GitHub.com query using the host’s authenticated `gh`. It checks the returned login before showing titles and links. Team-only requests are excluded. |
-| `"autoApproveTools": ["feishu_check_updates", "progress_start", "progress_ticker", "progress_finish"]` | Allow listed Codex requests once per verified tool call. Remove any entries you want to review yourself. The list cannot include shell commands, file edits or message sends. |
-| `"approvalCards": true` | Show supported Codex command and MCP requests on the private progress card. Enable `card.action.trigger` as described above. Only the owner can allow once or deny. |
-
-Cards can display commands, paths and tool arguments in Feishu. Enable them only in a trusted DM. Requests without a unique match or a complete preview, including likely credentials, stay in Paseo. Buttons expire after ten minutes and become invalid on reload. Each click is checked against the live request. These options only handle requests raised by the provider. They add no restrictions to a Full Access agent.
-
-Set `"autoRoute": true` inside the private assistant’s `workspaceRouting` to delegate a clear request without a confirmation code. The selected workspace’s dedicated agent receives the current text and, when needed, one earlier question from the same thread. Follow-ups in that thread stay with the agent. If the destination is ambiguous, tap a task on the card within ten minutes. Only the sender can choose. A newer message in that thread invalidates the card. You can also clarify in a reply. Tool approvals remain separate.
-
-With automatic routing, start a new question with a familiar workspace title to reach its private agent directly. The title must identify one workspace you’ve used in private or have eligible answers in.
-
-To include past answers, add `"historyRoutes": ["team-review"]` to the same policy, using your task group’s route ID. This is off by default. The private agent can receive up to four relevant excerpts from answers to your own text questions in that project and workspace. Both routes must authorize you. Only single-message answers with a delivery receipt qualify. Removing the setting stops new excerpts. Prior prompts remain in the agent’s history.
-
-By default, reply with the displayed code and choice, for example `/confirm 1234abcd 1`, within ten minutes. Both modes support `/resume #12345678` to target a workspace. Send `/assistant summarize the latest results` as a new message to reach the assistant while a task is running.
-
-### Background tasks
-
-Send `/bg Redis investigation: check retry tests` in a new DM. Use the full workspace name, a project name or alias, or a workspace code. A single match starts immediately. For multiple matches, enable `card.action.trigger` and tap one of the eight most recent matches within ten minutes.
-
-Reply in the task thread to add instructions or stop work. New standalone messages stay separate from the background task. Send `/tasks` for active and recent requests. Background work uses the workspace’s approval settings and works with automatic routing off.
-
-### Private memory
-
-| Command | Saved information |
-| --- | --- |
-| `/prefer Answer in English` | Personal preference |
-| `/remember Planning is on Mondays` | Long-term fact |
-| `/project Payments: Test in staging first` | Decision by project name or alias |
-| `/note Redis investigation: Retry tests passed` | Summary by workspace name |
-| `/memory Payments staging` | Search visible names, aliases and notes for all keywords |
-| `/memory` and `/forget <entry ID>` | List up to 20 entries per page or remove one. Follow the next-page prompt for more. |
-
-For duplicate names, use a code from `/workspaces` with `/project #12345678 Decision` or `/note #12345678 Summary`. Send one line per entry, up to 400 characters. Keep secrets out. The private directory under `stateDir/assistants/` holds `AGENTS.md`, `USER.md`, `MEMORY.md`, `projects/` and `notes/`. Selecting an existing agent leaves its workspace files alone.
-
-The bridge ranks workspaces and notes by relevance to the question. The assistant receives up to 120 permitted workspaces, 40 entries and 12 recent task states. Status and summary questions can include the first 320 characters of results already delivered to this owner in this chat. The bridge leaves this context out of group and project prompts. Removing a note or changing access leaves prior messages, model history and delivery records intact. Route permissions do not sandbox the provider's tools. To retire an assistant, remove its route and reload. Use a different agent and route ID for a new owner.
+Use a short project allowlist. The value `"all"` covers current and future projects. Each task starts with fresh conversation history and shares files with the original agent. Codex requests read-only access and OMP uses Ask. Handle tool permissions in Paseo.
 
 ## Group tasks
 
@@ -204,7 +139,7 @@ Use the `team-review` route in the [advanced example](./config.advanced.example.
 
 **Upgrade note.** New group posts from Paseo are disabled by default, including on existing routes with `reviewers`. To allow a workspace to start a thread, add `"proactiveWorkspaceIds": ["wks_REPLACE"]` beside `reviewers` on that group. Use the full Paseo workspace ID. List only workspaces whose agents you trust. Reopen sessions after reloading the plugin to refresh their tools.
 
-The plugin checks the caller when accepting a post and again before delivery. Removing a workspace blocks pending new posts. Existing thread replies and attachments still require the owning agent. External CLI and MCP credentials use the separate `senders` list.
+The plugin checks the caller when accepting a post and again before delivery. Removing a workspace blocks pending new posts. Existing thread replies and attachments still require the owning agent.
 
 - Mention the bot with a project name or a GitHub pull request. A registered PR selects its own repository and worktree. The optional `gh` lookup uses the host's GitHub account to fetch a title.
 - Use `aliases` for component names and `coordinationProject` for work spanning related repositories. If the target is unclear, reply with a project or PR link in the same thread.
@@ -227,27 +162,30 @@ New bots use the language of the wizard at first setup for task status, permissi
 
 In individual DMs or a dedicated owner DM with authorized workspace routing, send `/task Review PR #123` as a new text message. The agent starts with fresh context in the same workspace. Codex requests read-only access and OMP uses Ask. Include the target in the task. Reply in the topic to continue, check `/status` or retrieve its latest `/result`. Ordinary messages still reach your usual agent. Nested tasks are unsupported. Changing group confirmation or other members preserves your individual DM and tasks. Removing your access or changing the shared workspace or profile ends the binding. If Bridge cannot identify an old topic, start a new message and include the context.
 
-In a single-owner private chat, send a command on its own. Bridge answers from this chat's records even while the agent is busy. These queries do not start a model turn or change the task.
+To change a running task, send a message such as “Hold off on sending it. Only run the tests.” In a DM with one ordinary task in progress, type directly in the main chat. For a separate task, reply in its topic. The agent can apply the change in the same turn when it calls `feishu_check_updates` between steps. A running command may finish first. Attachments, permission waits and updates the agent cannot read or verify in time can require another turn. Ordinary group mentions queue separately.
+
+In a single-owner private chat, send a command on its own. Bridge answers queries from chat records even while the agent is busy. Unknown commands never start a task.
 
 | Command | What you get |
 | --- | --- |
 | `/help` | Shortcuts for this chat |
-| `/status` | Current work, progress when enabled, and queue count |
+| `/task description` | Start a separate topic when available |
+| `/stop` | Request a stop in the current conversation |
+| `/status` | Current work and available progress, followed by queued and submitting requests in arrival order, five per page |
 | `/tasks` | Active and recent requests, five per page. Follow-ups share one row with the latest request ID and the original topic ID used for archiving |
-| `/queue` | Pending requests, oldest first |
 | `/result` | The latest finished request's reply, if confirmed |
 
-Start with `/help`. The help, status, task and queue cards support navigation in place. The status card offers a stop request when it can identify one running task. Confirm within 60 seconds. A changed task or a plugin reload invalidates the confirmation. The agent processes the request at a checkpoint.
+Start with `/help`. Switch between help, current status and task history on the same card. The status card offers a stop request when it can identify one running task. Confirm within 60 seconds. A changed task or a plugin reload invalidates the confirmation. The agent processes the request at a checkpoint.
 
 Buttons require the `card.action.trigger` callback and `im:message:update` for edits. You can still type the commands without callbacks. The **Last result** button and `/result` send a separate reply.
 
 Copy a request ID from `/tasks` to read a particular reply with `/result #1234abcd`. For a long answer, follow the next-part command at the end. If delivery of any part is uncertain, check Paseo. Bridge never fetches a substitute from the agent's conversation. Use `/stop` to request a stop.
 
-When a dedicated private agent is busy, ask a separate question in the same chat. Use `/ask Is the migration compatible?` to make that intent explicit. A question can receive its own short reply when the agent checks for updates. Otherwise it waits for a separate turn on the same agent after the original task succeeds. Instructions that change the task and stop requests still follow the original task. If the outcome is uncertain, check Paseo before resubmitting.
+When a dedicated private agent is busy, ask a separate question in the same chat. A question can receive its own short reply when the agent checks for updates. Otherwise it waits for a separate turn on the same agent after the original task succeeds. Instructions that change the task and stop requests still follow the original task. If the outcome is uncertain, check Paseo before resubmitting.
 
 A reaction acknowledges the request. Short tasks reply directly. After ten seconds, an active private request or group task gets a progress card. Private replies arrive as separate text or rich-text messages. After Feishu acknowledges every part, the private progress card shows completion and can keep public steps in a collapsed section. Group tasks still update the card with the answer. Group and workspace tasks keep their threads.
 
-**Private chat progress** is on by default. **Group chat progress** is off. Upgrading copies an explicitly saved status-only preference to both settings. Progress can show a short public milestone, up to six checklist items, or recent tool categories. Only updates marked for Feishu are eligible as interim text. Group members can see details when enabled. Set `tasks.progress` to `false` to hide details for a specific group. Set `tasks.reactions` to `false` to disable group reactions independently.
+**Private chat progress** is on by default. **Group chat progress** is off. Progress can show a short public milestone, up to six checklist items, or recent tool categories. Only updates marked for Feishu are eligible as interim text. Group members can see details when enabled. Set `tasks.progress` to `false` to hide details for a specific group. Set `tasks.reactions` to `false` to disable group reactions independently.
 
 ## Troubleshooting
 

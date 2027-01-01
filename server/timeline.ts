@@ -16,8 +16,8 @@ export const anchorSchema = z
     epoch: z.string(),
     seq: z.number().int().nonnegative(),
     since: z.number(),
-    // Older anchors did not require an idle snapshot. They need a full history audit.
-    idleBoundary: z.literal(true).optional(),
+    // Only a verified idle boundary can delimit the following response.
+    idleBoundary: z.literal(true),
     cooperative: z
       .object({
         rootId: z.string(),
@@ -147,7 +147,7 @@ export async function verifyReviewerTurns<T extends TimelineEvidence>(
   read: (id: string) => Promise<HostTimeline>,
   cache: Set<string>,
 ): Promise<T> {
-  if (!anchor.idleBoundary || anchor.cooperative) return page;
+  if (anchor.cooperative) return page;
   const prompt = page.entries.find(
     (e) => e.item.type === "user_message" && e.item.clientMessageId === anchor.messageId,
   );
@@ -298,7 +298,6 @@ export function ownedPrompt(
       continue;
     if (
       !privateServerId ||
-      !anchor.idleBoundary ||
       anchor.cooperative ||
       !childCompletion(page, prompt, entry, privateServerId)
     )

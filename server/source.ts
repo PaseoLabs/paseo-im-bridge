@@ -6,7 +6,6 @@ export interface AgentIdentity {
   workspaceName: string;
 }
 export type MessageSource = { kind: "agent"; agent: AgentIdentity } | { kind: "bridge" };
-export type StoredSource = MessageSource | { kind: "legacy" };
 
 export class DestinationUnavailableError extends Error {
   constructor(

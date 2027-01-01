@@ -69,7 +69,7 @@ const input = z.discriminatedUnion("action", [
 const output = z.discriminatedUnion("state", [
   z.object({ state: z.literal("error"), reason: z.string() }),
   z.object({ state: z.literal("connecting"), session: id }),
-  z.object({ state: z.literal("publish"), session: id }),
+  z.object({ state: z.literal("code_expired"), session: id }),
   z.object({ state: z.literal("code"), session: id, code: id }),
   z.object({ state: z.literal("verified"), session: id }),
   z.object({

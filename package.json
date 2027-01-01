@@ -7,7 +7,6 @@
     "node": ">=22.13.0"
   },
   "bin": {
-    "paseo-feishu-bridge": "dist/cli.js",
     "paseo-im-bridge": "dist/cli.js"
   },
   "scripts": {
@@ -17,14 +16,11 @@
     "typecheck": "tsc -p tsconfig.plugin.json && tsc -p tsconfig.client.json",
     "lint": "oxlint index.client.tsx index.server.ts client shared server",
     "format": "oxfmt index.client.tsx index.server.ts client shared server test",
-    "format:check": "oxfmt --check index.client.tsx index.server.ts client shared server test",
-    "setup": "tsx server/cli.ts setup",
-    "setup:groups": "tsx server/cli.ts setup-groups"
+    "format:check": "oxfmt --check index.client.tsx index.server.ts client shared server test"
   },
   "dependencies": {
     "@getpaseo/client": "0.22.4",
     "@larksuiteoapi/node-sdk": "1.76.0",
-    "@modelcontextprotocol/sdk": "1.32.2",
     "axios": "1.23.0",
     "zod": "^4.3.6"
   },

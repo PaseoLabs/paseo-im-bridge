@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
+  anchorSchema,
   selectResponse,
   type TimelineEvidence,
   type TurnAnchor,
@@ -12,6 +13,7 @@ const anchor: TurnAnchor = {
   epoch: "epoch-a",
   seq: 10,
   since: 0,
+  idleBoundary: true,
 };
 const idle: TurnState = { status: "idle", activeTurnId: null, pendingPermissions: false };
 function row(
@@ -242,7 +244,7 @@ test("only private replies can follow a verified attached child completion from 
   } as const;
   const input = page();
   input.entries.push(row(15, spawn), row(16, notice));
-  const own = { ...anchor, idleBoundary: true as const };
+  const own = anchor;
   const privateState = { ...idle, privateServerId: serverId };
   const blocked = { state: "unknown", code: "another_prompt_joined_the_turn" };
   const result = (state: TurnState = privateState) =>
@@ -261,10 +263,7 @@ test("only private replies can follow a verified attached child completion from 
   assert.deepEqual(result(), { state: "completed", text: "final answer" });
   assert.deepEqual(result(idle), blocked);
   assert.deepEqual(result({ ...privateState, privateServerId: "srv_other" }), blocked);
-  assert.deepEqual(
-    selectResponse(input, anchor, privateState, () => "completed"),
-    blocked,
-  );
+  assert.equal(anchorSchema.safeParse({ ...anchor, idleBoundary: undefined }).success, false);
   input.entries.push(row(18, { type: "user_message", text: "follow-up" }));
   assert.deepEqual(result(), blocked);
   input.entries.pop();

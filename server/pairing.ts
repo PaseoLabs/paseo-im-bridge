@@ -28,22 +28,16 @@ export class Verification {
   owner?: DirectChat;
   failed = false;
 
-  constructor(
-    private source: DirectMessageSource,
-    private notify: (v: Verification) => void = () => {},
-  ) {}
+  constructor(private readonly source: DirectMessageSource) {}
   start() {
     const source = this.source;
-    const notify = () => this.notify(this);
-    this.expire(30_000, notify);
+    this.expire(30_000);
     try {
       this.close = source.listen(
         () => {
           if (!this.active || this.ready) return;
           this.ready = true;
-          // Publishers may need an administrator to approve the app first.
-          this.expire(30 * 60_000, notify);
-          notify();
+          this.issue();
         },
         (chat, text) => {
           if (
@@ -58,25 +52,23 @@ export class Verification {
             return;
           this.owner = chat;
           this.stop();
-          notify();
         },
-        () => this.fail(notify),
+        () => this.fail(),
       );
       if (!this.active) this.close();
     } catch {
-      this.fail(notify);
+      this.fail();
     }
   }
-  private expire(ms: number, notify: () => void) {
+  private expire(ms: number) {
     clearTimeout(this.timer);
-    this.timer = setTimeout(() => this.fail(notify), ms);
+    this.timer = setTimeout(() => this.fail(), ms);
     this.timer.unref();
   }
-  private fail(notify: () => void) {
+  private fail() {
     if (!this.active) return;
     this.failed = true;
     this.stop();
-    notify();
   }
   issue() {
     if (!this.active || !this.ready) throw new Error("connection_not_ready");
@@ -85,8 +77,7 @@ export class Verification {
     clearTimeout(this.timer);
     this.timer = setTimeout(() => {
       this.code = undefined;
-      this.expire(30 * 60_000, () => this.notify(this));
-      this.notify(this);
+      this.expire(30 * 60_000);
     }, 300_000);
     this.timer.unref();
     return code;
@@ -100,36 +91,5 @@ export class Verification {
     clearTimeout(this.timer);
     this.code = undefined;
     this.close?.();
-  }
-}
-
-export async function verifyOwner(
-  source: DirectMessageSource,
-  showCode: (code: string) => void,
-  signal: AbortSignal,
-  waitForPublication?: () => Promise<void>,
-) {
-  let verification: Verification | undefined;
-  let cancel: (() => void) | undefined;
-  let issued = false;
-  try {
-    return await new Promise<DirectChat>((resolve, reject) => {
-      signal.throwIfAborted();
-      cancel = () => reject(new Error("pairing_cancelled"));
-      signal.addEventListener("abort", cancel, { once: true });
-      verification = new Verification(source, (v) => {
-        if (v.owner) return resolve(v.owner);
-        if (v.failed) return reject(new Error("channel_connection_failed"));
-        if (issued) return reject(new Error("pairing_timeout"));
-        issued = true;
-        const issue = () => showCode(v.issue());
-        if (waitForPublication) void waitForPublication().then(issue).catch(reject);
-        else issue();
-      });
-      verification.start();
-    });
-  } finally {
-    if (cancel) signal.removeEventListener("abort", cancel);
-    verification?.stop();
   }
 }

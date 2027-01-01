@@ -2,12 +2,12 @@ import { randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import { chmodSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
-import type { WorkspacePin, WorkspaceOption } from "./workspaces.js";
+import type { WorkspacePin } from "./workspaces.js";
 import type { TaskTarget } from "./tasks.js";
-import type { AgentIdentity, MessageSource, StoredSource } from "./source.js";
+import type { AgentIdentity, MessageSource } from "./source.js";
 import { retryDelay, type Interruption } from "./recovery.js";
 import { progressFrame } from "./progress.js";
-import { GROUP_CHAT } from "./config.js";
+import { DIRECT_CHAT, GROUP_CHAT } from "./config.js";
 import { stopCommand } from "./inbound.js";
 
 export interface Incoming {
@@ -38,8 +38,6 @@ export type JobState =
   | "unknown"
   | "abandoned";
 export interface Job extends Incoming {
-  assistantQuestion?: string;
-  autoRouteKey?: string;
   readyAt?: number;
   state: JobState;
   agentId: string | null;
@@ -62,20 +60,21 @@ export interface Delivery {
   proactiveEpoch?: number;
   resultFormat?: "interactive" | "post" | "text";
   progressCardId?: string;
-  choiceLabels?: string[];
   commandCard?: string;
   groupQuery?: { name: "tasks" | "status"; senderId: string };
-  approval?: import("./approval-card.js").ApprovalCard;
   progressSummary?: { elapsedMs: number; details: string };
   writeUnconfirmed?: true;
   error?: string;
-  source: StoredSource;
+  source: MessageSource;
 }
+// Queries and permission reminders are snapshots. Their retries must never hold up a later answer.
+const orderedDelivery = `id NOT LIKE 'command:%' AND id NOT LIKE 'group-info:%'
+   AND id NOT GLOB 'permission:*' AND id NOT GLOB 'deferred_permission:*'`;
 // Mentions share an agent but each has its own reply. Keep live deliveries ordered,
 // and keep the broken answer for inspection without holding later mentions.
-const blockingFailure = `state IN ('unknown','failed') AND id NOT LIKE 'progress:%' AND id NOT LIKE 'bot_limit:%' AND id NOT LIKE 'directory:%' AND id NOT LIKE 'group-info:%' AND id NOT LIKE 'command:%'
+const blockingFailure = `state IN ('unknown','failed') AND id NOT LIKE 'progress:%' AND id NOT LIKE 'bot_limit:%'
    AND (conversation IS NOT '${GROUP_CHAT}' OR reply_to IS NULL)`;
-// The dashboard and offline operator commands must agree, including after a stop.
+// The issue list and offline operator commands must agree, including after a stop.
 const recoveryCommand = `CASE WHEN i.state='failed' AND i.sender_type='user' AND i.anchor IS NULL
   AND NOT EXISTS (SELECT 1 FROM inbox newer WHERE newer.route_id=i.route_id AND newer.conversation=i.conversation
     AND newer.rowid>i.rowid)
@@ -91,7 +90,7 @@ const recoveryCommand = `CASE WHEN i.state='failed' AND i.sender_type='user' AND
       THEN 'retry-workspace'
   END END`;
 
-// An idle, separate SQLite transaction owns the runtime, even with HTTP disabled.
+// An idle, separate SQLite transaction owns the runtime.
 // A process exit releases the lease without a stale lock file or PID reuse hazard.
 export function acquireLease(dir: string): () => void {
   mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -106,7 +105,6 @@ export function acquireLease(dir: string): () => void {
 }
 
 export interface GroupRecord {
-  mode: "chat" | "thread";
   id: string;
   chatId: string;
   policy: string;
@@ -125,164 +123,85 @@ export class Store {
     const path = join(dir, "bridge.sqlite");
     this.db = new DatabaseSync(path);
     chmodSync(path, 0o600);
-    this.db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=1000;
-      CREATE TABLE IF NOT EXISTS shared_dms(
+    try {
+      this.db.exec("PRAGMA busy_timeout=1000");
+      const version = this.db.prepare("PRAGMA user_version").get()?.user_version;
+      if (version === 0 && !this.db.prepare("SELECT 1 FROM sqlite_schema LIMIT 1").get()) {
+        this.transaction(() => {
+          this.db.exec(`
+      CREATE TABLE shared_dms(
         chatId TEXT PRIMARY KEY, id TEXT UNIQUE NOT NULL, policy TEXT NOT NULL,
-        sender TEXT NOT NULL, firstMessage TEXT NOT NULL);
-      CREATE TABLE IF NOT EXISTS auto_groups(
+        sender TEXT NOT NULL);
+      CREATE TABLE auto_groups(
         chatId TEXT PRIMARY KEY, id TEXT UNIQUE NOT NULL, policy TEXT NOT NULL,
         state TEXT NOT NULL, firstMessage TEXT);
-      CREATE TABLE IF NOT EXISTS metadata(key TEXT PRIMARY KEY, value TEXT NOT NULL);
-      CREATE TABLE IF NOT EXISTS private_assistants(agent_id TEXT PRIMARY KEY, route_id TEXT UNIQUE NOT NULL,
+      CREATE TABLE metadata(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+      CREATE TABLE private_assistants(agent_id TEXT PRIMARY KEY, route_id TEXT UNIQUE NOT NULL,
         owner TEXT NOT NULL, workspace_id TEXT UNIQUE);
-      CREATE TABLE IF NOT EXISTS conversations(route_id TEXT NOT NULL, key TEXT NOT NULL,
+      CREATE TABLE conversations(route_id TEXT NOT NULL, key TEXT NOT NULL,
         agent_id TEXT, bot_turns INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(route_id,key));
-      CREATE TABLE IF NOT EXISTS inbox(message_id TEXT PRIMARY KEY, route_id TEXT NOT NULL,
+      CREATE TABLE inbox(message_id TEXT PRIMARY KEY, route_id TEXT NOT NULL,
         conversation TEXT NOT NULL, sender_id TEXT NOT NULL, sender_type TEXT NOT NULL,
         text TEXT NOT NULL, state TEXT NOT NULL, agent_id TEXT, anchor TEXT, error TEXT,
-        created_at INTEGER NOT NULL, media_kind TEXT);
-      CREATE TABLE IF NOT EXISTS task_feedback(message_id TEXT PRIMARY KEY, reaction_id TEXT);
-      CREATE TABLE IF NOT EXISTS reviewer_waits(route_id TEXT NOT NULL, root TEXT NOT NULL,
+        created_at INTEGER NOT NULL, media_kind TEXT, merged_into TEXT, reply_origin TEXT,
+        question_for TEXT, question_receipt TEXT, detached INTEGER NOT NULL DEFAULT 0,
+        new_task INTEGER NOT NULL DEFAULT 0,
+        dispatch_after INTEGER, private_receipt INTEGER NOT NULL DEFAULT 0, retry_count INTEGER NOT NULL DEFAULT 0);
+      CREATE TABLE task_feedback(message_id TEXT PRIMARY KEY, reaction_id TEXT,
+        patch_attempt INTEGER NOT NULL DEFAULT 0, patch_due INTEGER NOT NULL DEFAULT 0,
+        patch_state TEXT, reacted INTEGER NOT NULL DEFAULT 0, active_at INTEGER, last_seq INTEGER,
+        issue TEXT, issue_at INTEGER, progress_since INTEGER, progress_workspace TEXT,
+        progress_activity TEXT, progress_milestone TEXT, progress_detail TEXT);
+      CREATE TABLE reviewer_waits(route_id TEXT NOT NULL, root TEXT NOT NULL,
         reviewer TEXT NOT NULL, request TEXT NOT NULL, expires INTEGER NOT NULL, PRIMARY KEY(route_id,root));
-      CREATE TABLE IF NOT EXISTS paused_bot_messages(message_id TEXT PRIMARY KEY);
-      CREATE TABLE IF NOT EXISTS correction_reads(after_id TEXT NOT NULL, message_id TEXT PRIMARY KEY);
-      CREATE INDEX IF NOT EXISTS correction_cursor ON correction_reads(after_id);
-      CREATE TABLE IF NOT EXISTS outbox(id TEXT PRIMARY KEY, route_id TEXT NOT NULL,
+      CREATE TABLE paused_bot_messages(message_id TEXT PRIMARY KEY);
+      CREATE TABLE correction_reads(after_id TEXT NOT NULL, message_id TEXT PRIMARY KEY);
+      CREATE INDEX correction_cursor ON correction_reads(after_id);
+      CREATE TABLE outbox(id TEXT PRIMARY KEY, route_id TEXT NOT NULL,
         conversation TEXT, reply_to TEXT, text TEXT NOT NULL, mentions TEXT NOT NULL,
         state TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL,
-        next_at INTEGER NOT NULL, message_id TEXT, error TEXT);
-      CREATE TABLE IF NOT EXISTS outbox_documents(id TEXT PRIMARY KEY REFERENCES outbox(id),
+        next_at INTEGER NOT NULL, message_id TEXT, error TEXT, source TEXT NOT NULL,
+        document_path TEXT, result_format TEXT, proactive_epoch INTEGER, group_query TEXT,
+        write_unconfirmed INTEGER NOT NULL DEFAULT 0);
+      CREATE TABLE outbox_documents(id TEXT PRIMARY KEY REFERENCES outbox(id),
         data BLOB NOT NULL, file_key TEXT);
-      CREATE TABLE IF NOT EXISTS thread_roots(route_id TEXT NOT NULL,thread_id TEXT NOT NULL,
+      CREATE TABLE thread_roots(route_id TEXT NOT NULL,thread_id TEXT NOT NULL,
         root TEXT NOT NULL, PRIMARY KEY(route_id,thread_id));
-      CREATE TABLE IF NOT EXISTS tasks(route_id TEXT NOT NULL, root TEXT NOT NULL, project_id TEXT, project_name TEXT,
-        pr INTEGER, choice_message TEXT, workspace_id TEXT, workspace_name TEXT, PRIMARY KEY(route_id,root));
-      CREATE TABLE IF NOT EXISTS workspace_pins(
+      CREATE TABLE tasks(route_id TEXT NOT NULL, root TEXT NOT NULL, project_id TEXT, project_name TEXT,
+        pr INTEGER, choice_message TEXT, workspace_id TEXT, workspace_name TEXT, workspace_attempt INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(route_id,root));
+      CREATE TABLE workspace_pins(
         route_id TEXT NOT NULL, root TEXT NOT NULL, owner TEXT NOT NULL, project_id TEXT NOT NULL,
         workspace_id TEXT NOT NULL, origin TEXT, request TEXT NOT NULL, dispatch TEXT NOT NULL, PRIMARY KEY(route_id,root));
-      CREATE TABLE IF NOT EXISTS workspace_choices(
-        route_id TEXT NOT NULL, owner TEXT NOT NULL, scope TEXT NOT NULL, message_id TEXT NOT NULL,
-        options TEXT NOT NULL, expires INTEGER NOT NULL, PRIMARY KEY(route_id,owner,scope));
-      CREATE INDEX IF NOT EXISTS conversations_agent ON conversations(agent_id);
-      CREATE INDEX IF NOT EXISTS outbox_reply ON outbox(reply_to);
-      CREATE INDEX IF NOT EXISTS outbox_topic ON outbox(route_id,conversation,reply_to);
-      CREATE INDEX IF NOT EXISTS inbox_topic_order ON inbox(route_id,conversation);
-      DROP INDEX IF EXISTS inbox_topic;
-      CREATE TABLE IF NOT EXISTS terminals(agent_id TEXT NOT NULL, turn_id TEXT NOT NULL,
+      CREATE INDEX conversations_agent ON conversations(agent_id);
+      CREATE INDEX outbox_reply ON outbox(reply_to);
+      CREATE INDEX outbox_topic ON outbox(route_id,conversation,reply_to);
+      CREATE INDEX inbox_topic_order ON inbox(route_id,conversation);
+      CREATE INDEX inbox_questions ON inbox(question_for) WHERE question_for IS NOT NULL;
+      CREATE INDEX inbox_batch ON inbox(merged_into);
+      CREATE TABLE terminals(agent_id TEXT NOT NULL, turn_id TEXT NOT NULL,
         state TEXT NOT NULL, PRIMARY KEY(agent_id,turn_id));
-      CREATE INDEX IF NOT EXISTS inbox_queue ON inbox(state, created_at);
-      CREATE INDEX IF NOT EXISTS outbox_queue ON outbox(state,next_at);
-      CREATE INDEX IF NOT EXISTS outbox_message ON outbox(route_id,message_id) WHERE message_id IS NOT NULL;
+      CREATE INDEX inbox_queue ON inbox(state, created_at);
+      CREATE INDEX outbox_queue ON outbox(state,next_at);
+      CREATE INDEX outbox_message ON outbox(route_id,message_id) WHERE message_id IS NOT NULL;
+      PRAGMA user_version=1;
     `);
-    const old = this.db.prepare("SELECT value FROM metadata WHERE key=?").get("identity") as
-      | { value: string }
-      | undefined;
-    if (old && old.value !== identity) {
+          this.db.prepare("INSERT INTO metadata VALUES ('identity',?)").run(identity);
+        });
+      } else if (version !== 1) {
+        throw new Error("unsupported_state_schema");
+      } else if (
+        this.db.prepare("SELECT value FROM metadata WHERE key='identity'").get()?.value !== identity
+      ) {
+        throw new Error("State belongs to another app or daemon");
+      }
+      this.db.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;");
+    } catch (error) {
       this.db.close();
-      throw new Error(
-        "State belongs to another app, daemon, or listener; use its original configuration",
-      );
+      throw error;
     }
-    this.db.prepare("INSERT OR IGNORE INTO metadata VALUES (?,?)").run("identity", identity);
-    const feedbackColumns = this.db.prepare("PRAGMA table_info(task_feedback)").all();
-    for (const [name, declaration] of Object.entries({
-      patch_attempt: "INTEGER NOT NULL DEFAULT 0",
-      patch_due: "INTEGER NOT NULL DEFAULT 0",
-      patch_state: "TEXT",
-      reacted: "INTEGER NOT NULL DEFAULT 0",
-      active_at: "INTEGER",
-      last_seq: "INTEGER",
-      issue: "TEXT",
-      issue_at: "INTEGER",
-      progress_since: "INTEGER",
-      progress_workspace: "TEXT",
-      progress_activity: "TEXT",
-      progress_milestone: "TEXT",
-      progress_detail: "TEXT",
-    })) {
-      if (!feedbackColumns.some((column) => column.name === name))
-        this.db.exec(`ALTER TABLE task_feedback ADD COLUMN ${name} ${declaration}`);
-    }
-    // Preserve isolation for every group enrolled before conversation mode.
-    if (
-      !this.db
-        .prepare("PRAGMA table_info(auto_groups)")
-        .all()
-        .some((c) => c.name === "mode")
-    )
-      this.db.exec("ALTER TABLE auto_groups ADD COLUMN mode TEXT NOT NULL DEFAULT 'thread'");
-    const outboxColumns = this.db.prepare("PRAGMA table_info(outbox)").all();
-    if (!outboxColumns.some((column) => column.name === "source"))
-      this.db.exec("ALTER TABLE outbox ADD COLUMN source TEXT");
-    if (!outboxColumns.some((column) => column.name === "document_path"))
-      this.db.exec("ALTER TABLE outbox ADD COLUMN document_path TEXT");
-    if (!outboxColumns.some((column) => column.name === "result_format"))
-      this.db.exec("ALTER TABLE outbox ADD COLUMN result_format TEXT");
-    if (!outboxColumns.some((column) => column.name === "proactive_epoch"))
-      this.db.exec("ALTER TABLE outbox ADD COLUMN proactive_epoch INTEGER");
-    if (!outboxColumns.some((column) => column.name === "group_query"))
-      this.db.exec("ALTER TABLE outbox ADD COLUMN group_query TEXT");
-    if (!outboxColumns.some((column) => column.name === "write_unconfirmed")) {
-      this.transaction(() => {
-        this.db.exec(`ALTER TABLE outbox ADD COLUMN write_unconfirmed INTEGER NOT NULL DEFAULT 0;
-          UPDATE outbox SET write_unconfirmed=1 WHERE id LIKE 'result:%' AND attempts>0
-            AND (state IN ('queued','unknown') OR (state='failed' AND EXISTS (
-              SELECT 1 FROM task_feedback f WHERE f.message_id=outbox.reply_to)))`);
-      });
-    }
-    // Older builds kept the ambiguity flag after a successful result retry.
-    // Don't relax the separate callback checks for approvals or command cards.
-    this.db.exec(`UPDATE outbox SET write_unconfirmed=0 WHERE id LIKE 'result:%'
-      AND state='sent' AND message_id IS NOT NULL AND message_id!=''
-      AND error IS NULL AND write_unconfirmed=1`);
-    const inboxColumns = this.db.prepare("PRAGMA table_info(inbox)").all();
-    for (const [name, type] of Object.entries({
-      media_kind: "TEXT",
-      merged_into: "TEXT",
-      reply_origin: "TEXT",
-      question_for: "TEXT",
-      question_receipt: "TEXT",
-      detached: "INTEGER NOT NULL DEFAULT 0",
-      new_task: "INTEGER NOT NULL DEFAULT 0",
-      assistant_question: "TEXT",
-      auto_route_key: "TEXT",
-      dispatch_after: "INTEGER",
-      private_receipt: "INTEGER NOT NULL DEFAULT 0",
-      retry_count: "INTEGER NOT NULL DEFAULT 0",
-    })) {
-      if (!inboxColumns.some((column) => column.name === name))
-        this.db.exec("ALTER TABLE inbox ADD COLUMN " + name + " " + type);
-    }
-    this.db.exec(
-      "CREATE INDEX IF NOT EXISTS inbox_questions ON inbox(question_for) WHERE question_for IS NOT NULL",
-    );
-    this.db.exec("CREATE INDEX IF NOT EXISTS inbox_batch ON inbox(merged_into)");
-    if (
-      !this.db
-        .prepare("PRAGMA table_info(tasks)")
-        .all()
-        .some((column) => column.name === "workspace_attempt")
-    )
-      this.db.exec("ALTER TABLE tasks ADD COLUMN workspace_attempt INTEGER NOT NULL DEFAULT 0");
     // A crash around the dispatch ACK cannot be distinguished from a successful dispatch.
     // Never replay that request; reconnect observation only for positively acknowledged turns.
     for (const job of this.jobs(["dispatching"])) this.finishDispatch(job, "unknown");
-    // An older release could leave multiple live owners or a still-observed
-    // predecessor behind a lost ACK. Do not publish either as a fresh result.
-    this.db.exec(`UPDATE inbox AS old SET state='unknown',error='successor_ack_unknown'
-      WHERE old.state IN ('running','permission') AND EXISTS (
-        SELECT 1 FROM inbox newer WHERE newer.route_id=old.route_id AND newer.conversation=old.conversation
-        AND newer.agent_id=old.agent_id AND newer.rowid>old.rowid AND newer.state='unknown' AND newer.error='dispatch_ack_unknown');
-      UPDATE inbox AS old SET state='superseded',error=NULL WHERE old.state IN ('running','permission') AND EXISTS (
-        SELECT 1 FROM inbox newer WHERE newer.route_id=old.route_id AND newer.conversation=old.conversation
-        AND newer.agent_id=old.agent_id AND newer.rowid>old.rowid AND newer.state IN ('running','permission','completed'));`);
-    // Alpha 1 left the unsent parts of ambiguous group replies queued indefinitely.
-    for (const head of this.db
-      .prepare(
-        "SELECT id FROM outbox WHERE conversation=? AND state='unknown' AND id LIKE 'result:%'",
-      )
-      .all(GROUP_CHAT))
-      this.discardResultTail(String(head.id));
     this.db
       .prepare("UPDATE outbox SET state='queued',write_unconfirmed=1 WHERE state='sending'")
       .run();
@@ -290,47 +209,32 @@ export class Store {
   close(): void {
     this.db.close();
   }
-  sharedDMs(policy: string, identity: string, allowed: Set<string>) {
-    // Retain the full policy digest for older builds. A legacy row can only
-    // acquire the narrower DM identity while its original policy still matches.
+  sharedDMs(identity: string, allowed: Set<string>) {
     return this.transaction(() => {
       const rows = this.db
-        .prepare("SELECT chatId,id,sender,firstMessage,policy FROM shared_dms")
+        .prepare("SELECT chatId,id,sender,policy FROM shared_dms")
         .all() as unknown as {
         chatId: string;
         id: string;
         sender: string;
-        firstMessage: string;
         policy: string;
       }[];
-      const previous = this.db
-        .prepare("SELECT value FROM metadata WHERE key='direct-policy'")
-        .get()?.value;
-      const retained = rows.filter((row) => {
-        if (
-          allowed.has(row.sender) &&
-          (row.policy === policy || previous === JSON.stringify([row.policy, identity]))
-        )
-          return true;
+      return rows.filter((row) => {
+        if (allowed.has(row.sender) && row.policy === identity) return true;
         this.db.prepare("DELETE FROM shared_dms WHERE id=?").run(row.id);
         return false;
       });
-      this.db.prepare("UPDATE shared_dms SET policy=? WHERE policy<>?").run(policy, policy);
-      this.db
-        .prepare("INSERT OR REPLACE INTO metadata VALUES ('direct-policy',?)")
-        .run(JSON.stringify([policy, identity]));
-      return retained;
     });
   }
   isDirectRoot(route: string, root: string) {
-    return !!this.db
-      .prepare("SELECT 1 FROM shared_dms WHERE id=? AND firstMessage=?")
-      .get(route, root);
+    return (
+      root === DIRECT_CHAT && !!this.db.prepare("SELECT 1 FROM shared_dms WHERE id=?").get(route)
+    );
   }
-  bindDM(chatId: string, id: string, policy: string, sender: string, firstMessage: string) {
+  bindDM(chatId: string, id: string, identity: string, sender: string) {
     this.db
-      .prepare("INSERT INTO shared_dms(chatId,id,policy,sender,firstMessage) VALUES (?,?,?,?,?)")
-      .run(chatId, id, policy, sender, firstMessage);
+      .prepare("INSERT INTO shared_dms(chatId,id,policy,sender) VALUES (?,?,?,?)")
+      .run(chatId, id, identity, sender);
   }
   autoGroups(): GroupRecord[] {
     return this.db
@@ -339,10 +243,10 @@ export class Store {
   }
   putGroup(row: GroupRecord) {
     this.db
-      .prepare(`INSERT INTO auto_groups(chatId,id,policy,state,firstMessage,mode) VALUES (?,?,?,?,?,?)
+      .prepare(`INSERT INTO auto_groups(chatId,id,policy,state,firstMessage) VALUES (?,?,?,?,?)
       ON CONFLICT(chatId) DO UPDATE SET id=excluded.id, policy=excluded.policy,
-        state=excluded.state, firstMessage=excluded.firstMessage, mode=excluded.mode`)
-      .run(row.chatId, row.id, row.policy, row.state, row.firstMessage, row.mode);
+        state=excluded.state, firstMessage=excluded.firstMessage`)
+      .run(row.chatId, row.id, row.policy, row.state, row.firstMessage);
   }
   bindRoute(routeId: string, descriptor: string): void {
     const key = `route:${routeId}`;
@@ -386,6 +290,14 @@ export class Store {
       mentions: [],
       source: { kind: "bridge" },
     });
+  }
+  latestGroupQuestion(input: Incoming) {
+    // The shared agent has one timeline, but a status lookup belongs to the caller.
+    return this.db
+      .prepare(`SELECT message_id AS latest_id,state,error FROM inbox
+      WHERE route_id=? AND conversation=? AND sender_type='user' AND sender_id=? AND state!='routed'
+      ORDER BY rowid DESC LIMIT 1`)
+      .get(input.routeId, GROUP_CHAT, input.senderId);
   }
   recentGroupTasks(input: Incoming, list: boolean) {
     return this.db
@@ -433,7 +345,8 @@ export class Store {
     return this.db
       .prepare(`SELECT i.*,f.issue,f.progress_workspace FROM inbox i
       LEFT JOIN task_feedback f USING(message_id)
-      WHERE i.route_id=? AND i.sender_id=? AND i.sender_type='user' AND i.private_receipt=1
+      WHERE i.route_id=? AND i.sender_id=? AND i.sender_type='user'
+      AND (i.private_receipt=1 OR (i.message_id GLOB 'card-stop:*' AND i.state IN ('queued','running')))
       AND i.state NOT IN ('routed','superseded')
       AND NOT EXISTS(SELECT 1 FROM metadata m WHERE m.key='task-archive:'||i.conversation)
       ORDER BY i.state IN ('running','permission','dispatching','queued','waiting_project') DESC, i.rowid DESC
@@ -638,10 +551,6 @@ export class Store {
       row.media_kind === "merge_forward"
         ? { mediaKind: row.media_kind }
         : {}),
-      ...(typeof row.auto_route_key === "string" ? { autoRouteKey: row.auto_route_key } : {}),
-      ...(typeof row.assistant_question === "string"
-        ? { assistantQuestion: row.assistant_question }
-        : {}),
       ...(typeof row.dispatch_after === "number" ? { readyAt: row.dispatch_after } : {}),
       state: row.state as JobState,
       agentId: row.agent_id as string | null,
@@ -671,7 +580,7 @@ export class Store {
       .prepare("UPDATE inbox SET state=?,agent_id=?,anchor=?,error=? WHERE message_id=?")
       .run(state, agentId, anchor, error, id);
   }
-  deferDispatch(job: Job, reason: Interruption): void {
+  deferDispatch(job: Job, reason: Interruption) {
     const row = this.db
       .prepare("SELECT retry_count FROM inbox WHERE message_id=?")
       .get(job.messageId);
@@ -686,13 +595,14 @@ export class Store {
         job.messageId,
       );
     if (!changed.changes) throw new Error("dispatch_not_retryable");
+    return delay ? "queued" : "failed";
   }
   owner(routeId: string, conversation: string, agentId: string): Job | undefined {
     const rows = this.db
       .prepare(`SELECT * FROM inbox WHERE route_id=? AND conversation=? AND agent_id=?
       AND state IN ('running','permission') ORDER BY rowid DESC LIMIT 2`)
       .all(routeId, conversation, agentId);
-    // Legacy databases can contain overlapping dispatches without a predecessor chain.
+    // Never attribute a result when more than one turn claims it.
     return rows.length === 1 ? this.job(rows[0]!) : undefined;
   }
   dispatchUncertain(agentId: string, includeInFlight = true): boolean {
@@ -759,12 +669,7 @@ export class Store {
       this.setJob(job.messageId, "completed", actor.agentId, null);
     });
   }
-  openPrivateTopic(
-    routeId: string,
-    senderId: string,
-    agentId: string,
-    includePinned = false,
-  ): string | undefined {
+  openPrivateTopic(routeId: string, senderId: string, agentId: string): string | undefined {
     if (this.dispatchUncertain(agentId, false)) return;
     const roots = this.db
       .prepare(`SELECT DISTINCT i.conversation FROM inbox i
@@ -773,12 +678,11 @@ export class Store {
         AND i.state IN ('queued','dispatching','running','permission')
         AND NOT EXISTS(SELECT 1 FROM inbox root WHERE root.message_id=i.conversation AND root.detached=1 AND (root.question_for IS NULL OR i.state='queued'))
         AND (COALESCE(c.agent_id,i.agent_id)=? OR
-          (? AND EXISTS(SELECT 1 FROM workspace_pins p WHERE p.route_id=i.route_id AND p.root=i.conversation AND p.owner=i.sender_id)) OR
           (c.agent_id IS NULL AND i.agent_id IS NULL AND i.state='queued' AND
             (i.message_id=i.conversation OR EXISTS (SELECT 1 FROM inbox root
               WHERE root.message_id=i.conversation AND root.merged_into=i.message_id))))
       LIMIT 2`)
-      .all(routeId, senderId, agentId, Number(includePinned));
+      .all(routeId, senderId, agentId);
     return roots.length === 1 ? String(roots[0]!.conversation) : undefined;
   }
   batch(job: Job): Job[] {
@@ -863,7 +767,12 @@ export class Store {
       );
     });
   }
-  finishDispatch(job: Job, outcome: "running" | "unknown", daemonQueued = false): void {
+  finishDispatch(
+    job: Job,
+    outcome: "running" | "unknown",
+    daemonQueued = false,
+    unknownNotice?: string,
+  ): void {
     this.transaction(() => {
       if (
         !this.db
@@ -893,9 +802,10 @@ export class Store {
         this.notify(
           job,
           "unknown",
-          this.englishStatus
-            ? `Confirmation unavailable. Check agent ${job.agentId} in Paseo. No retry or result forwarding occurred.`
-            : `Paseo 的操作确认不明，未自动重试或转发本轮结果。请在 Paseo 核对 Agent ${job.agentId}。`,
+          unknownNotice ??
+            (this.englishStatus
+              ? `Confirmation unavailable. Check agent ${job.agentId} in Paseo. No retry or result forwarding occurred.`
+              : `Paseo 的操作确认不明，未自动重试或转发本轮结果。请在 Paseo 核对 Agent ${job.agentId}。`),
         );
       // Queue admission can be momentary even for an idle Agent. Keep it on the card.
       else if (daemonQueued) this.observeActivity(job.messageId, null, "queued");
@@ -918,11 +828,11 @@ export class Store {
   replyOrigin(routeId: string, messageId: string) {
     const row = this.db
       .prepare(
-        `SELECT COALESCE(i.reply_origin,d.firstMessage) AS reply_origin FROM inbox i
+        `SELECT COALESCE(i.reply_origin,CASE WHEN d.id IS NOT NULL THEN ? END) AS reply_origin FROM inbox i
          LEFT JOIN shared_dms d ON d.id=i.route_id AND d.sender=i.sender_id AND i.detached=1 AND i.state='routed'
          WHERE i.route_id=? AND i.message_id=? AND i.conversation=i.message_id AND i.private_receipt=1`,
       )
-      .get(routeId, messageId);
+      .get(DIRECT_CHAT, routeId, messageId);
     return typeof row?.reply_origin === "string" ? row.reply_origin : undefined;
   }
   // Query cards have independent outbox receipts. Replies to those cards still
@@ -979,10 +889,21 @@ export class Store {
       ? root
       : undefined;
   }
+  // A correction awaiting the same agent replaces the original reminder.
+  // Top-level group mentions are independent even though they share a session.
+  latestPermissionNotice(delivery: Delivery): boolean {
+    return (
+      this.db
+        .prepare(`SELECT id FROM outbox WHERE route_id=? AND conversation=?
+      AND (conversation IS NOT '${GROUP_CHAT}' OR reply_to=?)
+      AND (id GLOB 'permission:*' OR id GLOB 'deferred_permission:*') ORDER BY rowid DESC LIMIT 1`)
+        .get(delivery.routeId, delivery.conversation, delivery.replyTo)?.id === delivery.id
+    );
+  }
   pendingDeliveries(routeId: string): number {
     const row = this.db
       .prepare(
-        `SELECT COUNT(*) AS n FROM outbox WHERE route_id=? AND id NOT LIKE 'command:%' AND id NOT LIKE 'group-info:%' AND (state IN ('queued','sending') OR (${blockingFailure}))`,
+        `SELECT COUNT(*) AS n FROM outbox WHERE route_id=? AND ${orderedDelivery} AND (state IN ('queued','sending') OR (${blockingFailure}))`,
       )
       .get(routeId) as { n: number };
     return row.n;
@@ -990,7 +911,7 @@ export class Store {
   deliveryBlocked(routeId: string, conversation?: string): boolean {
     return Boolean(
       this.db
-        .prepare(`SELECT 1 FROM outbox o WHERE route_id=? AND (${blockingFailure})
+        .prepare(`SELECT 1 FROM outbox o WHERE route_id=? AND ${orderedDelivery} AND (${blockingFailure})
           AND (? IS NULL OR o.conversation IS ? OR NOT EXISTS (
             SELECT 1 FROM inbox i WHERE i.route_id=o.route_id AND i.new_task=1
             AND i.message_id IN (o.conversation,?))) LIMIT 1`)
@@ -1062,29 +983,16 @@ export class Store {
     // Text has a single atomic write (also used inside job transactions); files require both rows.
     return input.document ? this.transaction(insert) : insert();
   }
-  complete(
-    job: Job,
-    parts: string[],
-    agent: AgentIdentity,
-    options?: WorkspaceOption[],
-    questionId?: string,
-    buttons?: WorkspaceOption[],
-  ): void {
+  complete(job: Job, parts: string[], agent: AgentIdentity): void {
     this.transaction(() => {
       if (
         !["running", "permission"].includes(this.getJob(job.messageId)?.state ?? "") ||
         this.hasPendingSuccessor(job)
       )
         return;
-      if (buttons) this.saveChoices(job, "card:" + job.conversation, buttons);
-      if (options) this.saveChoices(job, "", options);
-      if (questionId)
-        this.db
-          .prepare("UPDATE inbox SET assistant_question=? WHERE message_id=?")
-          .run(questionId, job.messageId);
       for (const [index, text] of parts.entries()) {
         this.requestDelivery({
-          id: `result:${job.messageId}:${buttons ? "pick" : index}`,
+          id: "result:" + job.messageId + ":" + index,
           routeId: job.routeId,
           conversation: job.conversation,
           replyTo: job.messageId,
@@ -1121,6 +1029,9 @@ export class Store {
     });
   }
   private out(row: Record<string, unknown>): Delivery {
+    const source = JSON.parse(String(row.source)) as MessageSource | null;
+    if (source?.kind !== "agent" && source?.kind !== "bridge")
+      throw new Error("invalid_delivery_source");
     return {
       id: String(row.id),
       routeId: String(row.route_id),
@@ -1133,7 +1044,7 @@ export class Store {
       createdAt: Number(row.created_at),
       nextAt: Number(row.next_at),
       messageId: row.message_id as string | null,
-      source: row.source ? (JSON.parse(String(row.source)) as StoredSource) : { kind: "legacy" },
+      source,
       ...(typeof row.group_query === "string"
         ? { groupQuery: JSON.parse(row.group_query) as NonNullable<Delivery["groupQuery"]> }
         : {}),
@@ -1150,7 +1061,7 @@ export class Store {
   }
   delivery(id: string): Delivery | undefined {
     const row = this.db.prepare("SELECT * FROM outbox WHERE id=?").get(id);
-    return row ? this.out(row) : undefined;
+    return row?.source ? this.out(row) : undefined;
   }
   proactiveEpoch(routeId: string, agentId: string): number {
     // A top-level send has no quoted input. Pin it to the agent's accepted input order in this room,
@@ -1378,45 +1289,11 @@ export class Store {
       .get(route, root) as WorkspacePin | undefined;
   }
 
-  reserveAssistant(route: string, owner: string, agent: string) {
-    const used = this.db
-      .prepare("SELECT 1 FROM conversations WHERE agent_id=? AND route_id<>? LIMIT 1")
-      .get(agent, route);
-    const foreign = this.db
-      .prepare(
-        "SELECT 1 FROM inbox WHERE agent_id=? AND (sender_type<>'user' OR sender_id<>?) LIMIT 1",
-      )
-      .get(agent, owner);
-    if (used || foreign || this.privateWorkspaceRoute(agent))
-      throw new Error("assistant_agent_already_used");
-    this.db
-      .prepare("INSERT OR IGNORE INTO private_assistants(agent_id,route_id,owner) VALUES (?,?,?)")
-      .run(agent, route, owner);
-    if (
-      !this.db
-        .prepare("SELECT 1 FROM private_assistants WHERE agent_id=? AND route_id=? AND owner=?")
-        .get(agent, route, owner)
-    )
-      throw new Error("assistant_owner_changed");
+  // Retired private identities stay reserved so a group cannot adopt them.
+  reservedPrivateAgent(agent: string) {
+    return !!this.db.prepare("SELECT 1 FROM private_assistants WHERE agent_id=?").get(agent);
   }
-  assistant(agent: string) {
-    return this.db
-      .prepare(
-        "SELECT route_id AS route,owner,workspace_id AS workspace FROM private_assistants WHERE agent_id=?",
-      )
-      .get(agent) as { route: string; owner: string; workspace: string | null } | undefined;
-  }
-  bindAssistant(agent: string, workspace: string) {
-    if (
-      this.db
-        .prepare(
-          "UPDATE private_assistants SET workspace_id=? WHERE agent_id=? AND (workspace_id IS NULL OR workspace_id=?)",
-        )
-        .run(workspace, agent, workspace).changes !== 1
-    )
-      throw new Error("assistant_workspace_changed");
-  }
-  assistantWorkspaces() {
+  reservedPrivateWorkspaces() {
     return new Set(
       this.db
         .prepare("SELECT workspace_id FROM private_assistants WHERE workspace_id IS NOT NULL")
@@ -1431,315 +1308,7 @@ export class Store {
       .get(agent);
     return row ? String(row.route_id) : undefined;
   }
-  privateAgentUsed(route: string, owner: string, workspaceId: string) {
-    return !!this.db
-      .prepare(`SELECT 1 FROM workspace_pins p JOIN conversations c ON c.route_id=p.route_id AND c.key=p.root
-      WHERE p.route_id=? AND p.owner=? AND p.workspace_id=? AND c.agent_id IS NOT NULL
-      AND NOT EXISTS (SELECT 1 FROM inbox r WHERE r.message_id=p.root AND r.new_task=1) LIMIT 1`)
-      .get(route, owner, workspaceId);
-  }
-  // The canonical group binding always belongs to the task's first thread.
-  workspaceHistory(route: string, owner: string) {
-    return this.db
-      .prepare(`SELECT t.root AS origin,t.project_id AS projectId,t.workspace_id AS workspaceId,t.pr,
-      c.agent_id AS agentId FROM tasks t JOIN conversations c ON c.route_id=t.route_id AND c.key=t.root
-      JOIN inbox i ON i.message_id=t.root AND i.route_id=t.route_id
-      LEFT JOIN workspace_pins p ON p.route_id=t.route_id AND p.root=t.root
-      WHERE t.route_id=? AND i.sender_type='user' AND i.sender_id=? AND p.root IS NULL
-      AND c.agent_id IS NOT NULL AND t.workspace_id IS NOT NULL`)
-      .all(route, owner) as Array<{
-      origin: string;
-      projectId: string;
-      workspaceId: string;
-      pr: number | null;
-      agentId: string;
-    }>;
-  }
-  // A participant owns their questions, not the whole group thread. Only use
-  // single-part answers with a matching sender, workspace and delivery receipt.
-  deliveredAnswers(
-    route: string,
-    owner: string,
-    server: string,
-    project: string,
-    workspace: string,
-  ) {
-    return this.db
-      .prepare(`SELECT o.id, i.text AS question, o.text AS answer, o.created_at AS created
-      FROM tasks t JOIN conversations c ON c.route_id=t.route_id AND c.key=t.root
-      JOIN inbox i ON i.route_id=t.route_id AND i.conversation=t.root AND i.agent_id=c.agent_id
-      JOIN outbox o ON o.route_id=i.route_id AND o.conversation=i.conversation AND o.reply_to=i.message_id
-        AND o.id='result:'||i.message_id||':0'
-      WHERE t.route_id=? AND t.project_id=? AND t.workspace_id=? AND i.sender_id=?
-        AND i.sender_type='user' AND i.media_kind IS NULL AND i.state='completed' AND i.anchor IS NOT NULL
-        AND o.state='sent' AND o.message_id IS NOT NULL AND o.write_unconfirmed=0
-        AND json_extract(o.source,'$.kind')='agent' AND json_extract(o.source,'$.agent.serverId')=?
-        AND json_extract(o.source,'$.agent.agentId')=c.agent_id
-        AND json_extract(o.source,'$.agent.workspaceId')=t.workspace_id
-        AND NOT EXISTS(SELECT 1 FROM outbox part WHERE part.id='result:'||i.message_id||':1')
-      ORDER BY i.rowid DESC LIMIT 20`)
-      .all(route, project, workspace, owner, server) as Array<{
-      id: string;
-      question: string;
-      answer: string;
-      created: number;
-    }>;
-  }
-  recentWorkspaces(route: string, owner: string) {
-    return this.db
-      .prepare(`SELECT COALESCE(p.workspace_id,t.workspace_id) AS id,MAX(i.rowid) AS last
-      FROM inbox i LEFT JOIN workspace_pins p ON p.route_id=i.route_id AND p.root=i.conversation
-      LEFT JOIN tasks t ON t.route_id=i.route_id AND t.root=i.conversation
-      WHERE i.route_id=? AND i.sender_id=? AND i.sender_type='user' AND i.state='completed' AND i.anchor IS NOT NULL
-      AND (p.workspace_id IS NOT NULL OR t.workspace_id IS NOT NULL)
-      AND NOT EXISTS(SELECT 1 FROM inbox root WHERE root.message_id=i.conversation AND root.new_task=1)
-      AND (p.dispatch IS NULL OR i.rowid>=(SELECT rowid FROM inbox WHERE message_id=p.dispatch))
-      GROUP BY COALESCE(p.workspace_id,t.workspace_id) ORDER BY last DESC`)
-      .all(route, owner)
-      .map((r) => String(r.id));
-  }
-  workspaceChoices(job: Job, scope: string) {
-    const row = this.db
-      .prepare(
-        "SELECT message_id,options FROM workspace_choices WHERE route_id=? AND owner=? AND scope=? AND expires>?",
-      )
-      .get(job.routeId, job.senderId, scope, Date.now());
-    if (!row) return;
-    return {
-      request: String(row.message_id),
-      options: JSON.parse(String(row.options)) as WorkspaceOption[],
-    };
-  }
-  cardOptions(job: Job) {
-    const saved = this.workspaceChoices(job, "card:" + job.conversation);
-    return saved?.request === job.messageId ? saved.options : undefined;
-  }
-  private saveChoices(job: Job, scope: string, options?: WorkspaceOption[]) {
-    this.db
-      .prepare(
-        "DELETE FROM workspace_choices WHERE expires<=? OR (route_id=? AND owner=? AND scope=?)",
-      )
-      .run(Date.now(), job.routeId, job.senderId, scope);
-    if (options?.length)
-      this.db
-        .prepare("INSERT INTO workspace_choices VALUES (?,?,?,?,?,?)")
-        .run(
-          job.routeId,
-          job.senderId,
-          scope,
-          job.messageId,
-          JSON.stringify(options),
-          Date.now() + 10 * 60_000,
-        );
-  }
-  assistantQuestions(job: Job, agent: string) {
-    return this.db
-      .prepare(`WITH eligible AS (
-        SELECT rowid AS seq,message_id,text,assistant_question FROM inbox i
-        WHERE route_id=? AND conversation=? AND sender_id=? AND sender_type='user'
-        AND agent_id=? AND state='completed' AND media_kind IS NULL AND length(text)<=1000
-        AND rowid<(SELECT rowid FROM inbox WHERE message_id=?)
-        AND NOT EXISTS(SELECT 1 FROM inbox part WHERE part.merged_into=i.message_id)
-      ), recent AS (SELECT * FROM eligible ORDER BY seq DESC LIMIT 6)
-      SELECT message_id,text FROM eligible WHERE message_id IN (SELECT message_id FROM recent)
-        OR message_id=(SELECT assistant_question FROM recent WHERE assistant_question IS NOT NULL ORDER BY seq DESC LIMIT 1)
-      ORDER BY seq DESC`)
-      .all(job.routeId, job.conversation, job.senderId, agent, job.messageId)
-      .map((r) => ({ id: String(r.message_id), text: String(r.text) }));
-  }
-  assistantTasks(route: string, owner: string, latestPerTopic = false) {
-    return this.db
-      .prepare(`SELECT p.workspace_id AS workspace,p.project_id AS project,i.state,i.created_at AS started,
-        substr(o.text,1,320) AS excerpt
-      FROM workspace_pins p JOIN inbox i ON i.route_id=p.route_id AND i.conversation=p.root
-      LEFT JOIN outbox o ON o.id='result:'||i.message_id||':0' AND o.route_id=p.route_id AND o.conversation=p.root
-        AND i.state='completed' AND o.state='sent' AND o.reply_to=i.message_id
-      WHERE p.route_id=? AND p.owner=? AND p.origin IS NULL AND i.sender_type='user' AND i.sender_id=p.owner
-      AND i.rowid>=(SELECT rowid FROM inbox WHERE message_id=p.dispatch)
-      AND i.state NOT IN ('superseded','routed')
-      AND (?=0 OR NOT EXISTS (SELECT 1 FROM inbox newer WHERE newer.route_id=i.route_id
-        AND newer.conversation=i.conversation AND newer.sender_id=i.sender_id AND newer.sender_type='user'
-        AND newer.state NOT IN ('superseded','routed') AND newer.rowid>i.rowid))
-      ORDER BY i.state IN ('queued','dispatching','running','permission') DESC, i.rowid DESC LIMIT 30`)
-      .all(route, owner, Number(latestPerTopic)) as Array<{
-      workspace: string;
-      project: string;
-      state: string;
-      started: number;
-      excerpt: string | null;
-    }>;
-  }
-  directAnswer(job: Job, policy: string, text: string) {
-    this.transaction(() => {
-      this.notify(job, "directory:" + policy, text);
-      this.setJob(job.messageId, "routed", null, null);
-    });
-  }
-  workspaceAnswer(
-    job: Job,
-    scope: string,
-    policy: string,
-    text: string,
-    options?: WorkspaceOption[],
-  ) {
-    this.transaction(() => {
-      this.saveChoices(job, scope, options);
-      this.notify(job, "directory:" + policy, text);
-      this.setJob(job.messageId, "routed", null, null);
-    });
-  }
-  // Move only the current turn. Keep the Feishu message, thread and progress
-  // card intact, so a crash cannot duplicate the request or publish a proposal.
-  handoff(job: Job, target: WorkspaceOption, questionId?: string, cardId?: string) {
-    return this.transaction(() => {
-      if (!job.agentId || !job.anchor || this.hasPendingSuccessor(job)) return;
-      const current = this.getJob(job.messageId);
-      if (cardId !== undefined) {
-        const receipt = this.delivery("result:" + job.messageId + ":pick");
-        if (
-          !cardId ||
-          receipt?.state !== "sent" ||
-          receipt.messageId !== cardId ||
-          receipt.routeId !== job.routeId ||
-          receipt.conversation !== job.conversation ||
-          receipt.replyTo !== job.messageId ||
-          receipt.source.kind !== "agent" ||
-          receipt.source.agent.agentId !== job.agentId ||
-          this.outputFence(job.routeId, job.conversation, job.messageId, job.agentId) ||
-          !this.cardOptions(job)?.some(
-            (w) =>
-              w.workspaceId === target.workspaceId &&
-              w.projectId === target.projectId &&
-              w.key === target.key,
-          )
-        )
-          return;
-      }
-      if (
-        !current ||
-        !(cardId
-          ? current.state === "completed"
-          : ["running", "permission"].includes(current.state)) ||
-        current.agentId !== job.agentId ||
-        current.anchor !== job.anchor
-      )
-        return;
-      const assistant = this.assistant(job.agentId);
-      if (
-        assistant?.route !== job.routeId ||
-        assistant.owner !== job.senderId ||
-        job.senderType !== "user" ||
-        this.session(job.routeId, job.conversation) !== job.agentId ||
-        this.workspacePin(job.routeId, job.conversation)
-      )
-        throw new Error("invalid_assistant_handoff");
-      this.db
-        .prepare("UPDATE conversations SET agent_id=NULL WHERE route_id=? AND key=? AND agent_id=?")
-        .run(job.routeId, job.conversation, job.agentId);
-      this.db
-        .prepare("INSERT INTO workspace_pins VALUES(?,?,?,?,?,NULL,?,?)")
-        .run(
-          job.routeId,
-          job.conversation,
-          job.senderId,
-          target.projectId,
-          target.workspaceId,
-          job.messageId,
-          job.messageId,
-        );
-      this.db
-        .prepare(`UPDATE inbox SET state='queued',agent_id=NULL,anchor=NULL,error=NULL,
-        dispatch_after=NULL,retry_count=0,assistant_question=?,auto_route_key=? WHERE message_id=?`)
-        .run(questionId ?? null, target.key, job.messageId);
-      this.db
-        .prepare(`UPDATE task_feedback SET progress_since=NULL,progress_workspace=NULL,progress_activity=NULL,progress_milestone=NULL,
-        progress_detail=NULL,last_seq=NULL,issue=NULL,issue_at=NULL,active_at=NULL WHERE message_id=?`)
-        .run(job.messageId);
-      if (cardId) {
-        this.saveChoices(job, "card:" + job.conversation);
-        this.db
-          .prepare("INSERT OR IGNORE INTO task_feedback(message_id) VALUES (?)")
-          .run(job.messageId);
-      }
-      this.saveChoices(job, "");
-      return true;
-    });
-  }
-  // Before the first worker binding there is no external submission. Leave
-  // the assistant available for a correction, without replaying the failed turn.
-  cancelHandoff(job: Job, code: string) {
-    return this.transaction(() => {
-      const assistant = this.db
-        .prepare("SELECT agent_id FROM private_assistants WHERE route_id=? AND owner=?")
-        .get(job.routeId, job.senderId);
-      if (
-        !assistant ||
-        this.session(job.routeId, job.conversation) ||
-        this.getJob(job.messageId)?.state !== "queued" ||
-        !this.db
-          .prepare(
-            "DELETE FROM workspace_pins WHERE route_id=? AND root=? AND dispatch=? AND owner=? AND origin IS NULL",
-          )
-          .run(job.routeId, job.conversation, job.messageId, job.senderId).changes
-      )
-        return false;
-      this.bind(job.routeId, job.conversation, String(assistant.agent_id));
-      this.setJob(job.messageId, "failed", null, null, code);
-      this.notify(
-        job,
-        "destination_unavailable",
-        this.englishStatus
-          ? "Workspace unavailable. Request not submitted. Retry later or specify the task name."
-          : "暂时无法连接到对应的工作区，这次请求没有提交。请稍后重试或补充任务名称。",
-      );
-      return true;
-    });
-  }
-  chooseBackground(job: Job, policy: string, card: string, index: number) {
-    return this.transaction(() => {
-      const selected = this.cardOptions(job)?.[index];
-      const receipt = this.delivery("directory:" + policy + ":" + job.messageId);
-      if (
-        !selected ||
-        !card ||
-        receipt?.state !== "sent" ||
-        receipt.writeUnconfirmed ||
-        receipt.source.kind !== "bridge" ||
-        receipt.routeId !== job.routeId ||
-        receipt.messageId !== card ||
-        receipt.replyTo !== job.messageId ||
-        receipt.conversation !== job.messageId ||
-        job.conversation !== job.messageId ||
-        !job.detached ||
-        !job.privateReceipt ||
-        job.senderType !== "user" ||
-        this.getJob(job.messageId)?.state !== "routed" ||
-        this.session(job.routeId, job.conversation) ||
-        this.workspacePin(job.routeId, job.conversation) ||
-        this.db
-          .prepare("SELECT 1 FROM inbox WHERE route_id=? AND conversation=? AND message_id<>?")
-          .get(job.routeId, job.conversation, job.messageId)
-      )
-        return;
-      this.insertPin({ ...job, autoRouteKey: selected.key }, "card:" + job.conversation, {
-        owner: job.senderId,
-        workspaceId: selected.workspaceId,
-        projectId: selected.projectId,
-        origin: null,
-        request: job.messageId,
-        dispatch: job.messageId,
-      });
-      this.setJob(job.messageId, "queued", null, null);
-      this.db
-        .prepare("INSERT OR IGNORE INTO task_feedback(message_id) VALUES (?)")
-        .run(job.messageId);
-      return true;
-    });
-  }
-  pinWorkspace(job: Job, scope: string, pin: WorkspacePin, task?: TaskTarget) {
-    this.transaction(() => this.insertPin(job, scope, pin, task));
-  }
-  private insertPin(job: Job, scope: string, pin: WorkspacePin, task?: TaskTarget) {
+  pinWorkspace(job: Job, pin: WorkspacePin) {
     if (this.session(job.routeId, job.conversation)) throw new Error("workspace_already_bound");
     this.db
       .prepare("INSERT INTO workspace_pins VALUES(?,?,?,?,?,?,?,?)")
@@ -1753,15 +1322,6 @@ export class Store {
         pin.request,
         pin.dispatch,
       );
-    if (task) this.chooseProject(job, task);
-    if (job.autoRouteKey)
-      this.db
-        .prepare("UPDATE inbox SET auto_route_key=? WHERE message_id=?")
-        .run(job.autoRouteKey, job.messageId);
-    if (job.newTask) return;
-    this.db
-      .prepare("DELETE FROM workspace_choices WHERE route_id=? AND owner=? AND scope=?")
-      .run(job.routeId, job.senderId, scope);
   }
   askProject(job: Job, names: string[]): void {
     this.transaction(() => {
@@ -1802,12 +1362,9 @@ export class Store {
       FROM task_feedback f JOIN inbox i ON i.message_id=f.message_id
       LEFT JOIN tasks t ON t.route_id=i.route_id AND t.root=i.conversation
       LEFT JOIN workspace_pins pin ON pin.route_id=i.route_id AND pin.root=i.conversation
-      LEFT JOIN outbox p ON p.id=CASE WHEN i.auto_route_key IS NOT NULL AND EXISTS(
-        SELECT 1 FROM outbox card WHERE card.id='result:'||i.message_id||':pick'
-        AND card.state='sent' AND card.result_format IS NULL) THEN 'result:'||i.message_id||':pick'
-        ELSE 'progress:live:'||i.message_id END AND p.route_id=i.route_id
+      LEFT JOIN outbox p ON p.id='progress:live:'||i.message_id AND p.route_id=i.route_id
         AND p.conversation=i.conversation AND p.reply_to=i.message_id
-        AND (json_extract(p.source,'$.kind')='bridge' OR p.id='result:'||i.message_id||':pick')
+        AND json_extract(p.source,'$.kind')='bridge'
       ORDER BY f.rowid`)
       .all() as Array<{
       id: string;
@@ -1852,7 +1409,6 @@ export class Store {
     if (rows.some((r) => r.state === "superseded")) return "obsolete";
     if (!rows.length) return "uncertain";
     if (rows.some((r) => r.state !== "sent" || !r.message_id)) return "pending";
-    if (rows.length === 1 && rows[0]?.id === "result:" + id + ":pick") return "obsolete";
     return rows.some((r) => String(r.id).startsWith("result:")) ? "sent" : "stopped";
   }
   matchProgress(
@@ -1930,9 +1486,9 @@ export class Store {
   }
   closeProgress(id: string, card: string): void {
     this.db
-      .prepare(`UPDATE outbox SET error='progress_card_closed' WHERE id IN (?,?) AND state='sent'
+      .prepare(`UPDATE outbox SET error='progress_card_closed' WHERE id=? AND state='sent'
       AND message_id=? AND reply_to=?`)
-      .run("progress:live:" + id, "result:" + id + ":pick", card, id);
+      .run("progress:live:" + id, card, id);
   }
   patchRetry(id: string, state: string, attempts: number, terminal = false): void {
     // Only a terminal edit needs durable exponential backoff. Live frames replace each other.
@@ -1953,34 +1509,18 @@ export class Store {
   finishFeedback(id: string): void {
     this.db.prepare("DELETE FROM task_feedback WHERE message_id=?").run(id);
   }
-  tasks(routeId: string) {
-    return this.db
-      .prepare(`SELECT t.root, t.project_name AS project,t.pr,t.workspace_name AS workspace,
-      t.workspace_id AS workspaceId,c.agent_id AS agentId,i.state,i.error,i.created_at AS updatedAt,
-      f.active_at AS activeAt,f.issue AS observation,f.patch_attempt AS pendingEdits,
-      o.state AS deliveryState,o.error AS deliveryError,
-      CASE WHEN o.id LIKE 'result:%' THEN '任务答复' WHEN o.id LIKE 'started:%' OR o.id LIKE 'progress:%' THEN '接单通知'
-        WHEN o.id LIKE 'project:%' THEN '询问项目' WHEN o.id IS NOT NULL THEN '状态通知' END AS deliveryKind
-      FROM tasks t LEFT JOIN conversations c ON c.route_id=t.route_id AND c.key=t.root
-      JOIN inbox i ON i.rowid=(SELECT j.rowid FROM inbox j WHERE j.route_id=t.route_id AND j.conversation=t.root ORDER BY j.rowid DESC LIMIT 1)
-      LEFT JOIN task_feedback f ON f.message_id=i.message_id
-      LEFT JOIN outbox o ON o.rowid=(SELECT d.rowid FROM outbox d WHERE d.route_id=t.route_id AND d.conversation=t.root
-        AND d.reply_to=i.message_id ORDER BY d.rowid DESC LIMIT 1)
-      WHERE t.route_id=? ORDER BY i.rowid DESC LIMIT 50`)
-      .all(routeId);
-  }
   reviewRequest(routeId: string, messageId: string): Delivery | undefined {
     const row = this.db
       .prepare("SELECT * FROM outbox WHERE route_id=? AND message_id=? AND id LIKE 'plugin:%'")
       .get(routeId, messageId);
-    return row ? this.out(row) : undefined;
+    return row?.source ? this.out(row) : undefined;
   }
   due(): Delivery[] {
     return this.db
       .prepare(`SELECT * FROM outbox AS current WHERE state='queued' AND next_at<=?
       AND (current.id LIKE 'command:%' OR current.id LIKE 'group-info:%' OR NOT EXISTS(
         SELECT 1 FROM outbox AS earlier WHERE earlier.route_id=current.route_id
-        AND earlier.id NOT LIKE 'command:%' AND earlier.id NOT LIKE 'group-info:%'
+        AND ${orderedDelivery}
         AND (earlier.conversation IS current.conversation OR (
           NOT EXISTS(SELECT 1 FROM inbox i WHERE i.new_task=1 AND i.route_id=current.route_id
             AND i.message_id IN (current.conversation,earlier.conversation))
@@ -2045,7 +1585,7 @@ export class Store {
           threadId,
           this.topicForReceipt(delivery.routeId, delivery.conversation ?? messageId),
         );
-      if (delivery.source.kind === "agent" && id !== "result:" + delivery.replyTo + ":pick") {
+      if (delivery.source.kind === "agent") {
         this.bind(
           delivery.routeId,
           delivery.conversation ?? messageId,
@@ -2163,11 +1703,5 @@ export class Store {
         FROM outbox WHERE route_id=?
       ) ORDER BY createdAt DESC,direction,seq DESC LIMIT 50`)
       .all(routeId, routeId);
-  }
-  bindings(routeId: string): Record<string, unknown>[] {
-    return this.db
-      .prepare(`SELECT key AS conversation,agent_id AS agentId FROM conversations
-      WHERE route_id=? AND agent_id IS NOT NULL ORDER BY rowid DESC LIMIT 50`)
-      .all(routeId);
   }
 }

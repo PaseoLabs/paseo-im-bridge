@@ -145,9 +145,7 @@ export async function diagnoseConnection(
   if (groups) rules.push(mention);
   if (direct || config.groupDefaults || config.routes.some((r) => r.tasks)) rules.push(update);
   const ids = new Set(
-    config.routes.flatMap((r) =>
-      r.agent?.kind === "existing" && r.assistant !== "managed" ? [r.agent.agentId] : [],
-    ),
+    config.routes.flatMap((r) => (r.agent?.kind === "existing" ? [r.agent.agentId] : [])),
   );
   const shared = config.groupDefaults;
   const connected = agent.capabilities().connected;

@@ -16,7 +16,7 @@ const click = z.object({
         action: z.literal("im_bridge.query"),
         request: z.string().min(1),
         token: z.string().uuid(),
-        op: z.enum(["help", "status", "tasks", "queue", "result", "stop", "confirm"]),
+        op: z.enum(["help", "status", "tasks", "result", "stop", "confirm"]),
         page: z.number().int().min(0).max(39),
         target: z
           .string()
@@ -40,7 +40,6 @@ export function queryContent(
     help: tr("快捷操作", "Shortcuts"),
     status: tr("当前状态", "Status"),
     tasks: tr("我的任务", "My tasks"),
-    queue: tr("排队列表", "Queue"),
     result: tr("最近结果", "Last result"),
     stop: tr("请求停止", "Stop"),
     confirm: tr("确认停止", "Confirm stop"),
@@ -86,12 +85,12 @@ export function queryContent(
   const controls = confirmation
     ? [row(button("status", tr("取消", "Cancel")), button("confirm"))]
     : view.name === "help"
-      ? [row(button("status"), button("tasks")), row(button("queue"), button("result"))]
+      ? [row(button("status"), button("tasks"), button("result"))]
       : [
           row(
             button(view.name, tr("刷新", "Refresh"), page),
             button(view.name === "tasks" ? "status" : "tasks"),
-            button(view.name === "queue" ? "help" : "queue"),
+            button("help"),
           ),
           ...(pages > 1
             ? [

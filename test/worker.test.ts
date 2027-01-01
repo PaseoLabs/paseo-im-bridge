@@ -25,7 +25,7 @@ import { TaskFeedback } from "../server/feedback.js";
 import { Paseo } from "../server/paseo.js";
 function fixture(t: TestContext) {
   const dir = mkdtempSync(join(tmpdir(), "feishu-worker-"));
-  const store = new Store(dir, "test");
+  let store = new Store(dir, "test");
   t.after(() => {
     store.close();
     rmSync(dir, { recursive: true, force: true });
@@ -38,7 +38,15 @@ function fixture(t: TestContext) {
     senderType: "user",
     text: "task",
   });
-  return { store, cfg: config(dir) };
+  return {
+    store,
+    cfg: config(dir),
+    reopen() {
+      store.close();
+      store = new Store(dir, "test");
+      return store;
+    },
+  };
 }
 class Agents implements AgentPort {
   sends = 0;
@@ -56,7 +64,14 @@ class Agents implements AgentPort {
     return this.access;
   }
   async anchor(agentId = "agent-a", messageId = "om_request") {
-    return JSON.stringify({ agentId, messageId, epoch: "test", seq: 0, since: Date.now() });
+    return JSON.stringify({
+      agentId,
+      messageId,
+      epoch: "test",
+      idleBoundary: true,
+      seq: 0,
+      since: Date.now(),
+    });
   }
   async correctionAnchor(agentId: string, messageId: string, owner: string) {
     const previous = JSON.parse(owner);
@@ -256,6 +271,42 @@ test("a same-thread cooperative batch is idempotent, never a second daemon promp
     });
 });
 
+test("a natural-language DM correction reaches the running turn without a second prompt", async (t) => {
+  const { privateFollowUp } = await import("../server/service.js");
+  const { cfg, store } = fixture(t);
+  const route = cfg.routes[0]!;
+  route.chatType = "p2p";
+  const agents = new Agents();
+  const worker = new Worker(cfg, store, agents, { send: async () => "om_sent" }, () => {});
+  await worker.dispatchTick();
+  agents.access = "steer";
+  const conversation = store.openPrivateTopic(route.id, "ou_person", "agent-a");
+  assert.equal(conversation, "om_request");
+  const text = "先别发，改成只跑测试，可以吗？";
+  const correction = privateFollowUp(
+    store,
+    route,
+    {
+      routeId: route.id,
+      messageId: "om_change",
+      conversation,
+      privateReceipt: true,
+      senderId: "ou_person",
+      senderType: "user",
+      text,
+    },
+    true,
+  );
+  assert.equal(correction.questionFor, undefined);
+  assert.equal(store.accept(correction), "accepted");
+  await worker.dispatchTick();
+  const update = await worker.readUpdates(route, "agent-a", conversation);
+  assert.deepEqual(update.messages, [{ messageId: "om_change", text, stop: false }]);
+  assert.deepEqual(agents.sent, [conversation]);
+  assert.equal(store.getJob("om_change")?.state, "running");
+  assert.equal(store.delivery("result:om_request:0"), undefined);
+});
+
 test("explicit human stop is scoped to its own active topic and returns control, not an agent prompt", async (t) => {
   const { store, cfg } = fixture(t),
     route = cfg.routes[0]!,
@@ -429,9 +480,8 @@ test("unresolved delivery halts new work but not observation until operator aban
 
 test("reply destinations retain the original sender while new messages use the default Agent", async (t) => {
   const { store, cfg } = fixture(t);
-  cfg.routes[0]!.senders.push({ agentId: "agent-b", tokenEnv: "TOKEN_B" });
   store.requestDelivery({
-    id: "outbound:team:agent-b:origin",
+    id: "plugin:team:agent-b:origin",
     routeId: "team",
     conversation: null,
     replyTo: null,
@@ -439,7 +489,7 @@ test("reply destinations retain the original sender while new messages use the d
     mentions: [],
     source: { kind: "agent", agent: identity("agent-b") },
   });
-  store.sent("outbound:team:agent-b:origin", "om_from_b");
+  store.sent("plugin:team:agent-b:origin", "om_from_b");
   store.accept({
     messageId: "om_reply_b",
     routeId: "team",
@@ -760,17 +810,52 @@ test("a private reply can quote the owner’s historical forward, but cannot tak
         assert.equal(store.session(route.id, quoted.message_id), undefined);
         assert.deepEqual(prompts, []);
         assert.equal(store.getJob(reply.message_id)?.error, "reply_source_unbound");
+        const notice = store.delivery("destination_unavailable:" + reply.message_id);
+        assert.match(notice!.text, /未提交.*私聊.*重新发送/);
+        assert.doesNotMatch(notice!.text, /授权|Agent 不可用/);
       }
       assert.deepEqual(responses, [reply.message_id]);
     });
 });
 
+test("unrecognized proactive send requests cannot be dispatched", async (t) => {
+  const { store, cfg } = fixture(t);
+  const id = "unknown:team:agent-a:untrusted";
+  store.requestDelivery({
+    id,
+    routeId: "team",
+    conversation: null,
+    replyTo: null,
+    text: "old",
+    mentions: [],
+    source: { kind: "agent", agent: identity() },
+  });
+  const worker = new Worker(
+    cfg,
+    store,
+    new Agents(),
+    {
+      send: async () => {
+        throw new Error("unexpected send");
+      },
+    },
+    () => {},
+  );
+  await worker.deliverTick();
+  assert.equal(store.delivery(id)?.error, "outbound_policy_revoked");
+  assert.equal(store.delivery(id)?.state, "failed");
+});
+
 test("reply waits for lost-ACK source recovery instead of failing or using the default Agent", async (t) => {
   const { store, cfg } = fixture(t);
   store.setJob("om_request", "completed", "agent-a", null);
-  cfg.routes[0]!.senders.push({ agentId: "agent-b", tokenEnv: "TOKEN_B" });
+  Object.assign(cfg.routes[0]!, {
+    agent: undefined,
+    reviewers: {},
+    proactiveWorkspaceIds: ["workspace-agent-b"],
+  });
   store.requestDelivery({
-    id: "outbound:team:agent-b:lost_ack",
+    id: "plugin:team:agent-b:lost_ack",
     routeId: "team",
     conversation: null,
     replyTo: null,
@@ -809,7 +894,7 @@ test("reply waits for lost-ACK source recovery instead of failing or using the d
   await worker.tick();
   assert.equal(store.getJob("om_early_reply")?.state, "queued");
   assert.deepEqual(agents.sent, []);
-  store.retry("outbound:team:agent-b:lost_ack", 0, "retry");
+  store.retry("plugin:team:agent-b:lost_ack", 0, "retry");
   await worker.tick();
   await worker.tick();
   assert.equal(store.getJob("om_early_reply")?.state, "running");
@@ -1474,7 +1559,7 @@ test("task answers replace only their own live card and omit the initial questio
   assert.equal(scopes.mock.callCount(), 0);
 });
 
-test("group retries keep their delivery target across restart including legacy posts", async (t) => {
+test("group retries keep their delivery target across restart for both posts and card edits", async (t) => {
   for (const scenario of ["lost patch", "lost post", "closed card"] as const)
     await t.test(scenario, async (t) => {
       const dir = mkdtempSync(join(tmpdir(), "feishu-group-retry-"));
@@ -1515,7 +1600,7 @@ test("group retries keep their delivery target across restart including legacy p
       const calls: string[] = [];
       if (scenario === "lost post") {
         store.sending(result, "post");
-        store.retry(result, 0, "legacy");
+        store.retry(result, 0, "lost_post");
       }
       const run = async () => {
         const transport = new Feishu(cfg, "unused", () => {}, store),
@@ -1676,6 +1761,155 @@ test("both chats show the public update on the first card, without a raw tool or
     });
 });
 
+test("permission notices cannot hold a completed answer or replay a resolved wait", async (t) => {
+  for (const mode of ["delayed", "permanent", "ambiguous"] as const)
+    await t.test(mode, async (t) => {
+      const { cfg, store } = fixture(t),
+        agents = new Agents();
+      const sent: string[] = [];
+      const worker = new Worker(
+        cfg,
+        store,
+        agents,
+        {
+          async send(_, d) {
+            sent.push(d.id);
+            if (d.id.startsWith("permission:") && mode !== "delayed")
+              throw new DeliveryError(mode, "notice_failed");
+            return "om_receipt";
+          },
+        },
+        () => {},
+      );
+      await worker.dispatchTick();
+      agents.result = { state: "permission" };
+      await worker.dispatchTick();
+      if (mode !== "delayed") await worker.deliverTick();
+      agents.result = { state: "completed", text: "done" };
+      await worker.tick();
+      await worker.tick();
+      assert.equal(store.delivery("result:om_request:0")?.state, "sent");
+      assert.equal(store.deliveryBlocked("team", "om_request"), false);
+      assert.deepEqual(
+        sent,
+        mode === "delayed"
+          ? ["result:om_request:0"]
+          : ["permission:om_request", "result:om_request:0"],
+      );
+      assert.deepEqual(agents.sent, ["om_request"]);
+    });
+});
+
+test("a queued correction that has already started drops its permission reminder", async (t) => {
+  const { cfg, store } = fixture(t),
+    agents = new Agents();
+  const sent: string[] = [];
+  const worker = new Worker(
+    cfg,
+    store,
+    agents,
+    {
+      async send(_, d) {
+        sent.push(d.id);
+        return "om_receipt";
+      },
+    },
+    () => {},
+  );
+  await worker.tick();
+  store.accept({
+    messageId: "correct",
+    routeId: "team",
+    conversation: "om_request",
+    senderId: "ou_person",
+    senderType: "user",
+    text: "change order",
+  });
+  agents.access = "permission";
+  await worker.dispatchTick();
+  assert.equal(store.delivery("deferred_permission:correct")?.state, "queued");
+  agents.access = "idle";
+  await worker.tick();
+  assert.deepEqual(agents.sent, ["om_request", "correct"]);
+  assert.deepEqual(sent, []);
+  assert.equal(store.delivery("deferred_permission:correct")?.state, "superseded");
+});
+
+test("a pending correction and its original wait yield one current reminder after restart", async (t) => {
+  const { cfg, store, reopen } = fixture(t),
+    agents = new Agents();
+  const sent: string[] = [];
+  const messages = {
+    async send(_route: unknown, d: { id: string }) {
+      sent.push(d.id);
+      return "om_receipt";
+    },
+  };
+  const worker = new Worker(cfg, store, agents, messages, () => {});
+  await worker.dispatchTick();
+  agents.result = { state: "permission" };
+  await worker.dispatchTick();
+  store.accept({
+    messageId: "correct",
+    routeId: "team",
+    conversation: "om_request",
+    senderId: "ou_person",
+    senderType: "user",
+    text: "change order",
+  });
+  agents.access = "permission";
+  await worker.dispatchTick();
+  const db = reopen();
+  const restarted = new Worker(cfg, db, agents, messages, () => {});
+  await restarted.tick();
+  await restarted.tick();
+  assert.deepEqual(sent, ["deferred_permission:correct"]);
+  agents.access = "idle";
+  agents.result = { state: "running" };
+  await restarted.tick();
+  assert.deepEqual(agents.sent, ["om_request", "correct"]);
+});
+
+test("reminders stay scoped to each group mention and recheck access before sending", async (t) => {
+  const { cfg, store } = fixture(t);
+  const route = cfg.routes[0]!;
+  route.automaticWorkspaceId = "workspace-agent-a";
+  route.userIds.push("ou_other");
+  const sent: (string | null)[] = [];
+  const w = new Worker(
+    cfg,
+    store,
+    new Agents(),
+    {
+      async send(_, d) {
+        sent.push(d.replyTo);
+        return "om_reply_" + sent.length;
+      },
+    },
+    () => {},
+  );
+  for (const [id, senderId] of [
+    ["om_a", "ou_person"],
+    ["om_b", "ou_other"],
+    ["om_c", "ou_person"],
+  ] as const) {
+    store.accept({
+      messageId: id,
+      routeId: "team",
+      conversation: "group-chat",
+      senderId,
+      senderType: "user",
+      text: "question",
+    });
+    store.setJob(id, "permission", "agent-a", "anchor");
+    store.notify(store.getJob(id)!, "permission", "waiting");
+  }
+  route.userIds = ["ou_person"];
+  await w.deliverTick();
+  assert.deepEqual(sent, ["om_a", "om_c"]);
+  assert.equal(store.delivery("permission:om_b")?.state, "superseded");
+});
+
 test("a permission request alerts immediately without a competing progress card", async (t) => {
   const { store, cfg } = fixture(t),
     agents = new Agents(),
@@ -1730,7 +1964,7 @@ test("a permission request alerts immediately without a competing progress card"
   assert.equal(store.delivery("progress:live:om_wait"), undefined);
 });
 
-test("pre-upgrade private card retries can redirect only after an explicit rejection", async (t) => {
+test("private card retries can redirect only after an explicit rejection", async (t) => {
   for (const reason of [
     230011,
     230031,
@@ -1794,7 +2028,6 @@ test("pre-upgrade private card retries can redirect only after an explicit rejec
       const live = new TaskFeedback(cfg, store, transport, () => {});
       if (reason === "already closed") await live.tick();
       store.complete(store.getJob(id)!, ["final"], identity());
-      // Simulate the format persisted before a legacy card update was rate-limited.
       store.sending("result:" + id + ":0", "interactive");
       store.retry("result:" + id + ":0", 0, "rate_limited");
       await worker.deliverTick();
@@ -1995,8 +2228,8 @@ test("preflight interruptions back off durably while an ambiguous send is never 
 });
 
 test("a busy preflight has a bounded schedule and /stop cancels a delayed retry", async (t) => {
-  for (const stop of [true, false])
-    await t.test(stop ? "stop" : "exhausted", async (t) => {
+  for (const stop of ["/stop", "／stop", ""])
+    await t.test(stop || "exhausted", async (t) => {
       const { cfg, store } = fixture(t),
         agents = new Agents();
       let now = Date.now();
@@ -2013,7 +2246,7 @@ test("a busy preflight has a bounded schedule and /stop cancels a delayed retry"
           routeId: "team",
           senderType: "user",
           senderId: "ou_person",
-          text: "/stop",
+          text: stop,
         });
       await worker.dispatchTick();
       for (const delay of [60000, 300000, 900000, 3600000]) {
@@ -2218,6 +2451,7 @@ test("Paseo disconnection lets only a live status card through", async (t) => {
   });
   const job = store.getJob("om_live")!;
   store.notify(job, "progress:live", "stale");
+  store.setJob(job.messageId, "permission", "agent-a", "anchor");
   store.notify(job, "permission", "private");
   const sent: string[] = [];
   const worker = new Worker(
@@ -2336,6 +2570,81 @@ test("unclassified pre-submit errors back off instead of hot-looping and are log
   assert.deepEqual(agents.sent, []);
 });
 
+test("a shared question gets one notice only when pre-submit retries run out", async (t) => {
+  const { store, cfg } = fixture(t);
+  const agents = new Agents();
+  cfg.routes[0]!.automaticWorkspaceId = "workspace-agent-a";
+  cfg.routes[0]!.agent = { kind: "per-thread", provider: "codex", modeId: "auto", cwd: "/project" };
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  t.mock.method(agents, "anchor", async () => {
+    throw new Error("socket hang up");
+  });
+  const notices: string[] = [];
+  const worker = new Worker(
+    cfg,
+    store,
+    agents,
+    {
+      send: async (_, d) => {
+        notices.push(d.text);
+        return "om_sent";
+      },
+    },
+    () => {},
+  );
+  for (const delay of [10000, 30000, 120000, 600000]) {
+    await worker.tick();
+    assert.equal(notices.length, 0);
+    now += delay;
+  }
+  await worker.tick();
+  await worker.tick();
+  assert.equal(notices.length, 1);
+  assert.match(notices[0]!, /重试已结束，问题未提交/);
+  assert.deepEqual(agents.sent, []);
+});
+
+test("shared chat failures give the maintainer a request reference without forwarding internal details", async (t) => {
+  for (const outcome of ["mixed", "failure", "empty", "permission", "lost"] as const) {
+    const { store, cfg } = fixture(t);
+    const route = cfg.routes[0]!;
+    route.automaticWorkspaceId = "workspace-agent-a";
+    route.agent = { kind: "per-thread", provider: "codex", modeId: "auto", cwd: "/project" };
+    const agents = new Agents();
+    agents.unknown = outcome === "lost";
+    agents.result =
+      outcome === "permission"
+        ? { state: "permission" }
+        : outcome === "empty"
+          ? { state: "completed", text: " " }
+          : {
+              state: "unknown",
+              code: outcome === "mixed" ? "another_prompt_joined_the_turn" : "sensitive_error",
+            };
+    const sent: string[] = [];
+    const worker = new Worker(
+      { ...cfg, englishStatus: outcome === "failure" },
+      store,
+      agents,
+      {
+        send: async (_, d) => {
+          sent.push(d.text);
+          return "om_notice";
+        },
+      },
+      () => {},
+    );
+    for (let i = 0; i < 4; i++) await worker.tick();
+    assert.deepEqual(agents.sent, ["om_request"]);
+    assert.equal(sent.length, 1, outcome);
+    assert.ok(sent[0]!.includes(shortId("om_request")), sent[0]);
+    assert.match(sent[0]!, outcome === "failure" ? /owner/ : /维护者/);
+    assert.doesNotMatch(sent[0]!, /agent-a|sensitive_error|om_request|another_prompt/);
+    assert.equal(store.attention(route.id)[0]!.id, "om_request");
+  }
+});
+
 test("mixed inputs get a single localizable notice without replay or forwarding", async (t) => {
   for (const englishStatus of [false, true]) {
     const { store, cfg } = fixture(t);
@@ -2407,6 +2716,10 @@ test("private questions leave the original answer and control cursor intact", as
         "om_request",
       );
       assert.equal(privateFollowUp(store, route, q, false).replyOrigin, "om_request");
+      assert.equal(
+        privateFollowUp(store, route, { ...q, text: "追问：解释刚才的改动" }, true).questionFor,
+        "om_request",
+      );
       const split = privateFollowUp(store, route, q, true);
       assert.equal(split.questionFor, "om_request");
       assert.equal(split.replyOrigin, undefined);
@@ -2509,7 +2822,9 @@ test("owner queries are isolated from active work, input merging and the model q
   const { cfg, route, store, agents, ask, input, start } = privateCommands(t);
   const original = start("one", "check deployment");
   store.matchProgress("one", 1, "workspace-agent-a", "public step");
-  assert.match(await ask("/help"), /\/ask.*\n\/stop/);
+  const shortcuts = await ask("/help");
+  assert.match(shortcuts, /\/status.*\/tasks[\s\S]*\/result[\s\S]*\/stop/);
+  assert.doesNotMatch(shortcuts, /\/(ask|queue|recent|projects|workspaces|bg)\b/);
   assert.match(await ask("当前状态？", "one"), /执行中.*check deployment[\s\S]*public step/);
   const offline = await ask("/status", undefined, false);
   assert.match(offline, /连接中断/);
@@ -2522,15 +2837,29 @@ test("owner queries are isolated from active work, input merging and the model q
   assert.doesNotMatch(await ask("/status"), /public step/);
   store.accept(input("two", "next task"));
   store.accept(input("three", "later task"));
-  assert.match(await ask("排队列表"), /next task[\s\S]*later task/);
+  cfg.hidePrivateProgressDetails = false;
+  const status = await ask("/status");
+  assert.match(status, /check deployment[\s\S]*public step[\s\S]*next task[\s\S]*later task/);
+  assert.doesNotMatch(status, /\/queue/);
   store.accept({ ...input("foreign", "other person's data"), senderId: "ou_else" });
   store.accept({ ...input("another", "another robot"), routeId: "elsewhere" });
   start("wrong", "wrong agent", "agent-b");
+  assert.doesNotMatch(await ask("/status"), /other person|another robot|wrong agent/);
+  for (const text of ["/queue", "排队列表", "／QUEUE？", "/queue 2", "/queueing", "/stauts"]) {
+    assert.match(await ask(text), /不支持.*未提交.*\/help/);
+  }
   const list = await ask("我的任务");
   assert.match(list, /check deployment/);
   assert.doesNotMatch(list, /other person|another robot|wrong agent|\/status|排队列表/);
   assert.equal(agents.sends, 0);
-  for (const text of ["/ask why", "/stop", "发送 /help 给我", "我的任务是什么", "/queueing"])
+  for (const text of [
+    "/stop",
+    "发送 /help 给我",
+    "我的任务是什么",
+    "/tmp/log.txt 帮我看下",
+    "/api/v1/pods",
+    "https://example.com/help",
+  ])
     assert.equal(commandKey(route, input("raw", text)), undefined);
   const help = input("h", "帮助");
   assert.equal(commandKey({ ...route, chatType: "group" }, help), undefined);
@@ -2673,7 +3002,8 @@ function queryFlow(t: TestContext, failure?: "lost" | "rejected") {
     (route, j, target) => worker.requestCardStop(route, j, target),
     (p) => pending.push(p),
   );
-  function event(op: string, content = patches.at(-1) ?? sends[0]!.content) {
+  function event(op: string, page?: number) {
+    const content = patches.at(-1) ?? sends[0]!.content;
     const columns = JSON.parse(content).body.elements.flatMap(
       (e: { columns?: unknown[] }) => e.columns ?? [],
     );
@@ -2681,7 +3011,9 @@ function queryFlow(t: TestContext, failure?: "lost" | "rejected") {
       (c: { elements: Array<{ behaviors: Array<{ value: Record<string, unknown> }> }> }) =>
         c.elements[0]!.behaviors[0]!.value,
     );
-    const value = values.find((v: Record<string, unknown>) => v.op === op);
+    const value = values.find(
+      (v: Record<string, unknown>) => v.op === op && (page === undefined || v.page === page),
+    );
     assert.ok(value, "expected " + op);
     return {
       app_id: cfg.feishu.appId,
@@ -2706,7 +3038,15 @@ test("the owner navigates and refreshes one private command card without prompti
   await worker.deliverTick();
   assert.equal(sends[0]?.msg_type, "interactive");
   assert.equal(sends[0]?.reply_in_thread, false);
+  assert.doesNotMatch(sends[0]!.content, /\/queue|排队列表/);
   const tasks = event("tasks");
+  assert.equal(
+    await click({
+      ...tasks,
+      action: { ...tasks.action, value: { ...tasks.action.value, op: "queue" } },
+    }),
+    undefined,
+  );
   for (const bad of [
     { ...tasks, app_id: "wrong" },
     { ...tasks, tenant_key: "other" },
@@ -2720,16 +3060,15 @@ test("the owner navigates and refreshes one private command card without prompti
   await click(tasks);
   assert.match(patches.at(-1)!, /1\/2/);
   assert.match(patches.at(-1)!, /queued 6/);
-  await click(event("queue"));
+  await click(event("status"));
   assert.match(patches.at(-1)!, /queued 1/);
   assert.doesNotMatch(patches.at(-1)!, /queued 6/);
-  const next = event("queue");
-  next.action.value = { ...next.action.value, page: 1 };
-  await click(next);
+  await click(event("status", 1));
   assert.match(patches.at(-1)!, /2\/2/);
   assert.match(patches.at(-1)!, /queued 6/);
   store.setJob("task6", "failed", null, null);
-  await click(event("queue"));
+  await click(event("status", 1));
+  assert.match(patches.at(-1)!, /queued 1/);
   assert.doesNotMatch(patches.at(-1)!, /queued 6/);
   assert.equal(sends.length, 1);
   assert.equal(agents.sends, 0);
@@ -2787,11 +3126,17 @@ test("stop buttons need fresh owner confirmation for the exact turn; only the st
       assert.match(answer!, /已请求停止/);
       assert.match((await click(confirm))!, /失效/);
       assert.equal(store.pendingInputs(original).length, 1);
+      await click(event("status"));
+      assert.match(patches.at(-1)!, /已请求停止/);
+      assert.doesNotMatch(patches.at(-1)!, /"op":"stop"/);
       const updates = await worker.readUpdates(route, "agent-a", original.messageId);
       assert.equal(updates.messages[0]?.stop, true);
       assert.equal(updates.messages.length, 1);
       assert.equal(agents.sends, 0);
       const cursor = updates.messages[0]!.messageId;
+      await click(event("status"));
+      assert.match(patches.at(-1)!, /已请求停止/);
+      assert.doesNotMatch(patches.at(-1)!, /暂无任务|card-stop:/);
       agents.result = { state: "completed", text: "not forwarded" };
       await worker.dispatchTick();
       assert.equal(store.delivery("stopped:" + cursor)?.replyTo, "om_active");

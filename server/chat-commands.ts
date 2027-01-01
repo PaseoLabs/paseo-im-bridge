@@ -16,7 +16,7 @@ import { routingPolicy, shortId, type Workspace } from "./workspaces.js";
 export function privateFormat(text: string) {
   return text.length <= 160 && !/[\n*_~#[\]<>|\x60]/.test(text) ? "text" : "post";
 }
-export type ViewName = "help" | "tasks" | "queue" | "status";
+export type ViewName = "help" | "tasks" | "status";
 export type QueryCard = {
   name: ViewName;
   text: string;
@@ -32,7 +32,7 @@ export function stopTarget(t: Job) {
     .digest("hex");
 }
 type Command = {
-  name: "help" | "tasks" | "status" | "queue" | "result" | "usage" | "taskUsage";
+  name: "help" | "tasks" | "status" | "result" | "usage" | "taskUsage" | "unsupported";
   id?: string;
   part?: number;
 };
@@ -41,7 +41,6 @@ type Task = ReturnType<Store["privateJobs"]>[number];
 // An empty match requests help. Keep ordinary phrases such as 新任务有什么进展 intact.
 export function taskCommand(value: string): string | undefined {
   const text = value.trim().replace(/^／/, "/");
-  if (/^\/new(?:\s|$)/i.test(text)) return "";
   const prefix = /^(?:\/task|新任务)(?:\s*[:：]|\s+|$)/i.exec(text);
   return prefix ? text.slice(prefix[0].length).trim() : undefined;
 }
@@ -58,6 +57,23 @@ function archivedHint(english = false) {
     ? "Archived in Paseo. Restore the original session before replying here again."
     : "任务已归档，请先在 Paseo 恢复原会话，再回到这里追问。";
 }
+function unsupportedCommand(english = false) {
+  return english
+    ? "Unsupported command. Nothing was submitted. Use /help for available commands."
+    : "不支持此命令，未提交任务。发送 /help 查看可用操作。";
+}
+// Only a standalone command token starts a shortcut. Paths and inline examples stay as text.
+function commandLike(value: string) {
+  // A top-level path followed by a question has the same shape as a command with arguments.
+  if (/^\/(?:bin|dev|etc|home|mnt|opt|private|root|srv|tmp|users|usr|var|volumes)\s+\S/.test(value))
+    return false;
+  return (
+    /^\/[a-z][\w-]*(?:$|[\s:])/.test(value) ||
+    /^(?:排队列表|我的项目|项目列表|最近任务|工作区列表(?:[\s:].*)?|继续\s*#[a-f0-9]{8}|确认\s+[a-f0-9]{8}\s+[1-8])$/.test(
+      value,
+    )
+  );
+}
 function sharedQuery(value: string) {
   if (/^(?:\/help|帮助)$/.test(value)) return "help";
   if (/^(?:\/tasks|我的任务)$/.test(value)) return "tasks";
@@ -72,6 +88,20 @@ function continuation(group: boolean, english = false) {
     ? "Reply in the task topic to continue. New messages in the main chat still go to your usual agent."
     : "在原话题内回复即可继续。主窗口新消息仍发给原来的 Agent。";
 }
+export function manualGroupNotice(route: Route, input: Incoming, english = false) {
+  if (
+    route.chatType !== "group" ||
+    route.automaticWorkspaceId ||
+    input.senderType !== "user" ||
+    input.mediaKind ||
+    !commandLike(commandText(input.text)) ||
+    stopCommand(input)
+  )
+    return;
+  return english
+    ? "Mention the bot with your question. Use /stop in the task topic to request a stop."
+    : "请直接 @机器人 提问。在任务话题中发送 /stop 可请求停止。";
+}
 export function groupQuery(input: Incoming) {
   const name = sharedQuery(commandText(input.text));
   if (name === "tasks" || name === "status") return { name, senderId: input.senderId } as const;
@@ -84,17 +114,25 @@ export function groupNotice(store: Store, input: Incoming, english = false) {
   if (query === "help" || /^\/(?:help|tasks|status|stop)\s/.test(value))
     return [
       tr("群聊快捷操作", "Group shortcuts"),
-      tr("@机器人 + 问题  直接提问", "Mention the bot to ask a question."),
+      input.conversation === GROUP_CHAT
+        ? tr(
+            "@机器人 直接提问。群内提问共享上下文，答复全群可见。",
+            "Mention the bot to ask. This group shares context and can see replies.",
+          )
+        : tr(
+            "@机器人 提问，答复全群可见。",
+            "Mention the bot to ask. Everyone in the group can see replies.",
+          ),
       tr(
-        "@机器人 /task 检查 PR #123  新建独立话题",
-        "Mention the bot with /task Review PR #123 to start a separate topic.",
+        "@机器人 /task 问题  开独立话题，在原话题追问或用 /stop 停止。仅发起人可操作。",
+        "Mention the bot with /task and a question for a separate topic. Only its author can follow up or use /stop there.",
       ),
-      tr("/tasks  我的任务 · 最近 5 项", "/tasks  My last 5 tasks"),
-      tr("/status  当前状态 · /stop  请求停止", "/status  Current status · /stop  Request a stop"),
-      continuation(true, english),
-      tr("标题和回复全群可见。", "Titles and replies are visible to the whole group."),
+      tr(
+        "/status  当前状态 · /tasks  我的独立任务",
+        "/status  Current status · /tasks  My separate tasks",
+      ),
     ].join("\n");
-  if (/^\/(?:result|queue)(?:\s|$)/.test(value) || /^(?:最近结果|排队列表)$/.test(value))
+  if (/^\/result(?:\s|$)/.test(value) || value === "最近结果")
     return tr(
       "群聊请用 /tasks 查看自己的任务，回到原话题查看答复或用 /status 查进度。",
       "Use /tasks for your group tasks. Open the original topic to read the reply or check /status.",
@@ -109,11 +147,51 @@ export function groupNotice(store: Store, input: Incoming, english = false) {
       "请在独立任务的话题内发送 /stop。群聊中的其他提问不受影响。",
       "Send /stop in your task topic. Other questions in this group are unaffected.",
     );
-  if (!query) return;
-  const list =
-    query === "tasks" ||
-    input.conversation === GROUP_CHAT ||
-    input.conversation === input.messageId;
+  if (!query)
+    return commandLike(value) && !stopCommand(input) ? unsupportedCommand(english) : undefined;
+  const labels: Record<string, string> = {
+    running: tr("执行中", "Running"),
+    queued: tr("排队中", "Queued"),
+    permission: tr("等待机器人维护者审批", "Waiting for the bot owner's approval"),
+    dispatching: tr("提交中", "Submitting"),
+    unknown: tr("待核对", "Unconfirmed"),
+    failed: tr("失败", "Failed"),
+    abandoned: tr("已结束", "Ended"),
+    superseded: tr("已替代", "Superseded"),
+    sent: tr("已回复", "Replied"),
+    pending: tr("答复发送中", "Sending reply"),
+    uncertain: tr("答复投递待核对", "Delivery unconfirmed"),
+    stopped: tr("停止请求已处理", "Stop request processed"),
+    obsolete: tr("已替代", "Superseded"),
+  };
+  const statusOf = (row: Record<string, unknown>, withHint = false) => {
+    if (row.error === "task_archived") return tr("已归档", "Archived");
+    const state =
+      row.state === "completed" ? store.resultState(String(row.latest_id)) : String(row.state);
+    const status = labels[state] ?? labels.unknown;
+    if (withHint && ["unknown", "failed", "uncertain"].includes(state))
+      return (
+        status +
+        tr(
+          "，请联系机器人维护者核对，先不要重发。",
+          ". Ask the bot owner to check before resubmitting.",
+        )
+      );
+    return status;
+  };
+  if (query === "status" && input.conversation === GROUP_CHAT) {
+    const row = store.latestGroupQuestion(input);
+    return row
+      ? tr("你最近的提问 ", "Your last question ") +
+          shortId(String(row.latest_id)) +
+          " · " +
+          statusOf(row, true)
+      : tr(
+          "你在本群暂无普通提问。@机器人 即可提问，用 /tasks 查看独立任务。",
+          "No questions from you in this chat yet. Mention the bot to ask, or use /tasks for separate tasks.",
+        );
+  }
+  const list = query === "tasks" || input.conversation === input.messageId;
   const rows = store.recentGroupTasks(input, list);
   if (!rows.length)
     return list
@@ -126,34 +204,9 @@ export function groupNotice(store: Store, input: Incoming, english = false) {
           "Send /status in a task topic, or /tasks for your tasks in this group.",
         );
   if (!list && rows[0]?.archived) return archivedHint(english);
-  const labels: Record<string, string> = {
-    running: "执行中",
-    queued: "排队中",
-    permission: "等待授权",
-    dispatching: "提交中",
-    unknown: "待核对",
-    failed: "失败",
-    abandoned: "已结束",
-    superseded: "已替代",
-  };
-  const receipts = {
-    sent: tr("已回复", "Replied"),
-    pending: tr("答复发送中", "Sending reply"),
-    uncertain: tr("答复投递待核对", "Delivery unconfirmed"),
-    stopped: tr("停止请求已处理", "Stop request processed"),
-    obsolete: tr("已替代", "Superseded"),
-  };
   const lines = rows
     .map((row) => {
-      const state = String(row.state);
-      const status =
-        row.error === "task_archived"
-          ? tr("已归档", "Archived")
-          : state === "completed"
-            ? receipts[store.resultState(String(row.latest_id))]
-            : english
-              ? state
-              : (labels[state] ?? state);
+      const status = statusOf(row);
       const label = safeTitle(taskCommand(String(row.text)) ?? "");
       return shortId(String(row.message_id)) + " · " + status + " · " + label;
     })
@@ -174,10 +227,8 @@ export function supportsNewTask(route: Route) {
   return (
     route.chatType === "p2p" &&
     route.agent?.kind === "existing" &&
-    !route.assistant &&
     route.userIds.length === 1 &&
-    !!route.workspaceRouting &&
-    route.workspaceRouting !== true
+    !!route.workspaceRouting
   );
 }
 export function newTaskInput(route: Route, input: Incoming): Incoming | undefined {
@@ -211,14 +262,15 @@ function parse(route: Route, input: Incoming): Command | undefined {
   const value = commandText(input.text);
   const shared = sharedQuery(value);
   if (shared) return { name: shared };
-  if (/^(?:\/queue|排队列表)$/.test(value)) return { name: "queue" };
   const match = /^(?:\/result|最近结果)(?:\s+#?([a-f0-9]{8})(?:\s+([1-9]\d{0,4}))?)?$/.exec(value);
   if (match)
     return match[1]
       ? { name: "result", id: "#" + match[1], part: Number(match[2] ?? 1) }
       : { name: "result" };
   if (/^\/result\s/.test(value)) return { name: "usage" };
-  if (/^\/(?:help|tasks|queue|status|stop)\s/.test(value)) return { name: "help" };
+  if (/^\/(?:help|tasks|status|stop)\s/.test(value)) return { name: "help" };
+  if (!commandLike(value) || stopCommand(input)) return;
+  return { name: "unsupported" };
 }
 
 export function commandKey(route: Route, input: Incoming) {
@@ -308,6 +360,7 @@ export async function renderCommand(
     "用法：/result 或 /result #请求号。用 /tasks 查编号。",
     "Use /result or /result #id. Find request IDs with /tasks.",
   );
+  if (cmd.name === "unsupported") return unsupportedCommand(en);
   if (cmd.name === "taskUsage")
     return supportsNewTask(route)
       ? tr(
@@ -315,8 +368,8 @@ export async function renderCommand(
           "Send /task and a description as a new text message outside any topic. The new agent shares workspace files, without chat history.",
         )
       : tr(
-          "此私聊没有可用于 /task 的专用 Agent 和工作区授权。未提交任务。",
-          "This chat needs a dedicated agent and workspace access for /task. No task submitted.",
+          "此私聊未开启独立任务。请直接发消息提问。",
+          "Separate tasks are off in this chat. Send your question directly.",
         );
   if (cmd.name === "usage") return usage + "\n/help";
   if (cmd.name === "help")
@@ -324,26 +377,17 @@ export async function renderCommand(
       name: "help",
       text: [
         tr(
-          "直接发消息就能交办任务。随时可以查询：",
-          "Send a message to start work. Check anytime:",
+          "直接发消息提问，引用原消息继续追问。",
+          "Send a question directly. Reply to the original message to follow up.",
         ),
         supportsNewTask(route) &&
           tr(
-            "/task 任务内容  新建独立 Agent 并行处理",
-            "/task Review PR #123  Start a separate agent",
+            "/task 任务内容  开独立话题。在原话题追问，主窗口仍发给原来的 Agent。",
+            "/task description  Start a separate topic. Follow up there. Main chat keeps your usual agent.",
           ),
-        supportsNewTask(route) && continuation(false, en),
-        "/status  " + tr("当前状态", "Current status"),
-        "/tasks  " + tr("我的任务", "My tasks"),
-        "/queue  " + tr("排队列表", "Queue"),
-        "/result  " + tr("最近结果，也可带 #任务号", "Latest result, optionally with #id"),
-        route.agent?.kind === "existing" &&
-          !route.assistant &&
-          tr("/ask 问题  单独追问，不改变原任务", "/ask question  Ask separately while busy"),
+        tr("/status 当前状态 · /tasks 我的任务", "/status Status · /tasks My tasks"),
+        tr("/result 最近结果", "/result Last result"),
         tr("/stop  请求停止当前任务", "/stop  Request a stop"),
-        route.workspaceRouting && "/projects  /workspaces  /recent  /resume",
-        route.assistant && tr("/bg  后台任务", "/bg  Background task"),
-        "/help  " + tr("帮助", "Help"),
       ]
         .filter(Boolean)
         .join("\n"),
@@ -353,11 +397,9 @@ export async function renderCommand(
   const scoped =
     origin &&
     store.independentTask(route.id, origin) &&
-    (cmd.name === "status" || cmd.name === "result" || cmd.name === "queue");
+    (cmd.name === "status" || cmd.name === "result");
   if (scoped && origin && store.taskArchived(origin))
-    return cmd.name === "result"
-      ? archivedHint(en)
-      : { name: cmd.name === "queue" ? "queue" : "status", text: archivedHint(en) };
+    return cmd.name === "result" ? archivedHint(en) : { name: "status", text: archivedHint(en) };
   const rows = store
     .privateJobs(route.id, job.senderId)
     .filter((t) => !scoped || t.conversation === origin);
@@ -365,8 +407,8 @@ export async function renderCommand(
     rows.map((t) => [t.conversation, store.workspacePin(route.id, t.conversation)]),
   );
   const visible = [...pins.values()].some(Boolean) ? await catalog().catch(() => []) : [];
-  const tasks = rows.filter((t) => {
-    if (!allowed(t) || stopCommand(t)) return false;
+  const authorized = rows.filter((t) => {
+    if (!allowed(t)) return false;
     const bound = store.session(route.id, t.conversation);
     if (t.agentId && bound !== t.agentId) return false;
     const pin = pins.get(t.conversation);
@@ -381,9 +423,15 @@ export async function renderCommand(
       (!route.automaticWorkspaceId || !t.workspace || t.workspace === route.automaticWorkspaceId)
     );
   });
+  // A stop replaces the original input at the next checkpoint. Keep the
+  // acknowledgement visible across that handoff without listing a new task.
+  const stopping = new Set(
+    authorized.filter((t) => active(t) && stopCommand(t)).map((t) => t.conversation),
+  );
+  const tasks = authorized.filter((t) => !stopCommand(t));
+  const stopPending = tr("已请求停止，等待确认", "Stop requested. Waiting for confirmation");
   const now = Date.now();
   const heading = (t: Task) => {
-    const pin = pins.get(t.conversation);
     const root = store.independentTask(route.id, t.conversation)
       ? store.getJob(t.conversation)
       : undefined;
@@ -407,11 +455,7 @@ export async function renderCommand(
         minute: "2-digit",
       }) +
       " · " +
-      (root
-        ? tr("独立任务 · ", "Separate task · ")
-        : pin
-          ? tr("工作区 ", "Workspace ") + shortId(pin.workspaceId) + " · "
-          : "") +
+      (root ? tr("独立任务 · ", "Separate task · ") : "") +
       name
     );
   };
@@ -426,6 +470,7 @@ export async function renderCommand(
   );
   const label = (t: Task) => {
     if (!connected && active(t)) return disconnectedLabel(en);
+    if (active(t) && !queued(t) && stopping.has(t.conversation)) return stopPending;
     if (t.questionFor && queued(t)) return tr("追问排队中", "Question queued");
     if (t.state === "permission" || (t.state === "running" && t.issue === "permission"))
       return tr("等待审批", "Awaiting approval");
@@ -488,47 +533,40 @@ export async function renderCommand(
       .filter(Boolean)
       .join("\n\n");
   }
-  const queue = tasks.filter(queued).reverse();
-  if (cmd.name === "tasks" || cmd.name === "queue") {
-    const seen = new Set<string>();
-    const list =
-      cmd.name === "tasks"
-        ? tasks.filter((t) => {
-            if (!store.independentTask(route.id, t.conversation)) return true;
-            if (seen.has(t.conversation)) return false;
-            seen.add(t.conversation);
-            return true;
-          })
-        : queue;
+  function paginate(list: Task[]) {
     const pages = Math.max(1, Math.ceil(list.length / 5));
     const index = Math.min(pages - 1, page);
-    const rows = list.slice(index * 5, index * 5 + 5).map(line);
+    return { page: index, pages, rows: list.slice(index * 5, index * 5 + 5) };
+  }
+  if (cmd.name === "tasks") {
+    const seen = new Set<string>();
+    const list = tasks.filter((t) => {
+      if (!store.independentTask(route.id, t.conversation)) return true;
+      if (seen.has(t.conversation)) return false;
+      seen.add(t.conversation);
+      return true;
+    });
+    const { rows, ...paging } = paginate(list);
     return {
-      name: cmd.name,
-      page: index,
-      pages,
-      text: !rows.length
-        ? cmd.name === "queue"
-          ? tr("没有排队的任务。", "Queue empty.")
-          : empty
-        : [
-            cmd.name === "queue"
-              ? tr("排队及提交中 ", "Queued or submitting ") + queue.length
-              : undefined,
-            ...rows,
-            cmd.name === "tasks" ? usage : undefined,
-            cmd.name === "tasks" && seen.size ? continuation(false, en) : undefined,
-          ]
+      name: "tasks",
+      ...paging,
+      text: rows.length
+        ? [...rows.map(line), usage, seen.size && continuation(false, en)]
             .filter(Boolean)
-            .join("\n"),
+            .join("\n")
+        : empty,
     };
   }
-  if (!tasks.length) return { name: "status", text: empty };
   const current = tasks.filter((t) => active(t) && !queued(t));
-  const top = current[0];
+  const waiting = [...stopping].some((id) => !current.some((t) => t.conversation === id));
+  if (!tasks.length) return { name: "status", text: waiting ? stopPending : empty };
+  const queue = tasks.filter(queued).reverse();
+  const { rows: visibleTasks, ...paging } = paginate([...current, ...queue]);
+  const top = paging.page === 0 ? current[0] : undefined;
   const details =
     connected &&
     top?.state === "running" &&
+    !stopping.has(top.conversation) &&
     top.workspace &&
     !top.issue &&
     showProgressDetails(config, route)
@@ -545,6 +583,7 @@ export async function renderCommand(
     !store.dispatchUncertain(top.agentId);
   return {
     name: "status",
+    ...paging,
     ...(canStop ? { stop: { target: stopTarget(top), label: heading(top) } } : {}),
     text: [
       scoped ? tr("本话题", "This topic") : undefined,
@@ -552,17 +591,17 @@ export async function renderCommand(
         current.length +
         tr(" · 排队及提交中 ", " · Queued or submitting ") +
         queue.length,
-      ...current
-        .slice(0, 3)
-        .map(
-          (t) =>
-            line(t) + " · " + elapsedLabel(Math.max(0, Math.floor((now - t.createdAt) / 1000)), en),
-        ),
-      details,
-      !top && line(queue[0] ?? tasks[0]!),
-      !top && !queue.length && tasks[0]?.state === "unknown" && uncertain,
-      queue.length > 0 && "/queue",
-      current.length > 3 && "/tasks",
+      ...visibleTasks.map((t) =>
+        queued(t)
+          ? line(t)
+          : line(t) +
+            " · " +
+            elapsedLabel(Math.max(0, Math.floor((now - t.createdAt) / 1000)), en) +
+            (t === top && details ? "\n" + details : ""),
+      ),
+      waiting && stopPending,
+      !waiting && !visibleTasks.length && line(tasks[0]!),
+      !waiting && !visibleTasks.length && tasks[0]?.state === "unknown" && uncertain,
     ]
       .filter(Boolean)
       .join("\n"),

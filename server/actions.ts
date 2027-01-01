@@ -1,11 +1,5 @@
 import { z } from "zod";
-import {
-  allowsProactiveSend,
-  allowedMention,
-  type Config,
-  type Route,
-  type Secrets,
-} from "./config.js";
+import { allowsProactiveSend, allowedMention, type Config, type Route } from "./config.js";
 import { Store, type Delivery } from "./store.js";
 import { DestinationUnavailableError, type AgentIdentity, type MessageSource } from "./source.js";
 import { DeliveryError, type Worker } from "./worker.js";
@@ -31,8 +25,7 @@ const documentRequest = z
   .strict();
 const fileRequest = documentRequest.extend({ taskFile: z.literal(true) });
 const requestSchema = z.union([textRequest, documentRequest, fileRequest]);
-export type SendRequest = z.input<typeof textRequest>;
-export function deliveryStatus(delivery: Delivery): object {
+function deliveryStatus(delivery: Delivery): object {
   return {
     id: delivery.id,
     state: delivery.state,
@@ -44,10 +37,8 @@ export function deliveryStatus(delivery: Delivery): object {
 }
 export interface BridgeContext {
   config: Config;
-  secrets: Secrets;
   store: Store;
   ready(): boolean;
-  status(): object;
   validateReply(route: Route, messageId: string, conversation: string): Promise<void>;
   describeAgent(agentId: string): Promise<AgentIdentity>;
   describeTaskWorkspace?(
@@ -55,18 +46,15 @@ export interface BridgeContext {
     workspaceId: string,
     projectId: string,
   ): Promise<{ identity: AgentIdentity; directory: string }>;
-  inspectFeishu?(route: Route): Promise<object>;
   readUpdates?: Worker["readUpdates"];
 }
 
 export type Action =
   | { kind: "updates" | "send"; input: unknown }
-  | { kind: "receipt"; key: string }
-  | { kind: "status" };
-export interface Caller {
+  | { kind: "receipt"; key: string };
+interface Caller {
   route: Route;
   agentId: string;
-  plugin: boolean;
 }
 type Respond = (status: number, body: object) => void;
 
@@ -212,12 +200,8 @@ export async function executeAction(
   action: Action,
   response: Respond,
 ): Promise<void> {
-  const { route, plugin } = caller;
+  const { route } = caller;
   if (action.kind === "updates") {
-    if (!plugin) {
-      response(403, { error: "task_plugin_required" });
-      return;
-    }
     const input = z.object({ afterMessageId: replyTo }).strict().safeParse(action.input);
     if (!input.success) {
       response(400, { error: "invalid_cursor" });
@@ -242,16 +226,7 @@ export async function executeAction(
     }
     return;
   }
-  const prefix = `${plugin ? "plugin" : "outbound"}:${route.id}:${caller.agentId}:`;
-  if (action.kind === "status") {
-    response(200, {
-      route: route.id,
-      callerAgentId: caller.agentId,
-      ...context.status(),
-      counts: context.store.counts(route.id),
-    });
-    return;
-  }
+  const prefix = `plugin:${route.id}:${caller.agentId}:`;
   if (action.kind === "receipt") {
     const key = action.key;
     if (!/^[A-Za-z0-9_-]{8,128}$/.test(key)) {
@@ -271,7 +246,7 @@ export async function executeAction(
   const id = prefix + input.idempotencyKey;
   // Only the trusted plugin may submit files; named recipients and caller-supplied scope are never accepted.
   if ("documentPath" in input) {
-    if (!plugin || route.chatType !== "group" || !route.tasks) {
+    if (route.chatType !== "group" || !route.tasks) {
       response(403, { error: "task_plugin_required" });
       return;
     }
@@ -312,24 +287,22 @@ export async function executeAction(
   )
     return;
   if (input.replyTo && conversation) {
-    if (plugin) {
-      const request = context.store.reviewRequest(route.id, conversation);
-      if (
-        (!request && !(route.tasks && context.store.task(route.id, conversation))) ||
-        (name && request?.mentions[0] !== mentions[0])
-      ) {
-        response(403, { error: "reply_belongs_to_another_recipient" });
-        return;
-      }
-      mentions = request?.mentions ?? [];
-      if (mentions.some((id) => !allowedMention(route, id))) {
-        response(403, { error: "recipient_not_allowed" });
-        return;
-      }
-      // Quoting a peer bot must not wake it up again on a closing acknowledgement.
-      if (!name && mentions.some((id) => Object.values(route.reviewers ?? {}).includes(id)))
-        mentions = [];
+    const request = context.store.reviewRequest(route.id, conversation);
+    if (
+      (!request && !(route.tasks && context.store.task(route.id, conversation))) ||
+      (name && request?.mentions[0] !== mentions[0])
+    ) {
+      response(403, { error: "reply_belongs_to_another_recipient" });
+      return;
     }
+    mentions = request?.mentions ?? [];
+    if (mentions.some((id) => !allowedMention(route, id))) {
+      response(403, { error: "recipient_not_allowed" });
+      return;
+    }
+    // Quoting a peer bot must not wake it up again on a closing acknowledgement.
+    if (!name && mentions.some((id) => Object.values(route.reviewers ?? {}).includes(id)))
+      mentions = [];
     if (
       !previous &&
       !currentOutput(context, response, route, caller.agentId, conversation, input.replyTo)
@@ -353,7 +326,6 @@ export async function executeAction(
     }
   }
   if (
-    plugin &&
     !previous &&
     (source.agent.agentId !== caller.agentId ||
       source.agent.serverId !== context.config.paseo.serverId ||

@@ -5,8 +5,6 @@ import { Readable } from "node:stream";
 import { basename } from "node:path";
 
 import type * as Lark from "@larksuiteoapi/node-sdk";
-import { approvalContent, type ApprovalCard } from "./approval-card.js";
-import { choiceCard } from "./choice-card.js";
 import { localRequire } from "./sdk.js";
 import {
   GROUP_CHAT,
@@ -107,7 +105,7 @@ function resultMessage(
 ) {
   const format =
     delivery.resultFormat ??
-    (delivery.progressCardId || delivery.choiceLabels
+    (delivery.progressCardId
       ? "interactive"
       : route.chatType === "group"
         ? "post"
@@ -118,10 +116,7 @@ function resultMessage(
   if (format === "interactive")
     return {
       msg_type: format,
-      content:
-        delivery.choiceLabels && delivery.replyTo
-          ? choiceCard(delivery.replyTo, delivery.choiceLabels)
-          : messageContent(delivery.text, [], source, true),
+      content: messageContent(delivery.text, [], source, true),
     };
   // Feishu requires md in its own paragraph. A literal at-tag must never notify a member.
   const tag = /<\s*at\b/i.test(delivery.text) ? "text" : "md";
@@ -473,8 +468,6 @@ export class Feishu implements MessagePort {
   async updateProgress(
     messageId: string,
     text: string,
-    approval?: ApprovalCard,
-    request?: string,
     summary?: Delivery["progressSummary"],
   ): Promise<void> {
     if (!/^om_[A-Za-z0-9_-]+$/.test(messageId)) throw new Error("invalid_message_id");
@@ -482,10 +475,7 @@ export class Feishu implements MessagePort {
       .patch({
         path: { message_id: messageId },
         data: {
-          content:
-            approval && request
-              ? approvalContent(request, approval)
-              : progressCard(text, summary, this.config.englishStatus),
+          content: progressCard(text, summary, this.config.englishStatus),
         },
       })
       .then((response) => {
@@ -877,8 +867,6 @@ export class Feishu implements MessagePort {
     let resultFormat: string | undefined;
     let validating = false;
     try {
-      if (delivery.source.kind === "legacy")
-        throw new DeliveryError("permanent", "legacy_source_unverified");
       this.checkOutput(delivery);
       let inThread = false;
       if (delivery.replyTo) {
@@ -907,50 +895,40 @@ export class Feishu implements MessagePort {
               }),
               uuid,
             }
-          : delivery.id.startsWith("directory:") && delivery.choiceLabels && delivery.replyTo
-            ? {
-                msg_type: "interactive",
-                content: choiceCard(delivery.replyTo, delivery.choiceLabels, delivery.text),
-                uuid,
-              }
-            : result
-              ? { ...result, uuid }
-              : delivery.documentPath !== undefined
+          : result
+            ? { ...result, uuid }
+            : delivery.documentPath !== undefined
+              ? {
+                  msg_type: "file",
+                  content: await this.documentContent(delivery, delivery.documentPath),
+                  uuid,
+                }
+              : delivery.id.startsWith("progress:")
                 ? {
-                    msg_type: "file",
-                    content: await this.documentContent(delivery, delivery.documentPath),
+                    msg_type: "interactive",
+                    content: progressCard(delivery.text),
                     uuid,
                   }
-                : delivery.id.startsWith("progress:")
+                : delivery.id.startsWith("command:") ||
+                    delivery.id.startsWith("group-info:") ||
+                    (route.reviewers && !delivery.id.startsWith("result:"))
                   ? {
-                      msg_type: "interactive",
-                      content:
-                        delivery.approval && delivery.replyTo
-                          ? approvalContent(delivery.replyTo, delivery.approval)
-                          : progressCard(delivery.text),
+                      msg_type: "text",
+                      content: reviewContent(delivery.text, delivery.mentions),
                       uuid,
                     }
-                  : delivery.id.startsWith("command:") ||
-                      delivery.id.startsWith("group-info:") ||
-                      delivery.id.startsWith("directory:") ||
-                      (route.reviewers && !delivery.id.startsWith("result:"))
-                    ? {
-                        msg_type: "text",
-                        content: reviewContent(delivery.text, delivery.mentions),
-                        uuid,
-                      }
-                    : {
-                        msg_type: "interactive",
-                        content: messageContent(
-                          delivery.text,
-                          delivery.mentions,
-                          delivery.source,
-                          Boolean(delivery.replyTo),
-                          undefined,
-                          this.config.englishStatus,
-                        ),
-                        uuid,
-                      };
+                  : {
+                      msg_type: "interactive",
+                      content: messageContent(
+                        delivery.text,
+                        delivery.mentions,
+                        delivery.source,
+                        Boolean(delivery.replyTo),
+                        undefined,
+                        this.config.englishStatus,
+                      ),
+                      uuid,
+                    };
       if (delivery.documentPath !== undefined) this.checkOutput(delivery);
       resultFormat =
         result?.msg_type ?? (delivery.id.startsWith("command:") ? data.msg_type : undefined);
@@ -964,7 +942,7 @@ export class Feishu implements MessagePort {
           throw new DeliveryError("permanent", "invalid_progress_card");
         await this.progressEdits.get(card)?.catch(() => {});
         const summary = showProgressDetails(this.config, route) && delivery.progressSummary;
-        if (summary && !delivery.choiceLabels) {
+        if (summary) {
           const folded = messageContent(
             delivery.text,
             [],

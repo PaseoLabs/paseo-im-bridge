@@ -6,7 +6,7 @@
 
 Talk to a [Paseo](https://paseo.sh) agent in Feishu. Message your bot privately or mention it in a group. Replies stay in the original chat.
 
-Connect several dedicated Feishu apps to one Paseo host. Each connection has its own credentials, permissions and message history. The same bot can handle private messages and mentions in multiple groups. No separate skill, MCP server or public webhook is needed. Settings follow the Paseo app language (Chinese or English). The terminal wizard follows your locale (Chinese or English). For new connections, [task status messages](./docs/feishu.md#task-status-language) use the language of the setup wizard. Existing bots keep Chinese.
+Connect several dedicated Feishu apps to one Paseo host. Each connection has its own credentials, permissions and message history. The same bot can handle private messages and mentions in multiple groups. No extra skill or public webhook is needed. Settings follow the Paseo app language (Chinese or English). For new connections, [task status messages](./docs/feishu.md#task-status-language) use the language of the setup wizard. Existing bots keep Chinese.
 
 ## Install
 
@@ -19,9 +19,12 @@ Use Paseo 0.22.4+ and Node.js 22.13+. The in-app wizard expects a local, passwor
 paseo plugin add paseolabs/im-bridge
 ```
 
-3. Open **Plugins → IM Bridge → Settings**. Review the plugin trust prompt, then choose **Connect Feishu**. On a shared or untrusted connection, use the [host terminal instead](./docs/feishu.md#terminal-setup).
+3. Open **Plugins → IM Bridge → Settings**. Review the plugin trust prompt, then choose **Connect Feishu**. Enter credentials only on a trusted device over a protected connection, or [configure them on the host](./docs/feishu.md#2-configure-the-host-manually).
 4. Create a [dedicated internal app](https://open.feishu.cn/app), enable the bot and restrict it to yourself. Grant the [required permissions](./docs/feishu.md#1-create-the-app). Enter its App ID and App Secret and choose **Start connection**. Do not reuse a bot connected to another service.
-5. Keep the page open or choose **Continue later** on the same client. Return within 30 minutes. Restarting the client or host ends the local draft. In Feishu, enable long connections and subscribe to `im.message.receive_v1`. For card buttons, also select long connections under **Callback Configuration** and subscribe to `card.action.trigger`. Grant `im:message:update` for in-place updates. Text commands work without callbacks. Publish the app. After approval, generate a code and send it **privately** to your bot within five minutes. This also verifies a groups-only setup. The bot does not reply to the code.
+5. A code appears when the connection opens. **Already configured and published?** Send the code to your bot in a direct message within five minutes. **New app?** Open **Show Feishu setup steps**. Enable long connections and subscribe to `im.message.receive_v1`. For card buttons, also select long connections under **Callback Configuration** and subscribe to `card.action.trigger`. Grant `im:message:update` for in-place updates. Publish and wait for approval before sending the code. Generate another if it expires. Even groups-only setups require a private message. The bot does not reply to the code.
+
+   While waiting for approval, you can leave this page and return on the same client within 30 minutes. Restarting the client or host ends setup.
+
 6. Choose a dedicated owner session or individual DMs. Pick a workspace for individual DMs and groups. Review the permissions and confirm only if you sent the code. Once you see **Connected**, choose **Check connection** to verify permissions and linked destinations. The check sends no messages. Send a new message in Feishu to confirm you get a reply.
 
 <img src="./docs/images/connections-en.png" width="360" alt="Connection settings with example data" />
@@ -36,7 +39,7 @@ In **Settings → Add connection**, verify a different Feishu app. Choose its wo
 
 Choose **Edit connection → Group chats** and select an existing workspace safe to share. Set up the chosen provider on the host. Invite the bot to a group and mention it in a new message. Leave approval on to review each new group in settings, then ask again. Turn approval off to accept your first mention immediately.
 
-Only you can ask by default. **Everyone in the group sees the answers.** New groups share one conversation per group. Mention the bot with `/task Review PR #123` for an independent topic. Existing groups keep topic mode. Change **Conversation mode** in each group’s settings. All sessions in a workspace share files. Changing the workspace or policy, or turning groups off and back on, requires approval again. You can disable or restore individual groups. [Manual rules](./docs/feishu.md#automatic-group-access) take precedence.
+Only you can ask by default. **Everyone in the group sees the answers.** Ordinary mentions share one conversation per group. Mention the bot with `/task Review PR #123` for an independent topic. All sessions in a workspace share files. Changing the workspace or policy, or turning groups off and back on, requires approval again. You can disable or restore individual groups. [Manual rules](./docs/feishu.md#automatic-group-access) take precedence.
 
 ## Which model answers?
 
@@ -54,9 +57,11 @@ If private replies stop, choose **Check connection**. When the linked session is
 
 ## Edit a connection
 
-The editor handles wizard-created connections. Advanced and legacy configurations stay file-managed. Before switching a private session, wait for open tasks to finish. The new session gets a separate binding. The first edit saves the original configuration as `config.json.before-edit`.
+The editor handles wizard-created connections. Edit advanced configurations on the host. Before switching a private session, wait for open tasks to finish. The new session gets a separate binding. The first edit saves the original configuration as `config.json.before-edit`.
 
 ## Upgrade or uninstall
+
+**Upgrading from 0.1.1?** Follow the [offline migration steps](./docs/feishu.md#upgrading-an-existing-connection) before enabling 0.3.0. Keep the previous installation and its data until you verify the new one.
 
 Wait for tasks and deliveries to finish. Run `paseo plugin ls im-bridge` to check the installation source. Disable the plugin with `paseo plugin disable im-bridge` and back up its configuration, credentials and state together.
 
@@ -64,6 +69,6 @@ Wait for tasks and deliveries to finish. Run `paseo plugin ls im-bridge` to chec
 
 **Directory installation.** In a clean checkout, run `git fetch origin`, `git switch main` and `git merge --ff-only origin/main`. This also moves a beta or RC installation to the main branch. Review the changes, then run `npm ci --ignore-scripts` and `paseo plugin enable im-bridge`. Check the connection before resuming. Use the [rollback guide](./SECURITY.md#disconnect-or-roll-back) if needed.
 
-To uninstall, disable the plugin, run `paseo plugin remove im-bridge` and revoke the bot in Feishu. Paseo removes managed plugin files. Your own source checkout and external configuration remain. Protect `~/.config/paseo-im-bridge/` or the legacy `~/.config/paseo-feishu-bridge/` directory. Deleting the database removes message history and duplicate protection.
+To uninstall, disable the plugin, run `paseo plugin remove im-bridge` and revoke the bot in Feishu. Paseo removes managed plugin files. Your own source checkout and external configuration remain. Protect `~/.config/paseo-im-bridge/` directory. Deleting the database removes message history and duplicate protection.
 
 [Advanced and experimental features](./docs/roadmap.md) · [Report a problem](https://github.com/PaseoLabs/paseo-im-bridge/issues/new?template=bug_report.md) · [Contributing](./CONTRIBUTING.md) · [MIT license](./LICENSE) · [Changelog](./CHANGELOG.md)

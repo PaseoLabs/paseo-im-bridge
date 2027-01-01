@@ -10,7 +10,6 @@ import { normalizeEvent } from "../server/inbound.js";
 import { Store } from "../server/store.js";
 import { selectTarget, taskTitle } from "../server/tasks.js";
 import { Worker, type AgentPort } from "../server/worker.js";
-import { listen } from "../server/http.js";
 
 const projects = ["paseo", "api"].map((name) => ({
   name,
@@ -62,12 +61,11 @@ test("PR routing matches repository and refuses mixed, unknown and ambiguous tar
   });
 });
 
-test("group tasks survive restart, clarify in-thread, isolate parallel PRs and scope the viewer", async (t) => {
+test("group tasks survive restart, clarify in-thread, isolate parallel PRs and scope replies", async (t) => {
   const dir = mkdtempSync(join(tmpdir(), "bridge-tasks-"));
   const base = config(dir);
   const cfg = configSchema.parse({
     ...base,
-    paseo: { ...base.paseo, pluginTokenFile: "plugin.token" },
     routes: [
       {
         id: "team",
@@ -182,27 +180,14 @@ test("group tasks survive restart, clarify in-thread, isolate parallel PRs and s
   assert.equal(store.getJob("b2")?.agentId, "agent-b");
   assert.equal(store.getJob("choice")?.agentId, "agent-a");
   assert.equal(messages.filter((x) => x === "result:choice:0").length, 1);
-  const token = "view-".repeat(8);
   const context = {
     config: cfg,
     store,
-    secrets: { appSecret: "secret", tokens: new Map(), viewers: new Map([["team", token]]) },
     ready: () => true,
-    status: () => ({}),
     describeAgent: async (id: string) => identity(id),
     validateReply: async () => {},
   };
-  const server = await listen(0, () => context);
-  t.after(() => new Promise<void>((r) => server.close(() => r())));
-  const addr = server.address();
-  assert.ok(addr && typeof addr !== "string");
-  const url = "http://127.0.0.1:" + addr.port;
-  const headers = { authorization: "Bearer " + token };
-  const snapshot = await (await fetch(url + "/ui/api/snapshot", { headers })).json();
-  assert.equal(snapshot.tasks.length, 2);
-  assert.equal(snapshot.tasks.find((x: any) => x.root === "b").pr, 32);
-  assert.ok(!JSON.stringify(snapshot).includes("原始任务"));
-  assert.equal((await fetch(url + "/v1/messages", { method: "POST", headers })).status, 401);
+  assert.equal(store.task("team", "b")?.pr, 32);
   const postToTopic = (agent: string) =>
     pluginAction(context, "team", agent, {
       kind: "send",

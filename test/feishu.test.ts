@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { Readable } from "node:stream";
 import { createServer } from "node:http";
 import { once } from "node:events";
@@ -1085,77 +1086,6 @@ test("the final card folds public details below the answer without parsing menti
   assert.equal(remove.mock.callCount(), 0);
 });
 
-test("a private confirmation can start a separate task inside its original Feishu thread", async (t) => {
-  const cfg = config("/unused");
-  const route = cfg.routes[0]!;
-  route.chatType = "p2p";
-  route.assistant = "existing";
-  const transport = new Feishu(cfg, "unused", () => {}, {
-    ...emptyStore,
-    replyOrigin: (_route, id) => (id === "confirm" ? "topic" : undefined),
-  });
-  const item = { message_id: "confirm", chat_id: route.chatId, root_id: "topic", deleted: false };
-  t.mock.method(transport.client.im.v1.message, "get", async () => ({
-    code: 0,
-    data: { items: [item] },
-  }));
-  await transport.validateReply(route, "confirm", "confirm");
-  await assert.rejects(transport.validateReply(route, "confirm", "other"), DeliveryError);
-  item.root_id = "another-topic";
-  await assert.rejects(transport.validateReply(route, "confirm", "confirm"), DeliveryError);
-  item.root_id = "topic";
-  item.chat_id = "other";
-  await assert.rejects(transport.validateReply(route, "confirm", "confirm"), DeliveryError);
-});
-
-test("private choices are callback buttons on new replies and replacement cards, even with progress details", async (t) => {
-  const cfg = config("/unused");
-  const route = cfg.routes[0]!;
-  route.chatType = "p2p";
-  const transport = new Feishu(cfg, "unused", () => {}, emptyStore);
-  t.mock.method(transport, "validateReply", async () => {});
-  const contents: string[] = [];
-  t.mock.method(transport.client.im.v1.message, "reply", async ({ data }) => {
-    assert.equal(data.msg_type, "interactive");
-    contents.push(data.content);
-    return { code: 0, data: { message_id: "om_pick", chat_id: route.chatId } };
-  });
-  t.mock.method(transport.client.im.v1.message, "patch", async ({ data }) => {
-    contents.push(data.content);
-    return { code: 0 };
-  });
-  const picker = {
-    ...delivery,
-    id: "result:om_reply:pick",
-    choiceLabels: ["A · <at id=all>", "B · 迁移"],
-    progressSummary: { elapsedMs: 14000, details: "old" },
-  };
-  await transport.send(route, picker, "uuid");
-  await transport.send(route, { ...picker, progressCardId: "om_card" }, "uuid2");
-  await transport.send(
-    route,
-    { ...picker, id: "directory:policy:om_reply", source: { kind: "bridge" } },
-    "uuid3",
-  );
-  assert.equal(contents.length, 3);
-  assert.equal(contents[0], contents[1]);
-  assert.deepEqual(
-    JSON.parse(contents[2]!).body.elements.slice(1),
-    JSON.parse(contents[0]!).body.elements.slice(1),
-  );
-  assert.equal(JSON.parse(contents[2]!).body.elements[0].text.content, picker.text);
-  const card = JSON.parse(contents[0]!);
-  assert.equal(card.schema, "2.0");
-  assert.equal(card.config.update_multi, true);
-  const buttons = card.body.elements.filter((e: { tag: string }) => e.tag === "button");
-  assert.equal(buttons.length, 2);
-  assert.equal(buttons[0].text.tag, "plain_text");
-  assert.deepEqual(buttons[1].behaviors, [
-    { type: "callback", value: { action: "im_bridge.choose", request: "om_reply", index: 1 } },
-  ]);
-  assert.doesNotMatch(contents[0]!, /agent-a|workspace-agent|old/);
-});
-
 test("the installed WebSocket event dispatcher delivers flattened v2 card callbacks and returns the ACK", async (t) => {
   const { localRequire } = await import("../server/sdk.js");
   const sdk: typeof import("@larksuiteoapi/node-sdk") = localRequire("@larksuiteoapi/node-sdk");
@@ -1179,9 +1109,18 @@ test("the installed WebSocket event dispatcher delivers flattened v2 card callba
   const event = {
     operator: { open_id: "ou_person" },
     context: { open_chat_id: "oc_a", open_message_id: "om_card" },
-    action: { tag: "button", value: { action: "im_bridge.choose", request: "om_reply", index: 1 } },
+    action: {
+      tag: "button",
+      value: {
+        action: "im_bridge.query",
+        request: "om_reply",
+        op: "status",
+        page: 0,
+        token: randomUUID(),
+      },
+    },
   };
-  const ack = { toast: { type: "success", content: "已选择" } };
+  const ack = { toast: { type: "success", content: "已刷新" } };
   let received: unknown;
   await transport.start(
     () => assert.fail("not an inbound chat message"),
@@ -1202,106 +1141,38 @@ test("the installed WebSocket event dispatcher delivers flattened v2 card callba
   }
 });
 
-test("approval buttons survive posting and editing the same progress card without Markdown", async (t) => {
-  const cfg = config("/unused"),
-    route = cfg.routes[0]!;
-  route.chatType = "p2p";
-  const transport = new Feishu(cfg, "unused", () => {}, emptyStore);
-  const contents: string[] = [];
-  t.mock.method(transport, "validateReply", async () => {});
-  t.mock.method(transport.client.im.v1.message, "reply", async ({ data }) => {
-    contents.push(data.content);
-    return { code: 0, data: { message_id: "om_card", chat_id: route.chatId } };
-  });
-  t.mock.method(transport.client.im.v1.message, "patch", async ({ data }) => {
-    contents.push(data.content);
-    return { code: 0 };
-  });
-  const approval = {
-    token: "opaque",
-    summary: "check <at id=all> **text**",
-    expires: Date.now() + 60000,
-  };
-  await transport.send(
-    route,
-    { ...delivery, id: "progress:live:om_reply", source: { kind: "bridge" }, approval },
-    "uuid",
-  );
-  await transport.updateProgress("om_card", "waiting", approval, "om_reply");
-  assert.equal(contents.length, 2);
-  assert.equal(contents[0], contents[1]);
-  const elements = JSON.parse(contents[0]!).body.elements;
-  assert.equal(elements[1].text.tag, "plain_text");
-  assert.deepEqual(
-    elements.slice(2, 4).map((b: { behaviors: { value: unknown }[] }) => b.behaviors[0]!.value),
-    ["allow", "deny"].map((decision) => ({
-      action: "im_bridge.permission",
-      token: "opaque",
-      request: "om_reply",
-      decision,
-    })),
-  );
-});
-
-test("ordinary private replies stay in the chat while task and group replies stay in threads", async (t) => {
-  const cfg = config("/unused"),
-    route = cfg.routes[0]!;
-  let pinned = false;
-  const transport = new Feishu(cfg, "unused", () => {}, {
-    ...emptyStore,
-    privateThread: () => pinned,
-  });
-  const flags: boolean[] = [];
-  t.mock.method(transport.client.im.v1.message, "get", async () => ({
-    code: 0,
-    data: {
-      items: [
-        { message_id: delivery.replyTo, root_id: delivery.conversation, chat_id: route.chatId },
-      ],
-    },
-  }));
-  t.mock.method(transport.client.im.v1.message, "reply", async ({ data }) => {
-    flags.push(data.reply_in_thread!);
-    return { code: 0, data: { message_id: "om_response", chat_id: route.chatId } };
-  });
-  route.chatType = "p2p";
-  await transport.send(route, delivery, "one");
-  pinned = true;
-  await transport.send(route, delivery, "two");
-  pinned = false;
-  route.chatType = "group";
-  await transport.send(route, delivery, "three");
-  assert.deepEqual(flags, [false, true, true]);
-});
-
 test("chat replies stay inline while explicit tasks use Feishu threads", async (t) => {
   const cfg = config("/unused"),
     route = cfg.routes[0]!;
   const transport = new Feishu(cfg, "unused", () => {}, {
     ...emptyStore,
-    conversationForMessage: (_r, id) => (id === "om_chat" ? "group-chat" : id),
+    conversationForMessage: (_r, id) => (id === "om_chat" ? "group-chat" : undefined),
     privateThread: (_r, root) => root === "om_task",
   });
-  const flags: boolean[] = [];
-  t.mock.method(transport.client.im.v1.message, "get", async (req) => ({
-    code: 0,
-    data: { items: [{ message_id: req.path.message_id, chat_id: route.chatId }] },
-  }));
+  let threaded: boolean | undefined;
+  t.mock.method(transport.client.im.v1.message, "get", async (req) => {
+    const message_id = req.path.message_id;
+    const root_id = message_id === "om_follow" ? "om_task" : undefined;
+    return { code: 0, data: { items: [{ message_id, root_id, chat_id: route.chatId }] } };
+  });
   t.mock.method(transport.client.im.v1.message, "reply", async (req) => {
-    flags.push(req.data.reply_in_thread);
+    threaded = req.data.reply_in_thread;
     return { code: 0, data: { message_id: "om_out", chat_id: route.chatId } };
   });
-  for (const chatType of ["group", "p2p"] as const)
-    for (const root of ["om_chat", "om_task"])
-      await transport.send(
-        { ...route, chatType },
-        {
-          ...delivery,
-          replyTo: root,
-          conversation: root === "om_chat" ? "group-chat" : root,
-          id: "result:" + root + ":0",
-        },
-        chatType + root,
-      );
-  assert.deepEqual(flags, [false, true, false, true]);
+  for (const [chatType, replyTo, conversation, expected] of [
+    ["group", "om_chat", "group-chat", false],
+    ["p2p", "om_dm", "om_dm", false],
+    ["group", "om_task", "om_task", true],
+    ["p2p", "om_task", "om_task", true],
+    ["group", "om_follow", "om_task", true],
+    ["p2p", "om_follow", "om_task", true],
+  ] as const) {
+    threaded = undefined;
+    await transport.send(
+      { ...route, chatType },
+      { ...delivery, replyTo, conversation, id: "result:" + replyTo + ":0" },
+      chatType + replyTo,
+    );
+    assert.equal(threaded, expected, chatType + " " + replyTo);
+  }
 });

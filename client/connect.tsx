@@ -164,7 +164,7 @@ export function ConnectionEditor({ connection, theme, host, info, english, confi
   );
   const session = useRef<string | null>(draft?.session ?? null);
   const [discard, setDiscard] = useState(false);
-  const [expired, setExpired] = useState(false);
+  const [showSetup, setShowSetup] = useState(false);
   const alive = useRef(true);
   const request = useRef(0);
   const [options, setOptions] = useState<Options>();
@@ -232,6 +232,11 @@ export function ConnectionEditor({ connection, theme, host, info, english, confi
       "Save failed. Check the host connection and file permissions, then refresh.",
     ),
   };
+  function clearSession() {
+    // Editing one bot must not discard another bot's verification on this host.
+    if (session.current && drafts.get(host.id)?.session === session.current) drafts.delete(host.id);
+    session.current = null;
+  }
   async function send(cmd: Parameters<typeof call>[0], beforeReview = false, poll = false) {
     const id = ++request.current;
     if (!poll) {
@@ -255,13 +260,12 @@ export function ConnectionEditor({ connection, theme, host, info, english, confi
           setOptions(undefined);
         }
         if (result.reason === "expired" || result.reason === "connection") {
-          drafts.delete(host.id);
+          clearSession();
           setReview(false);
           setDiscard(false);
           setOptions(undefined);
-          setExpired(false);
+          setShowSetup(false);
           setStage(undefined);
-          session.current = null;
         }
       } else if (result.state === "options") {
         setOptions(result);
@@ -274,11 +278,9 @@ export function ConnectionEditor({ connection, theme, host, info, english, confi
         if (beforeReview && !missing) setReview(true);
         setError(beforeReview && missing ? "target" : "");
       } else if (result.state === "saved" || result.state === "cancelled") {
-        drafts.delete(host.id);
-        session.current = null;
+        clearSession();
         done(result.state === "saved" ? result.connection : undefined);
       } else if ("session" in result) {
-        setExpired(result.state === "publish" && (expired || stage?.state === "code"));
         session.current = result.session;
         setStage(result);
         setError("");
@@ -408,56 +410,67 @@ export function ConnectionEditor({ connection, theme, host, info, english, confi
       {stage?.state === "connecting" && (
         <Text style={title}>{t("正在连接飞书…", "Connecting to Feishu…")}</Text>
       )}
-      {expired && stage?.state === "publish" && (
-        <Text style={{ color: c.statusWarning }}>
-          {t(
-            "验证码已失效。应用已发布，无需重新配置，直接生成新码即可。",
-            "Code expired. Generate a new code without publishing the app again.",
-          )}
-        </Text>
-      )}
-      {stage?.state === "publish" && (
+      {error !== "rpc" && (stage?.state === "code" || stage?.state === "code_expired") && (
         <>
-          <Text style={title}>{t("订阅事件并发布应用", "Subscribe and publish")}</Text>
-          <Text selectable style={muted}>
-            {t(
-              "申请下列权限，群内提及权限仅群聊需要。",
-              "Request these permissions. The last one is for groups only.",
-            )}
-            {"\n"}im:message.p2p_msg:readonly · im:message:send_as_bot · im:message:readonly ·
-            im:message:update · im:message.group_at_msg:readonly
-          </Text>
-          <Text selectable style={muted}>
-            {t(
-              "在飞书开放平台选择长连接，订阅 im.message.receive_v1。要使用卡片按钮，请在「回调配置」中也选择长连接并订阅 card.action.trigger。仅使用文字命令可跳过回调。发布并通过审批后再生成验证码。",
-              "Enable long connections and subscribe to im.message.receive_v1. For card buttons, also select long connections in Callback Configuration and subscribe to card.action.trigger. Text commands work without callbacks. Publish and wait for approval before generating a code.",
-            )}
-          </Text>
-          {button(
-            t("已发布，生成验证码", "Published · get code"),
-            () => void send({ action: "issue", session: stage.session }),
-            false,
-            true,
-          )}
-        </>
-      )}
-      {stage?.state === "code" && (
-        <>
-          <Text style={title}>
-            {t("私聊机器人发送以下验证码", "Send this code to your bot in a direct message")}
-          </Text>
-          <Text selectable style={{ color: c.accent, fontWeight: "600" }}>
-            {stage.code}
-          </Text>
+          <Text style={title}>{t("已建立长连接", "Connected to Feishu")}</Text>
           <Text style={muted}>
             {t(
-              "5 分钟内有效。请勿发到群里。无需等待机器人回复。",
-              "Valid for five minutes. Never post in a group. The bot will not reply.",
+              "新应用请先在飞书配置事件订阅并发布。已完成配置可直接验证。",
+              "For a new app, configure event subscriptions and publish it first. If already configured, verify it now.",
             )}
           </Text>
           {button(
-            t("重新生成", "Generate another code"),
+            showSetup
+              ? t("收起配置说明", "Hide instructions")
+              : t("查看飞书配置步骤", "Show Feishu setup steps"),
+            () => setShowSetup(!showSetup),
+          )}
+          {showSetup && (
+            <>
+              <Text selectable style={muted}>
+                {t(
+                  "申请以下权限，最后一项仅群聊需要。",
+                  "Request these permissions. The last one is for groups only.",
+                )}
+                {"\n"}im:message.p2p_msg:readonly · im:message:send_as_bot · im:message:readonly ·
+                im:message:update · im:message.group_at_msg:readonly
+              </Text>
+              <Text selectable style={muted}>
+                {t(
+                  "在飞书开放平台选择长连接，订阅 im.message.receive_v1。要使用卡片按钮，请在「回调配置」中也选择长连接并订阅 card.action.trigger。发布并通过审批后再发送验证码。",
+                  "Enable long connections and subscribe to im.message.receive_v1. For card buttons, also select long connections in Callback Configuration and subscribe to card.action.trigger. Publish and wait for approval before sending the code.",
+                )}
+              </Text>
+            </>
+          )}
+          {stage.state === "code" ? (
+            <>
+              <Text style={title}>
+                {t("私聊机器人发送以下验证码", "Send this code to your bot in a direct message")}
+              </Text>
+              <Text selectable style={{ color: c.accent, fontWeight: "600" }}>
+                {stage.code}
+              </Text>
+              <Text style={muted}>
+                {t(
+                  "验证码有效期 5 分钟。请勿发到群里。无需等待机器人回复。",
+                  "Valid for five minutes. Never post in a group. The bot will not reply.",
+                )}
+              </Text>
+            </>
+          ) : (
+            <Text style={{ color: c.statusWarning }}>
+              {t(
+                "验证码已过期。应用发布后可在这里重新生成。",
+                "Code expired. Generate another here when the app is published.",
+              )}
+            </Text>
+          )}
+          {button(
+            t("重新生成验证码", "Generate another code"),
             () => void send({ action: "issue", session: stage.session }),
+            false,
+            stage.state === "code_expired",
           )}
         </>
       )}
@@ -538,8 +551,8 @@ export function ConnectionEditor({ connection, theme, host, info, english, confi
                   <Text style={muted}>
                     {permission} ·{" "}
                     {t(
-                      "复用模型、推理级别和系统提示词。私聊按人隔离。新群默认共享群内对话，可按群切换到话题模式。工作区文件共享。",
-                      "Reuse the model, reasoning level and system prompt. DMs are private to each person. New groups share context within the group. You can switch each group to topic mode. Workspace files are shared.",
+                      "复用模型、推理级别和系统提示词。私聊按人隔离。同一群共享上下文，独立任务用 /task。工作区文件共享。",
+                      "Reuse the model, reasoning level and system prompt. DMs are private to each person. Each group shares context. Use /task for a separate topic. Workspace files are shared.",
                     )}
                   </Text>
                   {groups &&
@@ -711,12 +724,12 @@ export function ConnectionEditor({ connection, theme, host, info, english, confi
             <>
               <Text style={muted}>
                 {t(
-                  "可在当前客户端暂时离开，待审批的连接最多保留 30 分钟。",
-                  "Return on this client within 30 minutes while awaiting approval.",
+                  "可以离开此页，30 分钟内回到当前客户端继续。重启后需重新连接。",
+                  "Return on this client within 30 minutes. Restarting ends setup.",
                 )}
               </Text>
               <View style={{ flexDirection: "row", gap: 20, flexWrap: "wrap" }}>
-                {button(t("稍后继续", "Continue later"), () => done())}
+                {button(t("返回连接列表", "Back to connections"), () => done())}
                 {button(t("结束验证", "End verification"), () => setDiscard(true))}
               </View>
             </>

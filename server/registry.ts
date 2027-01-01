@@ -140,7 +140,6 @@ export class Registry {
         state: "stopped",
         fault: e.fault,
         ready: false,
-        compatibilityHttp: false,
         routes: [],
       };
       channels.push({
@@ -205,12 +204,7 @@ export class Registry {
         }
         await this.switch(e);
       },
-      (agent) =>
-        !this.others(e).some(
-          (o) =>
-            o.runtime?.owns(agent) ||
-            o.runtime?.config.routes.some((r) => r.senders.some((s) => s.agentId === agent)),
-        ),
+      (agent) => !this.others(e).some((o) => o.runtime?.owns(agent)),
     );
     return result.state === "saved" ? { ...result, connection: e.id } : result;
   }

@@ -11,10 +11,9 @@ export function identity(agentId = "agent-a"): AgentIdentity {
     workspaceName: `Workspace ${agentId}`,
   };
 }
-export function config(stateDir: string, port = 18767): Config {
+export function config(stateDir: string): Config {
   return configSchema.parse({
     stateDir,
-    port,
     feishu: {
       appId: "cli_0123456789abcdef",
       appSecretEnv: "FEISHU_APP_SECRET",
@@ -29,7 +28,6 @@ export function config(stateDir: string, port = 18767): Config {
         userIds: ["ou_person"],
         botIds: ["ou_partner"],
         mentionUserIds: ["ou_owner"],
-        senders: [{ agentId: "agent-a", tokenEnv: "FEISHU_TEAM_TOKEN" }],
         agent: { kind: "existing", agentId: "agent-a" },
       },
     ],
@@ -73,7 +71,7 @@ export async function pluginAction(
   const route = ctx.config.routes.find((r) => r.id === group && r.reviewers);
   assert.ok(route);
   let response: Response | undefined;
-  await executeAction(ctx, { route, agentId, plugin: true }, action, (status, body) => {
+  await executeAction(ctx, { route, agentId }, action, (status, body) => {
     response = Response.json(body, { status });
   });
   assert.ok(response);

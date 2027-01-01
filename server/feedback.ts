@@ -54,24 +54,42 @@ function renderProgress(
   return heading + "\n• " + activity.replaceAll("\n", "\n• ") + (active ? "…" : "");
 }
 
-function status(store: Store, item: Item, connected: boolean, english = false): Status {
+function status(
+  store: Store,
+  item: Item,
+  connected: boolean,
+  english = false,
+  shared = false,
+): Status {
+  const check = shared
+    ? english
+      ? "Ask the bot owner to check"
+      : "请联系机器人维护者核对"
+    : english
+      ? "Check Paseo"
+      : "请在 Paseo 核对";
   if (["queued", "dispatching", "running", "permission"].includes(item.state) && !connected)
     return {
       label: disconnectedLabel(english),
     };
+  if (item.state === "queued" || item.state === "running") {
+    const job = store.getJob(item.id);
+    if (job && stopCommand(job))
+      return {
+        label: english ? "Stop requested. Waiting for confirmation" : "已请求停止，等待确认",
+      };
+  }
   if (item.state === "running") {
     if (item.issue === "queued") return { label: english ? "Queued" : "等待处理" };
     if (item.issue === "unavailable" && Date.now() - (item.issueAt ?? 0) >= 30000)
       return {
-        label: english
-          ? "Task status unavailable. Check Paseo"
-          : "暂时无法获取任务状态，请在 Paseo 核对",
+        label: english ? "Task status unavailable. " + check : "暂时无法获取任务状态，" + check,
       };
     if (Date.now() - item.activeAt >= 20 * 60_000)
       return {
         label: english
-          ? "No updates for 20 minutes. Check Paseo. The task has not been stopped"
-          : "20 分钟未观察到新进展，请在 Paseo 检查。任务未被自动终止",
+          ? "No updates for 20 minutes. The task has not stopped. " + check
+          : "20 分钟未观察到新进展，任务未被自动终止。" + check,
       };
   }
   const reason = interruption(item.error);
@@ -95,9 +113,7 @@ function status(store: Store, item: Item, connected: boolean, english = false): 
           ? english
             ? ". Retries stopped. Task not submitted"
             : "，重试已停止，任务未提交"
-          : english
-            ? ". Check Paseo"
-            : "，请在 Paseo 中检查"),
+          : (english ? ". " : "，") + check),
       terminal: "ERROR",
     };
   switch (item.state) {
@@ -109,7 +125,13 @@ function status(store: Store, item: Item, connected: boolean, english = false): 
     case "running":
       return { label: english ? "Thinking" : "正在思考", active: true };
     case "permission":
-      return { label: permissionLabel(english) };
+      return {
+        label: shared
+          ? english
+            ? "Waiting for the bot owner’s approval"
+            : "等待机器人维护者审批"
+          : permissionLabel(english),
+      };
     case "waiting_project":
       return {
         label: english ? "Waiting for project selection" : "等待选择项目",
@@ -120,14 +142,14 @@ function status(store: Store, item: Item, connected: boolean, english = false): 
       return { label: english ? "Follow-up received" : "已收到后续指令", terminal: "clear" };
     case "failed":
       return {
-        label: english ? "Task failed. Check Paseo" : "处理失败，请在 Paseo 中核对",
+        label: (english ? "Task failed. " : "处理失败，") + check,
         terminal: "ERROR",
       };
     case "unknown":
     case "abandoned":
       return {
         label: english
-          ? "Task status uncertain. Check Paseo before resubmitting"
+          ? "Task status uncertain. " + check + " before resubmitting"
           : "执行状态待核对，请勿重复提交",
         terminal: "ERROR",
       };
@@ -156,8 +178,7 @@ function status(store: Store, item: Item, connected: boolean, english = false): 
   }
 }
 
-// One live card per input. Never hand a shared card from an older release to
-// the result worker or clean it up as if it were a temporary receipt.
+// One live card per input. A card that owns the answer is never a temporary receipt.
 export class TaskFeedback {
   private readonly rendered = new Map<string, string>();
   private readonly details = new Map<
@@ -171,7 +192,6 @@ export class TaskFeedback {
     private log: Log,
     private connected: () => boolean = () => true,
     private readProgress?: ReadProgress,
-    private approvals?: import("./approval-card.js").ApprovalCards,
   ) {}
 
   async tick(): Promise<void> {
@@ -197,13 +217,13 @@ export class TaskFeedback {
       this.store.finishFeedback(id);
       return;
     }
-    // A picker can replace an existing progress card. Leave it untouched
-    // until the owner chooses, sends another message or the choice expires.
-    if (item.state === "completed" && item.latest) {
-      const job = this.store.getJob(id);
-      if (job && this.store.cardOptions(job) && this.store.resultState(id) !== "uncertain") return;
-    }
-    const state = status(this.store, item, this.connected(), this.config.englishStatus);
+    const state = status(
+      this.store,
+      item,
+      this.connected(),
+      this.config.englishStatus,
+      !!target.automaticWorkspaceId,
+    );
     const { label, terminal } = state;
     const direct = target.chatType === "p2p";
     const elapsed = Math.max(0, Date.now() - item.created);
@@ -215,10 +235,7 @@ export class TaskFeedback {
       ["queued", "dispatching", "running"].includes(item.state);
     let pending = ["queued", "sending"].includes(item.cardState ?? "");
     // An answer can own this card even when a later part fails or a follow-up arrives.
-    const first =
-      card &&
-      (this.store.delivery("result:" + id + ":0") ??
-        (item.state === "completed" ? this.store.delivery("result:" + id + ":pick") : undefined));
+    const first = card && this.store.delivery("result:" + id + ":0");
     const mayHaveEdited =
       first && ((direct && !first.resultFormat) || first.resultFormat === "interactive");
     const answering =
@@ -289,36 +306,26 @@ export class TaskFeedback {
           : undefined,
         this.config.englishStatus,
       );
-      const approval =
-        item.state === "permission" && this.connected() ? this.approvals?.card(id) : undefined;
-      const frame = approval?.token ?? content;
       if (opening && this.store.currentFeedback(id, item.state)) {
         const job = this.store.getJob(id)!;
-        if (!stopCommand(job)) {
-          this.store.notify(job, "progress:live", content);
-          this.rendered.set(id, content);
-        }
-      } else if (card && frame !== this.rendered.get(id)) {
+        this.store.notify(job, "progress:live", content);
+        this.rendered.set(id, content);
+      } else if (card && content !== this.rendered.get(id)) {
         const attempts = item.patchState === label ? item.attempts : 0;
         if (attempts && item.due > Date.now()) pending = true;
         else if (terminal || this.store.currentFeedback(id, item.state)) {
           try {
-            if (approval) await this.port.updateProgress(card, content, approval, id);
-            else {
-              const summary =
-                direct &&
-                terminal === "DONE" &&
-                first &&
-                item.workspaceId &&
-                showProgressDetails(this.config, target) &&
-                this.store.resultState(id) === "sent"
-                  ? this.store.progressSummary(id, item.workspaceId, first.createdAt)
-                  : undefined;
-              if (summary)
-                await this.port.updateProgress(card, content, undefined, undefined, summary);
-              else await this.port.updateProgress(card, content);
-            }
-            this.rendered.set(id, frame);
+            const summary =
+              direct &&
+              terminal === "DONE" &&
+              first &&
+              item.workspaceId &&
+              showProgressDetails(this.config, target) &&
+              this.store.resultState(id) === "sent"
+                ? this.store.progressSummary(id, item.workspaceId, first.createdAt)
+                : undefined;
+            await this.port.updateProgress(card, content, summary);
+            this.rendered.set(id, content);
             if (item.attempts) this.store.patchRetry(id, label, 0);
           } catch (error) {
             if (error instanceof Error && error.message === "progress_card_closed") {

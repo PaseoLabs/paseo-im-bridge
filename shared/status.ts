@@ -10,16 +10,10 @@ export const preferences = defineSettings({
     hidePrivateProgressDetails: z.boolean().default(false),
     hideProgressDetails: z.boolean().default(true),
   }),
-  migrate(values, version) {
-    if (version !== 1) throw new Error("Unsupported feedback preferences");
-    const { hideProgressDetails } = z
-      .object({ hideProgressDetails: z.boolean().default(true) })
-      .parse(values);
-    return { hideProgressDetails, hidePrivateProgressDetails: hideProgressDetails };
-  },
 });
 
 const issue = z.object({
+  request: z.string().optional(),
   state: z.string(),
   direction: z.string(),
   code: z.string(),
@@ -49,7 +43,6 @@ const channel = z.object({
   state: z.string(),
   fault: z.string(),
   ready: z.boolean(),
-  compatibilityHttp: z.boolean(),
   groupDefaults: z
     .object({
       workspace: z.string(),
@@ -60,7 +53,6 @@ const channel = z.object({
           id: z.string(),
           chatId: z.string(),
           name: z.string().optional(),
-          mode: z.enum(["chat", "thread"]).optional(),
           state: z.enum(["active", "blocked", "pending"]),
         }),
       ),
@@ -86,7 +78,7 @@ export const groupRpc = defineRpc({
     .object({
       connection,
       id: z.string(),
-      action: z.enum(["approve", "block", "restore", "chat", "thread"]),
+      action: z.enum(["approve", "block", "restore"]),
     })
     .strict(),
   output: z.object({ changed: z.boolean() }),
@@ -162,6 +154,7 @@ export const activityRpc = defineRpc({
       .array(
         z.object({
           direction: z.enum(["inbox", "outbox"]),
+          request: z.string().optional(),
           state: z.string(),
           at: z.number(),
           agent: z.string().nullable(),

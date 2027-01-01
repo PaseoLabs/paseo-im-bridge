@@ -114,9 +114,10 @@ export function RecentActivity({ connection, route, english, theme, navigation, 
         const agentId = item.agent;
         return (
           <View key={i} style={{ ...line, paddingVertical: 4 }}>
-            <View style={{ gap: 3 }}>
-              <Text style={{ ...text, color: warning ? c.statusWarning : c.foreground }}>
+            <View style={{ gap: 3, flexShrink: 1 }}>
+              <Text selectable style={{ ...text, color: warning ? c.statusWarning : c.foreground }}>
                 {item.direction === "inbox" ? t("接收", "Incoming") : t("发出", "Outgoing")} ·{" "}
+                {item.request && item.request + " · "}
                 {states[item.state]?.[english ? 1 : 0] ?? t("其他", "Other")}
               </Text>
               <Text style={text}>{time}</Text>

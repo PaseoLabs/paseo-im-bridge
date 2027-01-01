@@ -15,7 +15,6 @@ function fixture(t: TestContext) {
   const project = { projectId: "project", repository: "owner/repo", name: "repo" };
   const cfg = configSchema.parse({
     ...base,
-    paseo: { ...base.paseo, pluginTokenFile: "unused" },
     routes: [
       {
         id: "team",
@@ -80,6 +79,48 @@ function fixture(t: TestContext) {
     },
   };
 }
+
+test("a delayed text stop acknowledges the request without claiming completion", async (t) => {
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const { store, feedback } = fixture(t);
+  store.accept(
+    {
+      routeId: "team",
+      messageId: "om_stop",
+      conversation: "om_a",
+      text: "／stop",
+      senderId: "ou_person",
+      senderType: "user",
+    },
+    true,
+  );
+  const live = feedback();
+  await live.tick();
+  assert.equal(store.delivery("progress:live:om_stop"), undefined);
+  now += 10_000;
+  await live.tick();
+  const card = store.delivery("progress:live:om_stop");
+  assert.match(card!.text, /已请求停止.*等待确认/);
+  assert.doesNotMatch(card!.text, /已停止|正在思考/);
+  assert.equal(store.getJob("om_a")?.state, "running");
+  store.sent(card!.id, "om_stop_card");
+  store.idleStop(store.getJob("om_stop")!, "agent-a");
+  await live.tick();
+  assert.ok(store.delivery("not_running:om_stop"));
+});
+
+test("shared progress cards direct participants to the bot owner", async (t) => {
+  const f = fixture(t);
+  f.cfg.routes[0]!.automaticWorkspaceId = "work";
+  const live = f.feedback();
+  f.store.setJob("om_a", "permission", "agent-a", "anchor");
+  await live.tick();
+  assert.match(f.events.join(" "), /等待机器人维护者审批/);
+  f.store.setJob("om_a", "failed", "agent-a", "anchor");
+  await live.tick();
+  assert.match(f.events.join(" "), /处理失败，请联系机器人维护者核对/);
+});
 
 test("English status cards follow task state without leaking prompts", async (t) => {
   const f = fixture(t);

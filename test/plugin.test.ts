@@ -9,17 +9,16 @@ import { statSync, readFileSync, mkdtempSync, rmSync, writeFileSync, chmodSync }
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { shortId } from "../server/workspaces.js";
 import { Worker } from "../server/worker.js";
 import { commandKey, newTaskInput, groupNotice } from "../server/chat-commands.js";
 import { AutoGroups } from "../server/auto-groups.js";
-import { addGroups } from "../server/setup.js";
 import { FeishuRuntime } from "../server/runtime.js";
 import { registerFeishuTools } from "../server/feishu-tools.js";
 import { pluginOptions } from "../server/plugin-config.js";
 import { stateIdentity } from "../server/service.js";
 import { Paseo } from "../server/paseo.js";
 import { Feishu } from "../server/feishu.js";
-import { verifyOwner } from "../server/pairing.js";
 import { feishuSource, humanDirectMessage, savePairing } from "../server/feishu-setup.js";
 import { loadConfig, configSchema, stableAgentId } from "../server/config.js";
 import { Store, acquireLease } from "../server/store.js";
@@ -58,16 +57,9 @@ test("the published starter accepts only the named owner and enables no extra ro
   assert.equal(route.chatType, "p2p");
   assert.equal(route.userIds.length, 1);
   assert.equal(route.agent?.kind, "existing");
-  assert.deepEqual(route.senders, []);
   assert.deepEqual(route.botIds, []);
   assert.equal(route.allowGroupUserReplies, false);
-  for (const field of [
-    "workspaceRouting",
-    "reviewers",
-    "assistant",
-    "tasks",
-    "proactiveWorkspaceIds",
-  ] as const)
+  for (const field of ["workspaceRouting", "reviewers", "tasks", "proactiveWorkspaceIds"] as const)
     assert.equal(route[field], undefined);
   const input = event();
   input.app_id = cfg.feishu.appId;
@@ -82,15 +74,13 @@ test("the published starter accepts only the named owner and enables no extra ro
   assert.equal(normalizeEvent(input, cfg, "ou_self"), undefined);
 });
 
-test("new hosts show private progress only and saved privacy choices carry over", async () => {
+test("private and group progress settings are independent", async () => {
   const defaults = preferences.schema.parse({});
   assert.deepEqual(defaults, { hidePrivateProgressDetails: false, hideProgressDetails: true });
-  for (const hidden of [true, false]) {
-    assert.deepEqual(await preferences.migrate!({ hideProgressDetails: hidden }, 1), {
-      hideProgressDetails: hidden,
-      hidePrivateProgressDetails: hidden,
-    });
-  }
+  assert.deepEqual(
+    preferences.schema.parse({ hidePrivateProgressDetails: true, hideProgressDetails: false }),
+    { hidePrivateProgressDetails: true, hideProgressDetails: false },
+  );
 });
 
 test("a private conversation cannot share its agent with a different chat", () => {
@@ -106,7 +96,6 @@ test("a private conversation cannot share its agent with a different chat", () =
   for (const routes of [
     [dm, team],
     [team, dm],
-    [dm, { ...team, agent: { kind: "existing", agentId: "other" } }],
   ]) {
     assert.equal(configSchema.safeParse({ ...base, routes }).success, false);
   }
@@ -117,7 +106,6 @@ test("a private conversation cannot share its agent with a different chat", () =
         dm,
         {
           ...team,
-          senders: [],
           agent: { kind: "per-thread", provider: "codex", modeId: "read-only", cwd: "/unused" },
         },
       ],
@@ -158,22 +146,17 @@ test("one channel reports the configured SDK domain without changing the route i
   }
 });
 
-test("only explicit CLI compatibility loads sender credentials, never the legacy plugin credential", (t) => {
+test("only the bot secret is loaded and external transport settings are rejected", (t) => {
   const { dir, cfg, path, env } = fixture(t);
-  cfg.paseo.pluginTokenFile = join(dir, "does-not-exist");
-  const local = pluginOptions(path, cfg);
-  assert.equal(local.compatibilityHttp, false);
-  assert.equal(local.secrets.tokens.size, 0);
-  const token = "fixture-".repeat(6);
-  writeFileSync(join(dir, "team.token"), token, { mode: 0o600 });
-  writeFileSync(
-    join(dir, "compatibility.json"),
-    JSON.stringify({ tokenFiles: { FEISHU_TEAM_TOKEN: "team.token" } }),
-  );
-  const compat = pluginOptions(path, cfg);
-  assert.equal(compat.compatibilityHttp, true);
-  assert.ok(!("pluginToken" in compat.secrets));
-  assert.equal(compat.secrets.tokens.get("FEISHU_TEAM_TOKEN"), token);
+  writeFileSync(join(dir, "compatibility.json"), "invalid");
+  assert.deepEqual(Object.keys(pluginOptions(path, cfg).secrets), ["appSecret"]);
+  for (const update of [
+    { port: 18767 },
+    { paseo: { ...cfg.paseo, pluginTokenFile: "unused" } },
+    { routes: [{ ...cfg.routes[0], viewerTokenFile: "unused" }] },
+    { routes: [{ ...cfg.routes[0], senders: [{ agentId: "agent-a", tokenEnv: "TOKEN" }] }] },
+  ])
+    assert.equal(configSchema.safeParse({ ...cfg, ...update }).success, false);
   chmodSync(env, 0o644);
   assert.throws(() => pluginOptions(path, cfg), /private_env_required/);
 });
@@ -310,7 +293,7 @@ test("plugin tools bind the real caller and retain receipts and topics across a 
   restored.close();
 });
 
-test("a private assistant cannot send to a group and explicit assistant requests bypass active tasks", async (t) => {
+test("private identities stay isolated and old commands cannot start or redirect tasks", async (t) => {
   const { cfg, path, dir } = fixture(t);
   const configured = configSchema.parse({
     ...cfg,
@@ -321,12 +304,19 @@ test("a private assistant cannot send to a group and explicit assistant requests
         chatType: "p2p",
         chatId: "oc_private",
         userIds: ["ou_person"],
-        assistant: "existing",
         agent: { kind: "existing", agentId: "assistant" },
         workspaceRouting: { provider: "codex", modeId: "review", projectIds: ["p"] },
       },
     ],
   });
+  const ledger = new Store(dir, stateIdentity(configured));
+  ledger.close();
+  const { DatabaseSync } = await import("node:sqlite");
+  const dbSeed = new DatabaseSync(join(dir, "bridge.sqlite"));
+  dbSeed
+    .prepare("INSERT INTO private_assistants VALUES(?,?,?,?)")
+    .run("retired", "retired-route", "ou_person", "secret-workspace");
+  dbSeed.close();
   let receive: ((input: unknown) => void) | undefined;
   t.mock.method(Paseo.prototype, "connect", async () => {});
   t.mock.method(Feishu.prototype, "start", async (accept: (input: unknown) => void) => {
@@ -344,6 +334,15 @@ test("a private assistant cannot send to a group and explicit assistant requests
   try {
     for (let i = 0; i < 100 && runtime.state === "starting"; i++) await delay(5);
     assert.equal(runtime.state, "running", runtime.fault);
+    assert.equal(runtime.owns("retired"), true);
+    const denied = await runtime.invoke(
+      "retired",
+      "team",
+      { kind: "send", input: { text: "secret", idempotencyKey: "retired_block" } },
+      new AbortController().signal,
+    );
+    assert.equal(denied.isError, true);
+    assert.match(denied.text, /private Feishu workspace/);
     const result = await runtime.invoke(
       "assistant",
       "team",
@@ -358,7 +357,9 @@ test("a private assistant cannot send to a group and explicit assistant requests
       ["om_two", "再测一次"],
       ["om_three", "/memory"],
       ["om_four", "后台 Redis：检查一下"],
-      ["om_five", "我的任务"],
+      ["om_five", "/bg Redis: run"],
+      ["om_task", "/task independent"],
+      ["om_follow", "quoted follow-up"],
     ]) {
       const data = event();
       receive({
@@ -367,6 +368,7 @@ test("a private assistant cannot send to a group and explicit assistant requests
           ...data.message,
           chat_id: "oc_private",
           chat_type: "p2p",
+          ...(id === "om_follow" ? { root_id: "om_task", parent_id: "om_task" } : {}),
           message_id: id,
           content: JSON.stringify({ text }),
           mentions: [],
@@ -378,13 +380,17 @@ test("a private assistant cannot send to a group and explicit assistant requests
   }
   const db = new Store(dir, stateIdentity(configured));
   try {
-    assert.equal(db.getJob("om_one")?.conversation, "om_one");
-    assert.equal(db.getJob("om_two")?.conversation, "active");
-    assert.equal(db.getJob("om_three")?.conversation, "om_three");
-    for (const id of ["om_three", "om_four", "om_five"]) {
-      assert.equal(db.getJob(id)?.conversation, id);
-      assert.ok(db.getJob(id)?.detached);
+    for (const id of ["om_one", "om_two", "om_four"]) {
+      assert.equal(db.getJob(id)?.conversation, "active");
+      assert.ok(!db.getJob(id)?.detached);
     }
+    for (const id of ["om_three", "om_five"]) {
+      assert.equal(db.getJob(id)?.state, "routed");
+      assert.equal(db.getJob(id)?.agentId, null);
+    }
+    assert.ok(db.getJob("om_task")?.newTask);
+    assert.equal(db.getJob("om_follow")?.conversation, "om_task");
+    assert.ok(db.reservedPrivateWorkspaces().has("secret-workspace"));
   } finally {
     db.close();
   }
@@ -440,10 +446,8 @@ test("first-run pairing writes a private owner-only setup once, independent of s
   savePairing(file, setup);
   const cfg = loadConfig(file);
   const options = pluginOptions(file, cfg);
-  assert.equal(options.compatibilityHttp, false);
   assert.equal(options.secrets.appSecret, setup.secret);
   assert.equal(options.englishStatus, false);
-  assert.equal(options.secrets.tokens.size, 0);
   assert.equal(cfg.routes.length, 1);
   assert.deepEqual(cfg.routes[0]?.userIds, ["ou_p"]);
   assert.deepEqual(cfg.routes[0]?.agent, { kind: "existing", agentId: "dedicated" });
@@ -461,6 +465,7 @@ test("first-run pairing writes a private owner-only setup once, independent of s
 test("pairing consumes a real SDK v2 envelope and closes its temporary connection", async (t) => {
   const sdk = await import("@larksuiteoapi/node-sdk");
   const { app_id, tenant_key, sender, message } = event();
+  let deliver!: (chatType: string) => Promise<unknown>;
   let code = "";
   const closed = t.mock.method(sdk.WSClient.prototype, "close", () => {});
   t.mock.method(
@@ -469,7 +474,7 @@ test("pairing consumes a real SDK v2 envelope and closes its temporary connectio
     async function (this: { onReady: () => void }, { eventDispatcher }) {
       this.onReady();
       const header = { app_id, tenant_key, event_type: "im.message.receive_v1" };
-      const deliver = (chat_type: string) =>
+      deliver = (chat_type: string) =>
         eventDispatcher.invoke(
           {
             schema: "2.0",
@@ -487,15 +492,15 @@ test("pairing consumes a real SDK v2 envelope and closes its temporary connectio
           },
           { needCheck: false },
         );
-      await deliver("group");
-      await deliver("p2p");
     },
   );
-  const owner = await verifyOwner(
-    feishuSource(app_id, "unused"),
-    (value) => (code = value),
-    AbortSignal.timeout(3000),
-  );
+  const verification = new Verification(feishuSource(app_id, "unused"));
+  verification.start();
+  code = verification.issue();
+  await deliver("group");
+  assert.equal(verification.owner, undefined);
+  await deliver("p2p");
+  const owner = verification.owner;
   assert.match(code, /^paseo-[0-9a-f]{20}$/);
   assert.deepEqual(owner, {
     channel: "feishu",
@@ -515,42 +520,29 @@ test("one-time verification isolates channels and bot accounts even with identic
     chatId: "same",
     userId: "same",
   };
-  let code = "",
-    closed = 0;
-  const result = await verifyOwner(
-    {
-      ...expected,
-      listen(ready, receive) {
-        ready();
-        receive({ ...expected, channel: "other" }, code);
-        receive({ ...expected, accountId: "other" }, code);
-        receive({ ...expected, userId: "wrong" }, "old-" + code);
-        receive(expected, code);
-        receive({ ...expected, userId: "late" }, code);
-        return () => closed++;
-      },
+  let closed = 0;
+  let deliver!: (chat: DirectChat, text: string) => void;
+  const verification = new Verification({
+    ...expected,
+    listen(ready, receive) {
+      deliver = receive;
+      ready();
+      return () => closed++;
     },
-    (value) => (code = value),
-    AbortSignal.timeout(1000),
-  );
-  assert.deepEqual(result, expected);
+  });
+  verification.start();
+  const stale = verification.issue();
+  const code = verification.issue();
+  deliver({ ...expected, channel: "other" }, code);
+  deliver({ ...expected, accountId: "other" }, code);
+  deliver({ ...expected, userId: "wrong" }, stale);
+  assert.equal(verification.owner, undefined);
+  deliver(expected, code);
+  deliver({ ...expected, userId: "late" }, code);
+  assert.deepEqual(verification.owner, expected);
   assert.equal(closed, 1);
-  const abort = new AbortController();
-  await assert.rejects(
-    verifyOwner(
-      {
-        ...expected,
-        listen() {
-          abort.abort();
-          return () => closed++;
-        },
-      },
-      () => {},
-      abort.signal,
-    ),
-    /pairing_cancelled/,
-  );
-  assert.equal(closed, 2);
+  assert.equal(verification.current(), undefined);
+  assert.throws(() => verification.issue(), /connection_not_ready/);
 });
 
 const groupDefaults = {
@@ -631,7 +623,10 @@ test("confirmation stores no prompt, blocking survives restart, stale actions ca
   input.message.message_id = "om_new";
   const active = receive(input)!;
   assert.ok(active);
-  assert.equal(groups.change(pending.id, "block"), true);
+  // A stale Reject from a second client must never disable the newly approved group.
+  assert.equal(groups.change(pending.id, "block"), false);
+  assert.equal(open().groups.change(pending.id, "block"), false);
+  assert.equal(groups.change(active.route.id, "block"), true);
   assert.equal(groups.change(pending.id, "approve"), false);
   assert.equal(receive(input), undefined);
   assert.equal(open().receive(input), undefined);
@@ -643,6 +638,8 @@ test("confirmation stores no prompt, blocking survives restart, stale actions ca
   const restoredMessage = restored.receive(input)!;
   assert.ok(restoredMessage);
   assert.notEqual(restoredMessage.route.id, active.route.id);
+  assert.equal(restored.groups.change(blocked.id, "block"), false);
+  assert.equal(open().groups.list()[0]!.id, restoredMessage.route.id);
   const changed = open({ ...base, groupDefaults: { ...groupDefaults, workspaceId: "wks_other" } });
   assert.equal(changed.groups.list()[0]?.state, "pending");
   assert.equal(changed.receive(input), undefined);
@@ -671,7 +668,7 @@ test("membership is explicit and a manually configured group always wins", (t) =
   assert.equal(all.receive(input), undefined);
 });
 
-test("setup supports group-only bots and adds defaults once without changing existing routes", (t) => {
+test("the connection wizard supports group-only bots without creating a private route", (t) => {
   const dir = mkdtempSync(join(tmpdir(), "setup-group-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const setup = {
@@ -692,18 +689,6 @@ test("setup supports group-only bots and adds defaults once without changing exi
   savePairing(groupOnly, { ...setup, groups: selected });
   assert.equal(loadConfig(groupOnly).routes.length, 0);
   assert.equal(loadConfig(groupOnly).groupDefaults?.ownerId, "ou_person");
-  const file = join(dir, "old", "config.json");
-  savePairing(file, { ...setup, agentId: "private-agent" });
-  const original = readFileSync(file, "utf8");
-  addGroups(file, original, selected);
-  assert.equal(readFileSync(file + ".before-groups", "utf8"), original);
-  assert.deepEqual(JSON.parse(readFileSync(file, "utf8")).routes, JSON.parse(original).routes);
-  assert.equal(loadConfig(file).groupDefaults?.access, "owner");
-  assert.throws(() => addGroups(file, original, selected), /configuration_changed/);
-  assert.throws(
-    () => addGroups(file, readFileSync(file, "utf8"), selected),
-    /single_private_owner_required/,
-  );
 });
 
 test(
@@ -729,7 +714,14 @@ test(
     }));
     t.mock.method(Paseo.prototype, "turnAccess", async () => "idle");
     t.mock.method(Paseo.prototype, "anchor", async (agentId, messageId) =>
-      JSON.stringify({ agentId, messageId, epoch: "test", seq: 0, since: Date.now() }),
+      JSON.stringify({
+        agentId,
+        messageId,
+        epoch: "test",
+        idleBoundary: true,
+        seq: 0,
+        since: Date.now(),
+      }),
     );
     t.mock.method(Paseo.prototype, "send", async (agentId, messageId) => {
       received.push(agentId + "-" + messageId);
@@ -891,14 +883,14 @@ test("settings keep a private, single-use verification and recheck targets befor
   const f = onboarding(t);
   const session = await f.start();
   const check = () => f.run({ action: "check", session });
-  assert.equal((await check()).state, "publish");
+  const first = await check();
+  assert.equal(first.state, "code");
+  assert.deepEqual(await check(), first);
   assert.equal((await f.run({ action: "issue", session: "wrong" })).state, "error");
   const target = { agent: "a", workspace: "w", workspaceLabel: "W", confirm: true };
   const save = { action: "save", session, revision: null, target, language: "en" } as const;
   assert.equal((await f.run(save)).state, "error");
-  const first = await f.run({ action: "issue", session });
   const next = await f.run({ action: "issue", session });
-  assert.equal(first.state, "code");
   assert.equal(next.state, "code");
   f.receive(first.code);
   f.receive(next.code, { ...ownerChat, accountId: "other" });
@@ -944,6 +936,31 @@ test("settings keep a private, single-use verification and recheck targets befor
   assert.throws(() => revise(f.file, info.revision!, "b", undefined), /conflict/);
 });
 
+test("retrying a lost setup response preserves one listener and isolates the original window", async (t) => {
+  const f = onboarding(t);
+  const lost = await f.start();
+  const blocked = { state: "error", reason: "in_use" };
+  const start = { action: "start", appId: testBot, secret: "example_secret" } as const;
+  assert.deepEqual(await f.run({ ...start, secret: "wrong" }), blocked);
+  assert.deepEqual(await f.run({ ...start, appId: "cli_abcdef0123456789" }), blocked);
+  const session = await f.start();
+  assert.notEqual(session, lost);
+  await f.run({ action: "cancel", session: lost });
+  assert.deepEqual(await f.run({ action: "check", session: lost }), {
+    state: "error",
+    reason: "expired",
+  });
+  const code = await f.run({ action: "check", session });
+  assert.equal(code.state, "code");
+  assert.deepEqual(await f.run(start), blocked);
+  assert.equal(f.closes(), 0);
+  f.receive(code.code);
+  assert.deepEqual(await f.run(start), blocked);
+  assert.equal((await f.run({ action: "check", session })).state, "verified");
+  assert.equal(f.closes(), 1);
+  assert.equal(f.applied(), 0);
+});
+
 test("cancellation removes the listener without writing and blocks stale confirmation", async (t) => {
   const f = onboarding(t);
   const session = await f.start();
@@ -960,7 +977,7 @@ test("cancellation removes the listener without writing and blocks stale confirm
   assert.equal(f.closes(), 2);
 });
 
-test("advanced and legacy configurations cannot be simplified by the settings page", async (t) => {
+test("advanced configurations cannot be simplified by the settings page", async (t) => {
   const f = onboarding(t);
   savePairing(f.file, {
     owner: ownerChat,
@@ -980,27 +997,25 @@ test("advanced and legacy configurations cannot be simplified by the settings pa
   assert.equal(readFileSync(f.file, "utf8"), raw);
 });
 
-test("app approval time does not consume the five-minute code window", (t) => {
+test("approval can outlast the initial code without silently rotating it or losing setup", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
-  let deliver: (chat: DirectChat, text: string) => void = () => {};
-  const v = new Verification({
-    channel: "feishu",
-    accountId: testBot,
-    listen(ready, receive) {
-      deliver = receive;
-      ready();
-      return () => {};
-    },
-  });
-  v.start();
-  t.mock.timers.tick(600_000);
-  assert.equal(v.current(), undefined);
-  const expired = v.issue();
-  t.mock.timers.tick(300_001);
-  deliver(ownerChat, expired);
-  assert.equal(v.owner, undefined);
-  deliver(ownerChat, v.issue());
-  assert.deepEqual(v.owner, ownerChat);
+  const f = onboarding(t);
+  const session = await f.start();
+  const check = () => f.run({ action: "check", session });
+  const first = await check();
+  assert.equal(first.state, "code");
+  t.mock.timers.tick(299_999);
+  assert.deepEqual(await check(), first);
+  t.mock.timers.tick(1);
+  assert.equal((await check()).state, "code_expired");
+  f.receive(first.code);
+  t.mock.timers.tick(300_000);
+  assert.equal((await check()).state, "code_expired");
+  const next = await f.run({ action: "issue", session });
+  assert.equal(next.state, "code");
+  assert.notEqual(next.code, first.code);
+  f.receive(next.code);
+  assert.equal((await check()).state, "verified");
 });
 
 test("private session chooser reads later pages and excludes bridge-owned or archived sessions", async () => {
@@ -1066,7 +1081,13 @@ test("recent activity is scoped to active routes and omits message content, send
   const result = runtime.activity(route);
   assert.equal(result?.length, 10);
   assert.deepEqual(result?.[0], { direction: "outbox", at: 100, state: "queued", agent: null });
-  assert.deepEqual(result?.[1], { direction: "inbox", at: 99, state: "queued", agent: "a" });
+  assert.deepEqual(result?.[1], {
+    direction: "inbox",
+    at: 99,
+    state: "queued",
+    agent: "a",
+    request: shortId("om_internal"),
+  });
   assert.doesNotMatch(JSON.stringify(result), /secret|sensitive|person|om_internal/);
   cfg.routes = [];
   assert.equal(runtime.activity(route), null);
@@ -1167,7 +1188,14 @@ test(
     }));
     t.mock.method(Paseo.prototype, "turnAccess", async () => "idle");
     t.mock.method(Paseo.prototype, "anchor", async (agentId, messageId) =>
-      JSON.stringify({ agentId, messageId, epoch: "test", seq: 0, since: Date.now() }),
+      JSON.stringify({
+        agentId,
+        messageId,
+        epoch: "test",
+        idleBoundary: true,
+        seq: 0,
+        since: Date.now(),
+      }),
     );
     t.mock.method(Paseo.prototype, "send", async (id) => {
       received.push(id);
@@ -1313,7 +1341,7 @@ test("an additional bot requires its own matching private credential file", (t) 
   assert.throws(() => pluginOptions(path, cfg, true), /missing_credential/);
 });
 
-test("chat and topic modes survive reload and old conversations keep their binding", (t) => {
+test("normal mentions share one chat and explicit tasks keep their own binding across reload", (t) => {
   const { store, open, input, groups, receive } = groupFixture(t, {
     ...groupDefaults,
     access: "all",
@@ -1321,7 +1349,7 @@ test("chat and topic modes survive reload and old conversations keep their bindi
   const first = receive(input)!;
   const { route } = first;
   assert.equal(first.incoming.conversation, "group-chat");
-  assert.equal(groups.list()[0]?.mode, "chat");
+  assert.ok(!("mode" in groups.list()[0]!));
   store.accept(first.incoming);
   store.bind(route.id, "group-chat", "shared");
   const ev = (message_id: string, text: string, opts: object = {}, sender = "ou_person") => ({
@@ -1354,16 +1382,38 @@ test("chat and topic modes survive reload and old conversations keep their bindi
     groupNotice(store, { ...follow, text: "/tasks", senderId: "ou_other" })!,
     /inspect/,
   );
-  assert.equal(groups.change(route.id, "thread"), true);
   const reopened = open();
-  assert.equal(reopened.groups.list()[0]?.mode, "thread");
-  assert.equal(reopened.receive(ev("om_new", "hello"))?.incoming.conversation, "om_new");
-  assert.equal(reopened.groups.change(route.id, "chat"), true);
+  assert.equal(
+    reopened.groups.normalize(
+      ev("om_again", "more", { parent_id: "om_task" }),
+      "ou_self",
+      (r, i, thread) => store.activeConversation(r, i, thread),
+    )?.incoming.conversation,
+    "om_task",
+  );
   assert.equal(open().receive(ev("om_chat", "hello"))?.incoming.conversation, "group-chat");
   assert.equal(store.session(route.id, "group-chat"), "shared");
 });
 
-test("shared DM survives first commands, legacy unbound roots and group-only edits", async (t) => {
+test("switching workspaces requires fresh group approval before any mention can run", (t) => {
+  const { input, receive, open, base, store } = groupFixture(t);
+  const { route } = receive(input)!;
+  store.bind(route.id, "group-chat", "previous");
+  const changed = { ...base, groupDefaults: { ...groupDefaults, workspaceId: "wks_updated" } };
+  const restored = open(changed);
+  const next = restored.groups.list()[0]!;
+  assert.equal(next.state, "pending");
+  assert.notEqual(next.id, route.id);
+  const fresh = { ...input, message: { ...input.message, message_id: "om_changed" } };
+  assert.equal(restored.receive(fresh), undefined);
+  assert.equal(restored.groups.change(next.id, "approve"), true);
+  const after = open(changed).receive(fresh)!;
+  assert.equal(after.incoming.conversation, "group-chat");
+  assert.equal(store.session(after.route.id, "group-chat"), undefined);
+  assert.equal(store.session(route.id, "group-chat"), "previous");
+});
+
+test("shared DM survives first commands and group-only edits", async (t) => {
   const { cfg, dir } = fixture(t);
   let db = new Store(dir, "first-dm");
   t.after(() => db.close());
@@ -1389,11 +1439,9 @@ test("shared DM survives first commands, legacy unbound roots and group-only edi
     };
   };
   const original = settings();
-  const legacy = stableAgentId(JSON.stringify(original.groupDefaults));
-  db.bindDM("oc_legacy", "old", legacy, "ou_person", "om_unbound");
-  db.bindDM("oc_bound", "bound", legacy, "ou_person", "om_bound");
-  db.bind("bound", "om_bound", "existing-agent");
   const first = new AutoGroups(original, db);
+  const initial = first.normalize(msg("oc_bound", "om_bound", "hello"), "ou_self")!;
+  db.bind(initial.route.id, initial.incoming.conversation, "existing-agent");
   const commands = ["/help", "/tasks", "/status", "/result", "帮助", "/stop", "/task demo"];
   for (const [n, text] of commands.entries()) {
     const { route, incoming } = first.normalize(msg("oc_" + n, "om_" + n, text), "ou_self")!;
@@ -1433,7 +1481,7 @@ test("shared DM survives first commands, legacy unbound roots and group-only edi
     { send: async (_, d) => "om_sent_" + d.id },
     () => {},
   );
-  for (const n of [...commands.keys(), "legacy"]) {
+  for (const n of commands.keys()) {
     const { incoming } = groups.normalize(msg("oc_" + n, "om_next_" + n, "hello"), "ou_self")!;
     db.accept(incoming);
     for (let i = 0; i < 4; i++) await worker.tick();
@@ -1569,15 +1617,76 @@ test("first ever shared DM can be a task without capturing future standalone mes
   );
 });
 
+test("shared chat status reports only my last ordinary question, never a group transcript", (t) => {
+  const { input, receive, store, open } = groupFixture(t, { ...groupDefaults, access: "all" });
+  const { incoming, route } = receive(input)!;
+  const status = (senderId = incoming.senderId, en = false) =>
+    groupNotice(
+      store,
+      { ...incoming, senderId, messageId: "om_query", text: en ? "/status" : "当前状态？" },
+      en,
+    )!;
+  assert.match(status(), /暂无普通提问/);
+  store.accept({ ...incoming, text: "confidential question" });
+  const id = incoming.messageId;
+  assert.match(status(), /排队中/);
+  store.bind(route.id, incoming.conversation, "agent-a");
+  store.setJob(id, "running", "agent-a", "anchor");
+  for (const [messageId, senderId, routeId] of [
+    ["om_other", "ou_other", route.id],
+    ["om_different", incoming.senderId, "another-route"],
+  ] as const)
+    store.accept({ ...incoming, messageId, senderId, routeId });
+  assert.match(status(), /执行中/);
+  assert.ok(status().includes(shortId(id)));
+  assert.doesNotMatch(status(), /confidential|agent-a|ou_person|om_request/);
+  assert.match(status("ou_other", true), /Queued/);
+  assert.ok(!status("ou_other").includes(shortId(id)));
+  assert.match(status("ou_new"), /暂无普通提问/);
+  store.setJob(id, "permission", "agent-a", "anchor");
+  assert.match(status(), /等待.*维护者/);
+  store.complete(store.getJob(id)!, ["first", "second"], identity());
+  store.sent("result:" + id + ":0", "om_part1");
+  assert.match(status(), /答复发送中/);
+  store.sent("result:" + id + ":1", "om_part2");
+  assert.match(status(), /已回复/);
+  const restored = open().receive({
+    ...input,
+    message: { ...input.message, message_id: "om_next" },
+  })!;
+  store.accept(restored.incoming);
+  store.setJob("om_next", "unknown", "agent-a", "anchor", "sensitive_error");
+  const { config } = open();
+  const runtime = new FeishuRuntime(config, "unused", () => {});
+  Reflect.set(runtime, "current", {
+    context: { config, store, ready: () => true },
+    groups: { list: () => [] },
+    canArchiveTasks: () => false,
+  });
+  const issue = runtime.snapshot().routes.find((r) => r.id === route.id)?.issues[0];
+  assert.equal(issue?.request, shortId("om_next"));
+  assert.equal(issue?.agent, "agent-a");
+  assert.ok(!JSON.stringify(issue).includes("om_next"));
+  assert.match(status(), /待核对.*维护者/);
+  assert.ok(status().includes(shortId("om_next")));
+  assert.doesNotMatch(status(), /sensitive_error/);
+  assert.match(groupNotice(store, { ...incoming, text: "帮助" })!, /共享上下文/);
+});
+
 test("group help and task commands stay scoped to the caller and archived topics keep their binding", async (t) => {
   const { store, config, receive, input } = groupFixture(t, { ...groupDefaults, access: "all" });
   const { route, incoming } = receive(input)!;
   const ask = (text: string, english = false) => groupNotice(store, { ...incoming, text }, english);
   assert.match(ask("／HELP？")!, /群聊快捷操作[\s\S]*\/task [\s\S]*原话题/);
   assert.match(ask("帮助", true)!, /Group shortcuts/);
-  assert.match(ask("/new inspect")!, /\/task /);
+  for (const text of ["/new inspect", "/queue", "/tasking", "/unknown"]) {
+    assert.match(ask(text)!, /不支持.*未提交.*\/help/);
+  }
+  assert.match(ask("排队列表", true)!, /Unsupported.*\/help/);
+  assert.match(ask("／stop")!, /独立任务的话题/);
+  assert.match(ask("／stop？")!, /不支持.*未提交/);
   assert.match(ask("/result #11223344")!, /原话题/);
-  for (const text of ["我的任务进度", "怎么使用 /help", "/tasking", "当前状态如何"])
+  for (const text of ["我的任务进度", "怎么使用 /help", "/src/app.ts", "当前状态如何"])
     assert.equal(ask(text), undefined);
   const root = newTaskInput(route, {
     ...incoming,
@@ -1647,7 +1756,11 @@ test("group help and task commands stay scoped to the caller and archived topics
   assert.deepEqual((await run()).items, []);
   store.sent("result:om_clean:0", "om_reply");
   assert.match(ask("我的任务")!, /已回复 · inspect PR/);
-  assert.match(ask("当前状态？")!, /inspect PR/);
+  assert.doesNotMatch(ask("当前状态？")!, /inspect PR/);
+  assert.match(
+    groupNotice(store, { ...incoming, conversation: incoming.messageId, text: "/status" })!,
+    /inspect PR/,
+  );
   assert.doesNotMatch(
     groupNotice(store, { ...incoming, text: "/tasks", senderId: "ou_other" })!,
     /inspect PR/,
