@@ -212,12 +212,14 @@ export class Paseo implements AgentPort {
   }
   async groupWorkspaceAvailable(id: string, cwd: string) {
     const client = this.verified();
-    const list = await client.fetchWorkspaces({
-      filter: { idPrefix: id, includeBackground: false, includeInternal: false },
-      page: { limit: 1 },
-    });
+    const workspace = await client.fetchWorkspace(id);
     if (this.verified() !== client) throw new Error("paseo_connection_changed");
-    return list.entries.some((w) => w.id === id && visible(w) && w.workspaceDirectory === cwd);
+    return (
+      !!workspace &&
+      workspace.id === id &&
+      visible(workspace) &&
+      workspace.workspaceDirectory === cwd
+    );
   }
   async describe(
     agentId: string,

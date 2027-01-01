@@ -747,7 +747,9 @@ test("automatic group topics reuse the verified workspace and refuse changed acc
   Reflect.set(adapter, "client", {
     isConnected: true,
     getLastServerInfoMessage: () => ({ serverId: "server-a" }),
-    fetchWorkspaces: async () => ({ entries: [workspace] }),
+    // The host ignores idPrefix when listing workspaces. The first one can be unrelated.
+    fetchWorkspaces: async () => ({ entries: [{ ...workspace, id: "other" }] }),
+    fetchWorkspace: async (id: string) => (id === "wks_group" ? workspace : null),
     fetchAgent: async (id: string) => (agents.has(id) ? { agent: agents.get(id) } : null),
     createAgent: async (input) => {
       assert.equal(input.workspaceId, "wks_group");
@@ -768,6 +770,8 @@ test("automatic group topics reuse the verified workspace and refuse changed acc
     },
     fetchAgentTimeline: async () => ({ entries: [] }),
   });
+  assert.equal(await adapter.groupWorkspaceAvailable("missing", "/group"), false);
+  assert.equal(await adapter.groupWorkspaceAvailable("wks_group", "/elsewhere"), false);
   const first = await adapter.ensure(route, "om_one");
   assert.equal(await adapter.ensure(route, "om_one", first), first);
   assert.notEqual(await adapter.ensure(route, "om_two"), first);
@@ -894,11 +898,10 @@ test("profile launch binds the selected workspace and refuses changed profiles o
       isConnected: true,
       getLastServerInfoMessage: () => ({ serverId: "server-a" }),
       getDaemonConfig: async () => ({ config: { agentProfiles: [p] } }),
-      fetchWorkspaces: async () => ({
-        entries: [
-          { id: "w", workspaceDirectory: "/project", projectId: "prj_p", background: false },
-        ],
-      }),
+      fetchWorkspace: async (id: string) =>
+        id === "w"
+          ? { id, workspaceDirectory: "/project", projectId: "prj_p", background: false }
+          : null,
       fetchAgent: async (id: string) => (agents.has(id) ? { agent: agents.get(id) } : null),
       createAgent: async (input) => {
         assert.equal(input.workspaceId, "w");
