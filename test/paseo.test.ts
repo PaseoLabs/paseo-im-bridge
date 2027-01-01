@@ -941,6 +941,7 @@ test("profile launch binds the selected workspace and refuses changed profiles o
     const route = {
       ...cfg.routes[0]!,
       automaticWorkspaceId: "w",
+      automaticProfile: ref,
       agent: {
         kind: "per-thread" as const,
         provider,

@@ -3,6 +3,7 @@ import {
   preferences,
   statusRpc,
   groupRpc,
+  groupOptionsRpc,
   diagnoseRpc,
   restoreRpc,
   activityRpc,
@@ -23,8 +24,12 @@ export default function contribute(server: PluginServerContext) {
   server.handle(lifecycleRpc, async ({ connection, revision, action }) => ({
     changed: await registry.manage(connection, revision, action),
   }));
-  server.handle(groupRpc, async ({ connection, id, action }) => ({
-    changed: registry.active(connection)?.changeGroup(id, action) ?? false,
+  server.handle(
+    groupOptionsRpc,
+    async ({ connection }) => (await registry.active(connection)?.groupOptions()) ?? null,
+  );
+  server.handle(groupRpc, async (cmd) => ({
+    changed: (await registry.active(cmd.connection)?.changeGroup(cmd)) ?? false,
   }));
   server.handle(
     taskArchiveRpc,

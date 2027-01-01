@@ -238,7 +238,10 @@ type StaticConfig = z.infer<typeof configSchema>;
 // Feishu message IDs start with om_. This session key is scoped to a single route.
 export const DIRECT_CHAT = "direct-chat";
 export const GROUP_CHAT = "group-chat";
-export type Route = StaticConfig["routes"][number] & { automaticWorkspaceId?: string };
+export type Route = StaticConfig["routes"][number] & {
+  automaticWorkspaceId?: string;
+  automaticProfile?: z.infer<typeof binding> | undefined;
+};
 export type Config = Omit<StaticConfig, "routes"> & {
   routes: Route[];
   hideProgressDetails?: boolean;

@@ -50,11 +50,13 @@ paseo plugin install "$PWD"
 
 ## Automatic group access
 
-Choose a workspace suitable for sharing when you connect the bot. For a connection created in Paseo, open **Edit settings** to enable groups later.
+Open **Bot settings** and enable groups. The workspace, profile and allowed users prefill new groups. Changing these defaults leaves existing groups alone.
 
-Add the bot to a group and mention it in a new message. Automatic access handles the first question. If approval is required, open **Connections**, select **Approve** for the pending group and confirm. Mention the bot again to ask your question. Ordinary mentions share one session per group. The bot handles them in order and replies inline.
+Invite the bot and mention it in a new message. With approval on, a human mention registers a pending group without submitting the question. In **Connections → Set up group**, verify the chat ID, select a workspace and profile, and choose who can ask. **Connect group** creates a session. Ask again in Feishu. With approval off, the owner or a named member can introduce the bot and ask immediately.
 
-Mention the bot with `/task Review PR #123` in a new message for an independent topic. Only the initiator can continue or request a stop with `/stop`. Mention the bot on follow-ups unless you enabled `im:message.group_msg`.
+Open **Edit group** when the group is idle. Changing members keeps the group conversation, so new members may learn about earlier questions. Changing the workspace or profile starts a fresh conversation. The old one stays in Paseo. Disabling and re-enabling group access requires approval again.
+
+Ordinary mentions share one conversation per group. Mention the bot with `/task Review PR #123` in a new message for an independent topic. Only the initiator can continue or request a stop with `/stop`. Mention the bot on follow-ups unless you enabled `im:message.group_msg`.
 
 - Mention the bot with `/status` in the main chat to check your last ordinary question. The reply includes a reference and status and omits the question text.
 - In a separate task topic, `/status` checks that task. Use `/tasks` to list your last five separate tasks. The group can see these titles.
@@ -62,7 +64,7 @@ Mention the bot with `/task Review PR #123` in a new message for an independent 
 
 Text and supported rich text work without a new worktree, file uploads or proactive posting. Disable a group in settings to stop new requests. Check existing work separately in Paseo.
 
-For manual setup, set the top-level `groupDefaults` to an object with the verified `ownerId`, a visible project’s `workspaceId`, its absolute `cwd` and a boolean `requireConfirmation`. The default `access` is `owner`. Use `members` with an explicit `memberIds` list for trusted users. With `all`, only the owner can introduce the bot, then any human member can ask. Replies are visible to everyone. Changes to the workspace or membership require fresh approval. Explicit routes take precedence. Removing defaults disables automatic access.
+For manual setup, set the top-level `groupDefaults` to an object with the verified `ownerId`, a visible project’s `workspaceId`, its absolute `cwd` and a boolean `requireConfirmation`. The default `access` is `owner`. Use `members` with an explicit `memberIds` list for trusted users. With `all`, any human member can ask after activation. Only the owner can introduce the bot when automatic access is on and `access` is `all`. Replies are visible to everyone. Explicit routes take precedence. Removing defaults disables automatic access.
 
 ### Upgrading an existing connection
 
@@ -105,7 +107,7 @@ paseo plugin ls im-bridge
 paseo plugin logs im-bridge
 ```
 
-Open **IM Bridge → Settings → Connections** and choose **Check connection**. It checks the current host, event connection, bot identity and app permissions. It also checks fixed sessions and a shared group workspace when configured. The check cannot verify event or card callback subscriptions. An **Unverified** result means the check could not confirm the state. For **Needs attention**, follow the hint, publish any Feishu permission changes, then check again.
+Open **IM Bridge → Settings → Connections** and choose **Check connection**. It checks the current host, event connection, bot identity and app permissions. It also checks fixed sessions and active group destinations when configured. The check cannot verify event or card callback subscriptions. An **Unverified** result means the check could not confirm the state. For **Needs attention**, follow the hint, publish any Feishu permission changes, then check again.
 
 The check sends no messages and cannot verify event subscriptions or app publication. If replies are missing, confirm that the published app subscribes to `im.message.receive_v1`. Send a new message from an authorized account or mention the bot in a new group topic.
 

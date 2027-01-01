@@ -241,6 +241,12 @@ export class Store {
       .prepare("SELECT * FROM auto_groups ORDER BY rowid")
       .all() as unknown as GroupRecord[];
   }
+  bindGroup(row: GroupRecord, agentId: string) {
+    this.transaction(() => {
+      this.putGroup(row);
+      this.bind(row.id, GROUP_CHAT, agentId);
+    });
+  }
   putGroup(row: GroupRecord) {
     this.db
       .prepare(`INSERT INTO auto_groups(chatId,id,policy,state,firstMessage) VALUES (?,?,?,?,?)

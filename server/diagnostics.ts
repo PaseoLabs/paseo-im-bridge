@@ -148,6 +148,13 @@ export async function diagnoseConnection(
     config.routes.flatMap((r) => (r.agent?.kind === "existing" ? [r.agent.agentId] : [])),
   );
   const shared = config.groupDefaults;
+  const targets = config.routes.flatMap((r) =>
+    r.automaticWorkspaceId && r.agent?.kind === "per-thread"
+      ? [{ workspaceId: r.automaticWorkspaceId, cwd: r.agent.cwd, profile: r.automaticProfile }]
+      : [],
+  );
+  if (shared && (shared.direct || !targets.length || !shared.requireConfirmation))
+    targets.push({ workspaceId: shared.workspaceId, cwd: shared.cwd, profile: shared.profile });
   const connected = agent.capabilities().connected;
   const [identity, auth, sessions, workspace] = await Promise.all([
     read(
@@ -178,13 +185,21 @@ export async function diagnoseConnection(
           return { state, archived };
         }, timeout)
       : undefined,
-    connected && shared
-      ? read(
-          () =>
-            agent.sharedTargetAvailable?.(shared.workspaceId, shared.cwd) ??
-            agent.groupWorkspaceAvailable(shared.workspaceId, shared.cwd),
-          timeout,
-        )
+    connected && targets.length
+      ? read(async () => {
+          const seen = new Set<string>();
+          for (const t of targets) {
+            const key = JSON.stringify([t.workspaceId, t.cwd, t.profile?.revision]);
+            if (seen.has(key)) continue;
+            seen.add(key);
+            if (
+              !(await (agent.sharedTargetAvailable?.(t.workspaceId, t.cwd, t.profile) ??
+                agent.groupWorkspaceAvailable(t.workspaceId, t.cwd)))
+            )
+              return false;
+          }
+          return true;
+        }, timeout)
       : undefined,
   ]);
   const scopes =

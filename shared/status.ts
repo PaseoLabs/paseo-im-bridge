@@ -1,4 +1,5 @@
 import { defineRpc, defineSettings } from "@getpaseo/plugin";
+import { binding, groupTarget, groupEdit } from "../server/group-target.js";
 import { management } from "./connect.js";
 import { z } from "zod";
 
@@ -35,6 +36,7 @@ const route = z.object({
   issues: z.array(issue),
 });
 const connection = z.string().min(1).max(64).optional();
+export type { GroupTarget, GroupEdit } from "../server/group-target.js";
 const channel = z.object({
   connection,
   management: management.optional(),
@@ -54,6 +56,8 @@ const channel = z.object({
         z.object({
           id: z.string(),
           chatId: z.string(),
+          revision: z.string(),
+          target: groupTarget,
           name: z.string().optional(),
           state: z.enum(["active", "blocked", "pending"]),
         }),
@@ -74,15 +78,19 @@ export const statusRpc = defineRpc({
 });
 
 // Owner-only RPC. The host defaults an omitted permission set to daemon.manage.
+export const groupOptionsRpc = defineRpc({
+  name: "bridge.group.options",
+  input: z.object({ connection }).strict(),
+  output: z
+    .object({
+      workspaces: z.array(z.object({ id: z.string(), label: z.string(), cwd: z.string() })),
+      profiles: z.array(binding),
+    })
+    .nullable(),
+});
 export const groupRpc = defineRpc({
   name: "bridge.group",
-  input: z
-    .object({
-      connection,
-      id: z.string(),
-      action: z.enum(["approve", "block", "restore"]),
-    })
-    .strict(),
+  input: groupEdit,
   output: z.object({ changed: z.boolean() }),
 });
 

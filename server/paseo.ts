@@ -1,5 +1,6 @@
 import { TaskArchive, conversationKey, workspaceAgentKey } from "./task-archive.js";
-import { resolveProfile } from "./profiles.js";
+import { groupWorkspaces } from "./destinations.js";
+import { profiles, type Binding, resolveProfile } from "./profiles.js";
 import { createHash, randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
@@ -201,8 +202,17 @@ export class Paseo implements AgentPort {
     if (this.verified() !== client || result?.agent.id !== id) return;
     return result.agent.title?.trim().slice(0, 128) || undefined;
   }
-  async sharedTargetAvailable(id: string, cwd: string) {
-    const ref = this.config.groupDefaults?.profile;
+  async groupOptions() {
+    const client = this.verified();
+    const [workspaces, roles] = await Promise.all([groupWorkspaces(client), profiles(client)]);
+    if (this.verified() !== client) throw Error("paseo_connection_changed");
+    const reserved = this.store.reservedPrivateWorkspaces();
+    return {
+      workspaces: workspaces.filter((w) => !reserved.has(w.id)),
+      profiles: roles.map((p) => p.ref),
+    };
+  }
+  async sharedTargetAvailable(id: string, cwd: string, ref?: Binding) {
     return (
       (await this.groupWorkspaceAvailable(id, cwd)) &&
       (!ref || !!(await resolveProfile(this.verified(), ref)))
@@ -215,6 +225,7 @@ export class Paseo implements AgentPort {
     return (
       !!workspace &&
       workspace.id === id &&
+      !this.store.reservedPrivateWorkspaces().has(id) &&
       visible(workspace) &&
       workspace.workspaceDirectory === cwd
     );
@@ -560,7 +571,7 @@ export class Paseo implements AgentPort {
         this.verified() !== client)
     )
       throw new DestinationUnavailableError("agent_not_authorized");
-    const ref = route.automaticWorkspaceId ? this.config.groupDefaults?.profile : undefined;
+    const ref = route.automaticProfile;
     const launch = ref ? await resolveProfile(client, ref) : undefined;
     if (ref && (!launch || this.verified() !== client))
       throw new DestinationUnavailableError("agent_not_authorized");

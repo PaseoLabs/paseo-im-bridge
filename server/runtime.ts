@@ -1,6 +1,6 @@
 import { shortId } from "./workspaces.js";
 import { supportsNewTask } from "./chat-commands.js";
-import type { ChannelSnapshot, Diagnosis } from "../shared/status.js";
+import type { ChannelSnapshot, Diagnosis, GroupEdit } from "../shared/status.js";
 import { GROUP_CHAT, DIRECT_CHAT, type Config } from "./config.js";
 import type { Log } from "./worker.js";
 import { pluginOptions } from "./plugin-config.js";
@@ -217,8 +217,20 @@ export class FeishuRuntime implements ChannelRuntime {
     return this.checking;
   }
 
-  changeGroup(id: string, action: "approve" | "block" | "restore") {
-    return this.current?.groups.change(id, action) ?? false;
+  groupOptions() {
+    return this.lifecycle((service) => service.groupOptions());
+  }
+  async changeGroup(cmd: GroupEdit) {
+    return (
+      (await this.lifecycle(async (service) => {
+        if (cmd.action === "block") return service.groups.block(cmd.id, cmd.revision);
+        return service.groups.configure(
+          cmd,
+          service.ensureGroup,
+          () => !this.stop.signal.aborted && !this.busyRoute(cmd.id),
+        );
+      })) ?? false
+    );
   }
 
   owns(agentId: string) {
@@ -288,18 +300,18 @@ export class FeishuRuntime implements ChannelRuntime {
 
   canReconfigure() {
     if (!this.current || this.calls.size || this.checking) return false;
-    const ctx = this.current.context;
-    return ctx.config.routes.every((route) => {
-      const counts = ctx.store.counts(route.id);
-      return ![
-        "inbox.running",
-        "inbox.dispatching",
-        "inbox.permission",
-        "inbox.queued",
-        "outbox.queued",
-        "outbox.sending",
-      ].some((k) => counts[k]);
-    });
+    return this.current.context.config.routes.every((route) => !this.busyRoute(route.id));
+  }
+  private busyRoute(id: string) {
+    const counts = this.current!.context.store.counts(id);
+    return [
+      "inbox.running",
+      "inbox.dispatching",
+      "inbox.permission",
+      "inbox.queued",
+      "outbox.queued",
+      "outbox.sending",
+    ].some((k) => counts[k]);
   }
 
   async close() {

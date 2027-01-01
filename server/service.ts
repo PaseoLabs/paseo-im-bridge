@@ -8,7 +8,7 @@ import {
 import type { Incoming } from "./store.js";
 import type { Config, Secrets, Route } from "./config.js";
 import { CommandCards } from "./command-card.js";
-import { allowedTaskSender } from "./config.js";
+import { allowedTaskSender, GROUP_CHAT } from "./config.js";
 import { diagnoseConnection } from "./diagnostics.js";
 import { taskProgress } from "./progress.js";
 import { TaskFeedback } from "./feedback.js";
@@ -79,6 +79,8 @@ export interface BridgeService {
     tickets?: string[],
   ): Promise<import("./task-archive.js").ArchiveResult>;
   groups: AutoGroups;
+  groupOptions(): ReturnType<Paseo["groupOptions"]>;
+  ensureGroup(route: Route, known?: string): Promise<string>;
   botName: string | undefined;
   sessionTitle(id: string): Promise<string | undefined>;
   groupName(chatId: string): Promise<string | undefined>;
@@ -364,6 +366,8 @@ export async function startService(
       restoreSession: (ticket) => agent.restoreSession(ticket, signal),
       canArchiveTasks: () => agent.taskArchive.supported(),
       taskArchive: (route, tickets) => agent.taskArchive.run(route, tickets, signal),
+      groupOptions: () => agent.groupOptions(),
+      ensureGroup: (route, known) => agent.ensure(route, GROUP_CHAT, known),
       botName: messages.botName,
       sessionTitle: (id) => agent.sessionTitle(id),
       groupName: (chatId) => messages.groupName(chatId),

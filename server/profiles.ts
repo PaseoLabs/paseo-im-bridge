@@ -1,17 +1,7 @@
 import { createHash } from "node:crypto";
-import { z } from "zod";
 import type { HostClient } from "./host.js";
-
-// Store a reference, not a copy of a potentially sensitive system prompt.
-export const binding = z
-  .object({
-    id: z.string().min(1).max(256),
-    name: z.string().min(1).max(256),
-    provider: z.enum(["codex", "omp"]),
-    revision: z.string().regex(/^[a-f0-9]{64}$/),
-  })
-  .strict();
-export type Binding = z.infer<typeof binding>;
+import { binding, type Binding } from "./group-target.js";
+export { binding, type Binding };
 
 export async function profiles(client: HostClient) {
   const { config } = await client.getDaemonConfig();

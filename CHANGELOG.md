@@ -2,7 +2,7 @@
 
 ## 0.3.0 (candidate)
 
-- Connect multiple Feishu bots to one Paseo host. Choose a workspace and a Codex or OMP profile for each bot. Individual DMs stay separate when group settings change.
+- Connect multiple Feishu bots to one Paseo host. Choose a workspace, Codex or OMP profile and allowed members separately for each group. Individual DMs stay separate when group settings change.
 - Mention the bot to chat with your group. Start a separate topic with `/task` and reply there to continue. Ordinary private messages still reach your usual agent.
 - Use `/help`, `/status` and `/tasks` without interrupting the agent. In DMs, `/result` retrieves confirmed replies. Only confirmed delivery of every part counts as replied.
 - Send follow-ups directly during a task. The agent reads them in order at checkpoints, including changes phrased as questions. Both `/stop` and `／stop` request a stop. Handle permission requests in Paseo.

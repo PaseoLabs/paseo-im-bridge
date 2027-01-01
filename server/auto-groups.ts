@@ -1,12 +1,27 @@
-import { commandKey, taskCommand } from "./chat-commands.js";
 import { randomUUID } from "node:crypto";
+import { isAbsolute } from "node:path";
+import { z } from "zod";
+import { groupTarget, type GroupTarget, type GroupEdit } from "./group-target.js";
+
+import { commandKey, taskCommand } from "./chat-commands.js";
 import { DIRECT_CHAT, GROUP_CHAT, stableAgentId, type Config, type Route } from "./config.js";
 import { normalizeEvent } from "./inbound.js";
 import type { GroupRecord, Store } from "./store.js";
 
+const savedPolicy = z
+  .object({ ownerId: z.string(), target: groupTarget, revision: z.string() })
+  .strict();
+type RecordWithPolicy = GroupRecord & { target: GroupTarget; revision: string };
+export function groupSeed(defaults: NonNullable<Config["groupDefaults"]>): GroupTarget {
+  const { workspaceId, cwd, profile, access, memberIds } = defaults;
+  return { workspaceId, cwd, access, memberIds, ...(profile ? { profile } : {}) };
+}
+export function encodeGroup(ownerId: string, target: GroupTarget, revision: string = randomUUID()) {
+  return JSON.stringify({ ownerId, target, revision });
+}
+
 export class AutoGroups {
-  private readonly records = new Map<string, GroupRecord>();
-  private readonly policy: string;
+  private readonly records = new Map<string, RecordWithPolicy>();
   private readonly direct = new Set<string>();
   private readonly identity: string;
 
@@ -15,14 +30,14 @@ export class AutoGroups {
     private readonly store: Store,
   ) {
     const defaults = config.groupDefaults;
-    this.policy = stableAgentId(JSON.stringify(defaults ?? null));
+
     this.identity = stableAgentId(
       JSON.stringify([defaults?.ownerId, defaults?.workspaceId, defaults?.cwd, defaults?.profile]),
     );
     const allowed = new Set(defaults?.direct ? [defaults.ownerId, ...defaults.memberIds] : []);
     for (const row of store.sharedDMs(this.identity, allowed)) {
       if (config.routes.some((r) => r.chatId === row.chatId || r.id === row.id)) continue;
-      config.routes.push(this.route(row.id, row.chatId, row.sender));
+      config.routes.push(this.route(row.id, row.chatId, groupSeed(defaults!), row.sender));
       this.direct.add(row.id);
     }
     for (const row of store.autoGroups()) {
@@ -35,15 +50,23 @@ export class AutoGroups {
         if (row.state === "active") store.putGroup({ ...row, id: this.id(), state: "pending" });
         continue;
       }
-      // A changed destination or membership must not inherit an older group's approval or context.
-      if (row.policy !== this.policy) {
+      // Only the owner may carry an approval across restarts. Defaults seed new groups once.
+      let saved: z.infer<typeof savedPolicy> | undefined;
+      try {
+        saved = savedPolicy.safeParse(JSON.parse(row.policy)).data;
+      } catch {
+        // An unreadable approval cannot authorize this chat or take other chats offline.
+      }
+      if (!saved || saved.ownerId !== defaults.ownerId) {
         row.id = this.id();
-        row.policy = this.policy;
+        saved = { ownerId: defaults.ownerId, target: groupSeed(defaults), revision: randomUUID() };
+        row.policy = encodeGroup(saved.ownerId, saved.target, saved.revision);
         if (row.state !== "blocked") row.state = "pending";
         store.putGroup(row);
       }
-      this.records.set(row.chatId, row);
-      if (row.state === "active") config.routes.push(this.route(row.id, row.chatId));
+      const { target, revision } = saved;
+      this.records.set(row.chatId, { ...row, target, revision });
+      if (row.state === "active") config.routes.push(this.route(row.id, row.chatId, target));
     }
   }
 
@@ -51,14 +74,14 @@ export class AutoGroups {
     return "automatic-" + randomUUID();
   }
 
-  private route(id: string, chatId: string, sender?: string): Route {
-    const policy = this.config.groupDefaults!;
+  private route(id: string, chatId: string, policy: GroupTarget, sender?: string): Route {
     return {
       id,
       chatId,
       chatType: sender ? "p2p" : "group",
       automaticWorkspaceId: policy.workspaceId,
-      userIds: sender ? [sender] : [policy.ownerId, ...policy.memberIds],
+      automaticProfile: policy.profile,
+      userIds: sender ? [sender] : [this.config.groupDefaults!.ownerId, ...policy.memberIds],
       botIds: [],
       mentionUserIds: [],
       people: {},
@@ -90,11 +113,16 @@ export class AutoGroups {
       (chatId, sender, type) => {
         if (!policy || !bot || !/^oc_[\w-]{1,250}$/.test(chatId) || this.records.has(chatId))
           return;
-        // Even an open group requires an authorized person to introduce the bot.
-        if (sender !== policy.ownerId && !policy.memberIds.includes(sender)) return;
+        const allowed = sender === policy.ownerId || policy.memberIds.includes(sender);
         if (type === "p2p")
-          return policy.direct ? this.route(this.id(), chatId, sender) : undefined;
-        if (!policy.disableGroups) return this.route(this.id(), chatId);
+          return policy.direct && allowed
+            ? this.route(this.id(), chatId, groupSeed(policy), sender)
+            : undefined;
+        if (policy.disableGroups || (!policy.requireConfirmation && !allowed)) return;
+        const draft = this.route(this.id(), chatId, groupSeed(policy));
+        // A mention may request approval. It never grants access or dispatches a prompt.
+        if (policy.requireConfirmation) draft.userIds = [sender];
+        return draft;
       },
     );
     if (!result || !policy || !result.route.automaticWorkspaceId) return result;
@@ -132,10 +160,14 @@ export class AutoGroups {
       return;
     if (!existing) {
       // Do not persist content or allocate an agent for pending groups.
-      const record: GroupRecord = {
+      const target = groupSeed(policy),
+        revision = randomUUID();
+      const record: RecordWithPolicy = {
         id: route.id,
         chatId: route.chatId,
-        policy: this.policy,
+        policy: encodeGroup(policy.ownerId, target, revision),
+        target,
+        revision,
         state: policy.requireConfirmation ? "pending" : "active",
         firstMessage: policy.requireConfirmation ? incoming.messageId : null,
       };
@@ -156,41 +188,84 @@ export class AutoGroups {
   }
 
   list() {
-    return [...this.records.values()].map(({ id, chatId, state }) => ({
+    return [...this.records.values()].map(({ id, chatId, state, target, revision }) => ({
       id,
       chatId,
       state,
+      target,
+      revision,
     }));
   }
 
-  change(id: string, action: "approve" | "block" | "restore") {
+  private retire(id: string) {
+    const index = this.config.routes.findIndex((r) => r.id === id);
+    if (index === -1) return;
+    const [old] = this.config.routes.splice(index, 1);
+    old!.userIds = [];
+    old!.allowGroupUserReplies = false;
+  }
+
+  block(id: string, revision: string) {
+    const row = [...this.records.values()].find((r) => r.id === id);
+    if (!row || row.state === "blocked" || row.revision !== revision) return false;
+    const next = { ...row, id: this.id(), state: "blocked" as const };
+    this.store.putGroup(next);
+    this.records.set(next.chatId, next);
+    this.retire(id);
+    return true;
+  }
+
+  async configure(
+    cmd: GroupEdit,
+    ensure: (route: Route, known?: string) => Promise<string>,
+    available: () => boolean,
+  ) {
+    const { action, target, id, revision } = cmd;
+    const owner = this.config.groupDefaults?.ownerId;
     const row = [...this.records.values()].find((r) => r.id === id);
     if (
       !row ||
-      !["approve", "restore", "block"].includes(action) ||
-      (action === "approve" && row.state !== "pending") ||
-      (action === "restore" && row.state !== "blocked") ||
-      (action === "block" && row.state === "blocked")
+      !target ||
+      !owner ||
+      row.revision !== revision ||
+      !isAbsolute(target.cwd) ||
+      !groupTarget.safeParse(target).success ||
+      target.memberIds.includes(owner) ||
+      (action === "approve"
+        ? row.state !== "pending"
+        : action === "restore"
+          ? row.state !== "blocked"
+          : action !== "edit" || row.state !== "active") ||
+      !available()
     )
       return false;
-    if (action === "block") {
-      const next: GroupRecord = { ...row, state: "blocked", id: this.id() };
-      this.store.putGroup(next);
-      this.records.set(row.chatId, next);
-      const index = this.config.routes.findIndex((r) => r.id === id);
-      if (index !== -1) {
-        const [route] = this.config.routes.splice(index, 1);
-        route!.userIds = [];
-        route!.allowGroupUserReplies = false;
-      }
-    } else {
-      // A stale Reject or confirmation from another screen must not disable a
-      // newly approved group. The active route keeps its ID across restarts.
-      const next: GroupRecord = { ...row, id: this.id(), state: "active" };
-      this.store.putGroup(next);
-      this.records.set(row.chatId, next);
-      this.config.routes.push(this.route(next.id, next.chatId));
-    }
+    const keep =
+      action === "edit" &&
+      row.target.workspaceId === target.workspaceId &&
+      row.target.cwd === target.cwd &&
+      row.target.profile?.revision === target.profile?.revision;
+    const routeId = keep
+      ? id
+      : "automatic-" +
+        stableAgentId(
+          JSON.stringify([id, revision, target.workspaceId, target.cwd, target.profile?.revision]),
+        );
+    const route = this.route(routeId, row.chatId, target);
+    const agentId = await ensure(route, keep ? this.store.session(id, GROUP_CHAT) : undefined);
+    if (!available() || this.records.get(row.chatId) !== row) return false;
+    const nextRevision = randomUUID();
+    const next: RecordWithPolicy = {
+      ...row,
+      id: routeId,
+      state: "active",
+      target,
+      revision: nextRevision,
+      policy: encodeGroup(owner, target, nextRevision),
+    };
+    this.store.bindGroup(next, agentId);
+    this.records.set(row.chatId, next);
+    this.retire(id);
+    this.config.routes.push(route);
     return true;
   }
 }

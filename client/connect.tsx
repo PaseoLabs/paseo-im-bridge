@@ -38,7 +38,7 @@ const drafts = new Map<
 >();
 export const canResume = (hostId: string) => drafts.has(hostId);
 
-function Picker({
+export function Picker({
   theme,
   items,
   label,
@@ -525,7 +525,11 @@ export function ConnectionEditor({ connection, theme, host, info, english, confi
                     theme={theme}
                     t={t}
                     items={options.workspaces}
-                    label={t("共享工作区", "Shared workspace")}
+                    label={
+                      groups && !target.direct
+                        ? t("新群默认工作区", "Default for new groups")
+                        : t("共享工作区", "Shared workspace")
+                    }
                     selected={target.workspace}
                     change={(workspace) => setTarget({ ...target, workspace })}
                   />
@@ -539,7 +543,11 @@ export function ConnectionEditor({ connection, theme, host, info, english, confi
                         label: p.name + " · " + p.provider,
                       })),
                     ]}
-                    label={t("智能体角色", "Agent profile")}
+                    label={
+                      groups && !target.direct
+                        ? t("新群默认角色", "Default group profile")
+                        : t("智能体角色", "Agent profile")
+                    }
                     selected={role?.revision ?? "default"}
                     change={(id) =>
                       setTarget({
@@ -551,8 +559,8 @@ export function ConnectionEditor({ connection, theme, host, info, english, confi
                   <Text style={muted}>
                     {permission} ·{" "}
                     {t(
-                      "复用模型、推理级别和系统提示词。私聊按人隔离。同一群共享上下文，独立任务用 /task。工作区文件共享。",
-                      "Reuse the model, reasoning level and system prompt. DMs are private to each person. Each group shares context. Use /task for a separate topic. Workspace files are shared.",
+                      "独立私聊按人隔离。群聊仅用这些设置预填新群，已接入的群可单独编辑。",
+                      "Individual DMs stay separate. Group defaults apply to new groups only. Edit connected groups individually.",
                     )}
                   </Text>
                   {groups &&
@@ -560,7 +568,14 @@ export function ConnectionEditor({ connection, theme, host, info, english, confi
                       setTarget({ ...target, confirm }),
                     )}
                   <Text style={title}>
-                    {t("允许使用的同事（可选）", "Additional users (optional)")}
+                    {groups
+                      ? target.direct
+                        ? t(
+                            "独立私聊和新群的成员（可选）",
+                            "Individual DM users and new group defaults (optional)",
+                          )
+                        : t("新群默认成员（可选）", "Default members for new groups (optional)")
+                      : t("允许私聊的同事（可选）", "Additional DM users (optional)")}
                   </Text>
                   <TextInput
                     accessibilityLabel={t("飞书 Open ID", "Feishu Open IDs")}
@@ -625,6 +640,7 @@ export function ConnectionEditor({ connection, theme, host, info, english, confi
               {shared && (
                 <>
                   <Text selectable style={muted}>
+                    {groups && !target.direct && t("新群默认值 · ", "New group defaults · ")}
                     {workspace?.label} · {role?.name} {permission}
                   </Text>
                   <Text selectable style={muted}>
@@ -642,8 +658,8 @@ export function ConnectionEditor({ connection, theme, host, info, english, confi
               {groups && (
                 <Text style={muted}>
                   {t(
-                    "授权成员可以提问和接入新群，答复全群可见。",
-                    "Authorized users can ask and introduce the bot to new groups. Replies are visible to everyone.",
+                    "每个群独立设置提问权限。答复全群可见。",
+                    "Each group has its own access list. Everyone in that group sees the replies.",
                   )}
                 </Text>
               )}
@@ -654,8 +670,8 @@ export function ConnectionEditor({ connection, theme, host, info, english, confi
                       "Messages are stored on this host and may reach your model provider.",
                     )
                   : t(
-                      "保存时将短暂重连。更换会话、工作区或角色会切换私聊上下文。更换工作区、角色、接入策略或重新启用群聊后，已有群需重新确认。",
-                      "Saving briefly reconnects. Changing the linked session, shared workspace or profile switches the corresponding DM context. Approve groups again after changing the workspace, profile or policy, or re-enabling groups.",
+                      "保存会短暂重连。修改新群默认值不影响已接入的群。关闭群聊再开启时需要重新接入。更换私聊目标会切换私聊上下文。",
+                      "Saving briefly reconnects. Defaults do not affect existing groups. Turning groups off requires approval again later. Changing a DM destination switches its context.",
                     )}
               </Text>
               {button(

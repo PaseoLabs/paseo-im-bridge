@@ -1,3 +1,4 @@
+import { GroupSettings } from "./client/group.js";
 import { bridgeIcon } from "./client/brand.js";
 import { lifecycleRpc } from "./shared/connect.js";
 import { TaskArchive } from "./client/task-archive.js";
@@ -15,7 +16,7 @@ import { useQuery } from "@tanstack/react-query";
 import { View, Text, Pressable, Switch } from "react-native";
 import { useState, type ReactNode } from "react";
 import { ConnectionEditor, canResume } from "./client/connect.js";
-import { preferences, statusRpc, groupRpc, type ChannelSnapshot } from "./shared/status.js";
+import { preferences, statusRpc, type ChannelSnapshot } from "./shared/status.js";
 
 type RouteStatus = ChannelSnapshot["routes"][number];
 
@@ -241,25 +242,7 @@ function ChannelDetails({
     backgroundColor: c.surface1,
   };
 
-  const change = useRpc(groupRpc);
   const [busy, setBusy] = useState(false);
-  const [failure, setFailure] = useState(false);
-  const [confirm, setConfirm] = useState<string | null>(null);
-  const update = async (id: string, action: "approve" | "restore" | "block") => {
-    if (busy) return;
-    setBusy(true);
-    setConfirm(null);
-    try {
-      const result = await change({ connection, id, action });
-      setFailure(!result.changed);
-      refresh();
-    } catch {
-      setFailure(true);
-    } finally {
-      setBusy(false);
-    }
-  };
-
   const section = { gap: 8, paddingTop: 14, borderTopWidth: 1, borderTopColor: c.border };
   const inline = { ...line, justifyContent: "flex-start" as const, rowGap: 4, columnGap: 12 };
   const taskCounts = (route: RouteStatus) => {
@@ -574,11 +557,11 @@ function ChannelDetails({
                     : t("新群自动接入", "Auto-join groups")}
               </Text>
             </View>
-            {!info?.direct && shareSummary}
+
             <Text style={muted}>
               {t(
-                "群内 @ 共享上下文，答复全群可见。",
-                "Mentions share group context. Everyone sees replies.",
+                "每个群有独立会话，答复全群可见。",
+                "Each group has its own session. Everyone in that group sees replies.",
               )}
             </Text>
             {!active && !pending && (
@@ -594,11 +577,20 @@ function ChannelDetails({
               const opened = groupId === group.id;
               const active = group.state === "active",
                 pending = group.state === "pending";
-              const label = pending
-                ? t("允许接入", "Approve")
-                : active
-                  ? t("停用此群", "Disable group")
-                  : t("恢复此群", "Restore group");
+              const { target } = group;
+              const access =
+                target.access === "all"
+                  ? t("全群可提问", "Everyone can ask")
+                  : target.access === "members"
+                    ? t(
+                        "你和另外 " + target.memberIds.length + " 位成员",
+                        "You + " + target.memberIds.length,
+                      )
+                    : t("仅你可提问", "Only you");
+              const permission =
+                target.profile?.provider === "omp"
+                  ? t("OMP 询问权限", "OMP Ask")
+                  : t("Codex 只读", "Read-only Codex");
               const duplicate = groups.groups.some(
                 (other) => other.id !== group.id && other.name === group.name,
               );
@@ -610,7 +602,6 @@ function ChannelDetails({
                     disabled={pending}
                     onPress={() => {
                       setGroupId(opened ? undefined : group.id);
-                      setConfirm(null);
                     }}
                     style={{ ...line, paddingVertical: 7 }}
                   >
@@ -636,6 +627,19 @@ function ChannelDetails({
                       {!pending && (opened ? "  ▴" : "  ▾")}
                     </Text>
                   </Pressable>
+                  {active && (
+                    <>
+                      <Text style={muted}>
+                        {t("工作区", "Workspace")} ·{" "}
+                        {target.cwd.split("/").filter(Boolean).pop() || target.cwd}
+                        {"  ·  "}
+                        {t("角色", "Profile")} · {target.profile?.name ?? t("默认", "Default")}
+                      </Text>
+                      <Text style={muted}>
+                        {permission} · {access}
+                      </Text>
+                    </>
+                  )}
                   {route && sessionRow(route)}
                   {route && !route.session && channel.ready && (
                     <Text style={muted}>
@@ -646,87 +650,27 @@ function ChannelDetails({
                     </Text>
                   )}
                   {route && taskCounts(route)}
-                  {(opened || pending) && (
+                  {(opened || pending) && !channel.disabled && (
                     <>
-                      {confirm !== group.id && (
+                      {active && (
                         <Text selectable style={muted}>
-                          {t("群 ID", "Chat ID")} · {group.chatId}
+                          {target.cwd}
                         </Text>
                       )}
-                      {confirm === group.id && (
-                        <>
-                          <Text selectable style={muted}>
-                            {group.chatId}
-                          </Text>
-                          <Text style={muted}>
-                            {active
-                              ? t(
-                                  "停止接收新消息和回传答复。已提交的任务仍可能在 Paseo 运行。",
-                                  "New requests and replies stop. Submitted tasks may still run in Paseo.",
-                                )
-                              : t(
-                                  "确认群成员可以共享对话并查看该工作区的答复。此前忽略的消息不会重放，请重新 @机器人。",
-                                  "Confirm this group can share context and see answers from this workspace. Mention the bot again. Ignored messages are not replayed.",
-                                )}
-                          </Text>
-                        </>
-                      )}
-                      <View style={line}>
-                        <View style={{ ...inline, columnGap: 20 }}>
-                          <Pressable
-                            disabled={busy}
-                            accessibilityRole="button"
-                            hitSlop={6}
-                            onPress={() =>
-                              confirm === group.id
-                                ? void update(
-                                    group.id,
-                                    pending ? "approve" : active ? "block" : "restore",
-                                  )
-                                : setConfirm(group.id)
-                            }
-                          >
-                            <Text
-                              style={{ fontSize: base, color: active ? c.statusWarning : c.accent }}
-                            >
-                              {confirm === group.id ? t("确认", "Confirm · ") + label : label}
-                            </Text>
-                          </Pressable>
-                          {confirm === group.id ? (
-                            <Pressable
-                              accessibilityRole="button"
-                              hitSlop={6}
-                              onPress={() => setConfirm(null)}
-                            >
-                              <Text style={muted}>{t("取消", "Cancel")}</Text>
-                            </Pressable>
-                          ) : (
-                            pending && (
-                              <Pressable
-                                disabled={busy}
-                                accessibilityRole="button"
-                                hitSlop={6}
-                                onPress={() => void update(group.id, "block")}
-                              >
-                                <Text style={muted}>{t("拒绝", "Reject")}</Text>
-                              </Pressable>
-                            )
-                          )}
-                        </View>
-                      </View>
+                      <GroupSettings
+                        key={group.revision}
+                        group={group}
+                        connection={connection}
+                        theme={theme}
+                        host={host}
+                        english={english}
+                        refresh={refresh}
+                      />
                     </>
                   )}
                 </View>
               );
             })}
-            {failure && (
-              <Text style={{ ...muted, color: c.statusWarning }}>
-                {t(
-                  "未能确认最新状态，请刷新后核对。",
-                  "Could not confirm the change. Refresh to check.",
-                )}
-              </Text>
-            )}
           </View>
         )}
         {!editing && !groups && managed && (
@@ -759,7 +703,7 @@ function ChannelDetails({
                     hitSlop={8}
                     onPress={() => setEditing(true)}
                   >
-                    <Text style={link}>{t("编辑配置", "Edit settings")}</Text>
+                    <Text style={link}>{t("机器人设置", "Bot settings")}</Text>
                   </Pressable>
                 ) : (
                   <View />
@@ -847,7 +791,10 @@ function ChannelDetails({
                 </Text>
                 {groups && (
                   <Text selectable style={muted}>
-                    {t("共享目录", "Shared directory")} · {groups.workspace}
+                    {info.direct
+                      ? t("独立私聊和新群默认目录", "Individual DMs and new groups")
+                      : t("新群默认目录", "Default directory for new groups")}{" "}
+                    · {groups.workspace}
                   </Text>
                 )}
                 <View style={section}>

@@ -561,6 +561,24 @@ function groupFixture(t: TestContext, policy: object = groupDefaults) {
   return { open, input, base, store, ...open() };
 }
 
+test("an unreadable group approval isolates just that group until reviewed", (t) => {
+  const { store, open, receive, input } = groupFixture(t);
+  const previous = receive(input)!.route.id;
+  const other = {
+    ...input,
+    message: { ...input.message, chat_id: "oc_other", message_id: "om_other" },
+  };
+  const unaffected = receive(other)!.route.id;
+  store.putGroup({ ...store.autoGroups()[0]!, policy: "{" });
+  const restarted = open();
+  assert.equal(restarted.receive(input), undefined);
+  assert.equal(restarted.receive(other)?.route.id, unaffected);
+  const pending = restarted.groups.list().find((g) => g.chatId === input.message.chat_id)!;
+  assert.equal(pending.state, "pending");
+  assert.notEqual(pending.id, previous);
+  assert.deepEqual(open().groups.list(), restarted.groups.list());
+});
+
 test("an authorized first mention handles the original request, persists and respects explicit groups", (t) => {
   const { open, input, config, groups, receive } = groupFixture(t);
   for (const change of [
@@ -603,7 +621,8 @@ test("an authorized first mention handles the original request, persists and res
   );
 });
 
-test("confirmation stores no prompt, blocking survives restart, stale actions cannot reopen a group", (t) => {
+const provision = async (route: { id: string }, known?: string) => known ?? "agent-" + route.id;
+test("confirmation stores no prompt, blocking survives restart, stale actions cannot reopen a group", async (t) => {
   const { open, input, groups, receive, store, base } = groupFixture(t, {
     ...groupDefaults,
     requireConfirmation: true,
@@ -612,31 +631,40 @@ test("confirmation stores no prompt, blocking survives restart, stale actions ca
   assert.equal(store.getJob(input.message.message_id), undefined);
   const pending = groups.list()[0]!;
   assert.equal(pending.state, "pending");
-  assert.equal(groups.change(pending.id, "approve"), true);
+  assert.equal(
+    await groups.configure({ ...pending, action: "approve" }, provision, () => true),
+    true,
+  );
   assert.equal(receive(input), undefined);
   input.message.message_id = "om_new";
   const active = receive(input)!;
   assert.ok(active);
   // A stale Reject from a second client must never disable the newly approved group.
-  assert.equal(groups.change(pending.id, "block"), false);
-  assert.equal(open().groups.change(pending.id, "block"), false);
-  assert.equal(groups.change(active.route.id, "block"), true);
-  assert.equal(groups.change(pending.id, "approve"), false);
+  assert.equal(groups.block(pending.id, pending.revision), false);
+  assert.equal(open().groups.block(pending.id, pending.revision), false);
+  assert.equal(groups.block(active.route.id, groups.list()[0]!.revision), true);
+  assert.equal(
+    await groups.configure({ ...pending, action: "approve" }, provision, () => true),
+    false,
+  );
   assert.equal(receive(input), undefined);
   assert.equal(open().receive(input), undefined);
   assert.deepEqual(active.route.userIds, []);
   const restored = open();
   const blocked = restored.groups.list()[0]!;
-  assert.equal(restored.groups.change(blocked.id, "restore"), true);
+  assert.equal(
+    await restored.groups.configure({ ...blocked, action: "restore" }, provision, () => true),
+    true,
+  );
   input.message.message_id = "om_newer";
   const restoredMessage = restored.receive(input)!;
   assert.ok(restoredMessage);
   assert.notEqual(restoredMessage.route.id, active.route.id);
-  assert.equal(restored.groups.change(blocked.id, "block"), false);
+  assert.equal(restored.groups.block(blocked.id, blocked.revision), false);
   assert.equal(open().groups.list()[0]!.id, restoredMessage.route.id);
   const changed = open({ ...base, groupDefaults: { ...groupDefaults, workspaceId: "wks_other" } });
-  assert.equal(changed.groups.list()[0]?.state, "pending");
-  assert.equal(changed.receive(input), undefined);
+  assert.equal(changed.groups.list()[0]?.state, "active");
+  assert.equal(changed.receive(input)?.route.automaticWorkspaceId, groupDefaults.workspaceId);
 });
 
 test("membership is explicit and a manually configured group always wins", (t) => {
@@ -791,7 +819,14 @@ test(
     await waitFor(() => replies.length === 4);
     assert.deepEqual(received.slice(2), ["agent-group-chat-om_chat1", "agent-group-chat-om_chat2"]);
     assert.equal(next.snapshot().routes.find((r) => r.id === id)?.session, "agent-group-chat");
-    assert.equal(next.changeGroup(id, "block"), true);
+    assert.equal(
+      await next.changeGroup({
+        id,
+        action: "block",
+        revision: next.snapshot().groupDefaults!.groups[0]!.revision,
+      }),
+      true,
+    );
     assert.ok(!next.snapshot().routes.some((r) => r.session === "agent-group-chat"));
     capture({ ...input, message: { ...input.message, message_id: "om_blocked" } });
     await next.close();
@@ -1296,7 +1331,14 @@ test(
     assert.equal(registry.forAgent(b), next);
     assert.equal(registry.forAgent(a), first);
     assert.equal(first.activity(b), null);
-    assert.equal(first.changeGroup(b, "block"), false);
+    assert.equal(
+      await first.changeGroup({
+        id: b,
+        action: "block",
+        revision: next.snapshot().groupDefaults!.groups[0]!.revision,
+      }),
+      false,
+    );
     assert.ok(!JSON.stringify(registry.status()).includes("fixture"));
     const revision = registry.status().channels.find((c) => c.connection === second)!
       .management!.revision!;
@@ -1442,22 +1484,105 @@ test("normal mentions share one chat and explicit tasks keep their own binding a
   assert.equal(store.session(route.id, "group-chat"), "shared");
 });
 
-test("switching workspaces requires fresh group approval before any mention can run", (t) => {
-  const { input, receive, open, base, store } = groupFixture(t);
-  const { route } = receive(input)!;
-  store.bind(route.id, "group-chat", "previous");
-  const changed = { ...base, groupDefaults: { ...groupDefaults, workspaceId: "wks_updated" } };
-  const restored = open(changed);
-  const next = restored.groups.list()[0]!;
-  assert.equal(next.state, "pending");
-  assert.notEqual(next.id, route.id);
-  const fresh = { ...input, message: { ...input.message, message_id: "om_changed" } };
-  assert.equal(restored.receive(fresh), undefined);
-  assert.equal(restored.groups.change(next.id, "approve"), true);
-  const after = open(changed).receive(fresh)!;
-  assert.equal(after.incoming.conversation, "group-chat");
-  assert.equal(store.session(after.route.id, "group-chat"), undefined);
-  assert.equal(store.session(route.id, "group-chat"), "previous");
+test("each group owns its workspace, profile, access and persistent Agent across reloads", async (t) => {
+  const { input, groups, receive, open, base, store } = groupFixture(t, {
+    ...groupDefaults,
+    requireConfirmation: true,
+  });
+  const msg = (chat_id: string, sender: string, message_id: string, text = "hi") => ({
+    ...input,
+    sender: { ...input.sender, sender_id: { open_id: sender } },
+    message: {
+      ...input.message,
+      chat_id,
+      message_id,
+      content: JSON.stringify({ text: "@_user_1 " + text }),
+    },
+  });
+  const a = msg("oc_a", "ou_new", "om_a"),
+    b = msg("oc_b", "ou_person", "om_b");
+  assert.equal(receive(a), undefined);
+  assert.equal(receive(b), undefined);
+  const [ga, gb] = groups.list();
+  assert.ok(ga && gb);
+  assert.equal(ga.state, "pending");
+  assert.equal(store.getJob("om_a"), undefined);
+  const role = { id: "dev", name: "Developer", provider: "omp" as const, revision: "a".repeat(64) };
+  const other = {
+    ...gb.target,
+    workspaceId: "wks_other",
+    cwd: "/other",
+    profile: role,
+    access: "members" as const,
+    memberIds: ["ou_friend"],
+  };
+  assert(await groups.configure({ ...ga, action: "approve" }, provision, () => true));
+  assert(
+    await groups.configure({ ...gb, action: "approve", target: other }, provision, () => true),
+  );
+  const [first, second] = groups.list();
+  assert.ok(first && second);
+  assert.notEqual(first.id, second.id);
+  const previous = store.session(first.id, "group-chat");
+  const separate = store.session(second.id, "group-chat");
+  assert.ok(previous && separate && previous !== separate);
+  assert.equal(receive(a), undefined);
+  assert.equal(receive(msg("oc_a", "ou_friend", "om_1")), undefined);
+  assert.equal(receive(msg("oc_a", "ou_person", "om_2"))?.route.automaticWorkspaceId, "wks_sample");
+  const task = receive(msg("oc_b", "ou_friend", "om_3", "/task inspect"))!;
+  assert.equal(task.route.automaticWorkspaceId, "wks_other");
+  assert.deepEqual(task.route.automaticProfile, role);
+  assert.equal(task.route.agent?.kind === "per-thread" && task.route.agent.cwd, "/other");
+  assert.equal(task.incoming.conversation, "om_3");
+  assert.equal(receive(msg("oc_b", "ou_new", "om_4")), undefined);
+  assert.equal(
+    await groups.configure({ ...first, action: "edit", target: other }, provision, () => false),
+    false,
+  );
+  await assert.rejects(
+    groups.configure(
+      { ...first, action: "edit", target: other },
+      async () => {
+        throw Error("missing");
+      },
+      () => true,
+    ),
+  );
+  assert.deepEqual(groups.list()[0], first);
+  assert(
+    await groups.configure(
+      { ...first, action: "edit", target: { ...first.target, access: "all" } },
+      provision,
+      () => true,
+    ),
+  );
+  assert.equal(
+    await groups.configure({ ...first, action: "edit", target: other }, provision, () => true),
+    false,
+  );
+  const restored = open({
+    ...base,
+    groupDefaults: { ...groupDefaults, workspaceId: "wks_default", cwd: "/wrong" },
+  });
+  assert.equal(restored.receive(msg("oc_a", "ou_new", "om_5"))?.route.id, first.id);
+  assert.equal(store.session(first.id, "group-chat"), previous);
+  assert.equal(restored.receive(msg("oc_b", "ou_new", "om_6")), undefined);
+  assert.equal(restored.receive(msg("oc_b", "ou_friend", "om_7"))?.route.id, second.id);
+  assert.equal(store.session(second.id, "group-chat"), separate);
+  const before = restored.groups.list()[0]!;
+  assert(
+    await restored.groups.configure(
+      { ...before, action: "edit", target: other },
+      provision,
+      () => true,
+    ),
+  );
+  const after = open().groups.list();
+  assert.notEqual(after[0]!.id, first.id);
+  assert.notEqual(store.session(after[0]!.id, "group-chat"), previous);
+  assert.equal(store.session(first.id, "group-chat"), previous);
+  assert.deepEqual(after[1], second);
+  assert.equal(store.session(second.id, "group-chat"), separate);
 });
 
 test("shared DM survives first commands and group-only edits", async (t) => {

@@ -25,7 +25,7 @@ paseo plugin add paseolabs/im-bridge
 
    While waiting for approval, you can leave this page and return on the same client within 30 minutes. Restarting the client or host ends setup.
 
-6. Choose a dedicated owner session or individual DMs. Pick a workspace for individual DMs and groups. Review the permissions and confirm only if you sent the code. Once you see **Connected**, choose **Check connection** to verify permissions and linked destinations. The check sends no messages. Send a new message in Feishu to confirm you get a reply.
+6. Choose a dedicated owner session or individual DMs. Choose the workspace for individual DMs or the default for new groups. Review the permissions and confirm only if you sent the code. Once you see **Connected**, choose **Check connection** to verify permissions and linked destinations. The check sends no messages. Send a new message in Feishu to confirm you get a reply.
 
 <img src="./docs/images/connections-en.png" width="360" alt="Connection settings with example data" />
 
@@ -33,15 +33,15 @@ paseo plugin add paseolabs/im-bridge
 
 In **Settings → Add bot**, verify a different Feishu app. Choose its workspace and agent profile. For example, a support bot and a reviewer can work in the same project with different instructions. Select a bot to check, edit or disable it. Disable a wizard-managed connection before removing it.
 
-**Individual DMs** gives each allowed user a separate session. Leave additional users empty for owner-only access. To invite colleagues, include them in the Feishu app's availability and enter their Open IDs for **that app**. These users can also introduce the bot to groups when group access is on. Keep group approval enabled. A linked existing session stays private to the verified owner.
+**Individual DMs** gives each allowed user a separate session. Leave additional users empty for owner-only access. To invite colleagues, include them in the Feishu app's availability and enter their Open IDs for **that app**. Keep group approval enabled to review who can ask in each group. A linked existing session stays private to the verified owner.
 
 DMs support `/task Review PR #123` by default. A task starts in a separate topic in the current workspace. Follow up in that topic. Ordinary messages still go to your usual session.
 
 ## Use the bot in groups
 
-Choose **Edit settings → Group chats** and select an existing workspace safe to share. Set up the chosen provider on the host. Invite the bot to a group and mention it in a new message. Leave approval on to review each new group in settings, then ask again. Turn approval off to accept your first mention immediately.
+Enable **Group chats** in **Bot settings**. Invite the bot and mention it in a new message. With approval on, the first mention only registers the group. In **Connections**, choose **Set up group**, check the workspace, profile and who can ask, then choose **Connect group**. Mention the bot again. If you opt into automatic access, an authorized first mention uses the defaults immediately.
 
-Only you can ask by default. **Everyone in the group sees the answers.** Ordinary mentions share one conversation per group. Mention the bot with `/task Review PR #123` for an independent topic. All sessions in a workspace share files. Changing the workspace or policy, or turning groups off and back on, requires approval again. You can disable or restore individual groups. [Manual rules](./docs/feishu.md#automatic-group-access) take precedence.
+Only you can ask by default. **Everyone in the group sees the answers.** Ordinary mentions share one conversation per group. Mention the bot with `/task Review PR #123` for an independent topic in that group’s workspace. Sessions in the same workspace share files. Open a group and choose **Edit group** to change it independently. Changing its workspace or profile starts a new session. [Manual rules](./docs/feishu.md#automatic-group-access) take precedence.
 
 ## Which model answers?
 
