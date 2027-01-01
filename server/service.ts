@@ -5,7 +5,6 @@ import {
   groupQuery,
   manualGroupNotice,
 } from "./chat-commands.js";
-import { isQuestion } from "./inbound.js";
 import type { Incoming } from "./store.js";
 import type { Config, Secrets, Route } from "./config.js";
 import { CommandCards } from "./command-card.js";
@@ -20,8 +19,7 @@ import { AutoGroups } from "./auto-groups.js";
 import { Worker, type Log } from "./worker.js";
 import type { BridgeContext } from "./actions.js";
 
-// Split only informational questions to a dedicated DM. Corrections, stops,
-// media, workspace commands and ambiguous instructions keep the original path.
+// A question can change the task. Only an explicit aside gets its own reply.
 export function privateFollowUp(
   store: Store,
   route: Route,
@@ -29,6 +27,7 @@ export function privateFollowUp(
   standalone: boolean,
 ): Incoming {
   if (
+    !/^追问[：:]\s*\S/u.test(input.text.trimStart()) ||
     route.chatType !== "p2p" ||
     route.agent?.kind !== "existing" ||
     route.userIds.length !== 1 ||
@@ -41,16 +40,6 @@ export function privateFollowUp(
     input.messageId === input.conversation ||
     store.workspacePin(route.id, input.conversation) ||
     store.session(route.id, input.conversation) !== route.agent.agentId
-  )
-    return input;
-  const text = input.text.trim();
-  const explicit = /^追问[：:]\s*\S/u.test(text);
-  if (
-    !explicit &&
-    ((!isQuestion(text) && !/是不是|有没有|能不能|可不可以|么[。！]?$/.test(text)) ||
-      /补充|修改|改为|调整|取消|中止|终止|暂停|停止|别发|禁止|先停|先别|撤回|别动|删除|回滚|改一下|先做|先把|请把|能否先|别再|不要|不用|请先|先不|等等|先等|换成|改成|帮我|你来|能不能先|\b(?:stop|hold|cancel|wait|instead|pause|don't|do not|change|please)\b/iu.test(
-        text,
-      ))
   )
     return input;
   const owner = store.owner(route.id, input.conversation, route.agent.agentId);

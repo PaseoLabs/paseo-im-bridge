@@ -273,38 +273,55 @@ test("a same-thread cooperative batch is idempotent, never a second daemon promp
 
 test("a natural-language DM correction reaches the running turn without a second prompt", async (t) => {
   const { privateFollowUp } = await import("../server/service.js");
-  const { cfg, store } = fixture(t);
+  const { cfg, store, reopen } = fixture(t);
   const route = cfg.routes[0]!;
   route.chatType = "p2p";
   const agents = new Agents();
-  const worker = new Worker(cfg, store, agents, { send: async () => "om_sent" }, () => {});
+  const workerFor = (db: Store) =>
+    new Worker(cfg, db, agents, { send: async () => "om_sent" }, () => {});
+  const worker = workerFor(store);
   await worker.dispatchTick();
   agents.access = "steer";
-  const conversation = store.openPrivateTopic(route.id, "ou_person", "agent-a");
-  assert.equal(conversation, "om_request");
-  const text = "先别发，改成只跑测试，可以吗？";
-  const correction = privateFollowUp(
-    store,
-    route,
-    {
-      routeId: route.id,
-      messageId: "om_change",
-      conversation,
-      privateReceipt: true,
-      senderId: "ou_person",
-      senderType: "user",
-      text,
-    },
-    true,
-  );
-  assert.equal(correction.questionFor, undefined);
-  assert.equal(store.accept(correction), "accepted");
+  const append = (db: Store, messageId: string, text: string) => {
+    const conversation = db.openPrivateTopic(route.id, "ou_person", "agent-a");
+    assert.equal(conversation, "om_request");
+    const correction = privateFollowUp(
+      db,
+      route,
+      {
+        routeId: route.id,
+        messageId,
+        conversation,
+        privateReceipt: true,
+        senderId: "ou_person",
+        senderType: "user",
+        text,
+      },
+      true,
+    );
+    assert.equal(correction.questionFor, undefined);
+    return db.accept(correction, false, false, 1000);
+  };
+  const first = "顺便检查一下是否支持只读副本";
+  const second = "先别发，改成只跑测试，可以吗？";
+  assert.equal(append(store, "om_change", first), "accepted");
+  assert.equal(append(store, "om_change", first), "duplicate");
   await worker.dispatchTick();
-  const update = await worker.readUpdates(route, "agent-a", conversation);
-  assert.deepEqual(update.messages, [{ messageId: "om_change", text, stop: false }]);
-  assert.deepEqual(agents.sent, [conversation]);
-  assert.equal(store.getJob("om_change")?.state, "running");
-  assert.equal(store.delivery("result:om_request:0"), undefined);
+  const update = await worker.readUpdates(route, "agent-a", "om_request");
+  assert.deepEqual(update.messages, [{ messageId: "om_change", text: first, stop: false }]);
+  const db = reopen();
+  const resumed = workerFor(db);
+  assert.deepEqual(await resumed.readUpdates(route, "agent-a", "om_request"), update);
+  assert.equal(append(db, "om_second", second), "accepted");
+  const next = await resumed.readUpdates(route, "agent-a", "om_change");
+  assert.deepEqual(next.messages, [{ messageId: "om_second", text: second, stop: false }]);
+  assert.notEqual(next.receipt, update.receipt);
+  agents.result = { state: "completed", text: "Tests passed" };
+  await resumed.tick();
+  assert.deepEqual(agents.sent, ["om_request"]);
+  assert.equal(db.delivery("result:om_request:0"), undefined);
+  assert.equal(db.delivery("result:om_change:0"), undefined);
+  assert.equal(db.delivery("result:om_second:0")?.text, "Tests passed");
 });
 
 test("explicit human stop is scoped to its own active topic and returns control, not an agent prompt", async (t) => {
@@ -2702,9 +2719,15 @@ test("private questions leave the original answer and control cursor intact", as
         privateReceipt: true as const,
         senderId: "ou_person",
         senderType: "user" as const,
-        text: "17.6 是否兼容？",
+        text: "追问：17.6 是否兼容？",
       };
-      for (const text of ["停止", "先不要发布可以吗？", "补充：能否只做本地测试？", "改成 17.7"]) {
+      for (const text of [
+        "停止",
+        "先不要发布可以吗？",
+        "补充：能否只做本地测试？",
+        "改成 17.7",
+        "17.6 是否兼容？",
+      ]) {
         assert.equal(
           privateFollowUp(store, route, { ...q, text }, true).conversation,
           "om_request",

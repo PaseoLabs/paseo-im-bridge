@@ -5,7 +5,7 @@
 - Connect multiple Feishu bots to one Paseo host. Choose a workspace and a Codex or OMP profile for each bot. Individual DMs stay separate when group settings change.
 - Mention the bot to chat with your group. Start a separate topic with `/task` and reply there to continue. Ordinary private messages still reach your usual agent.
 - Use `/help`, `/status` and `/tasks` without interrupting the agent. In DMs, `/result` retrieves confirmed replies. Only confirmed delivery of every part counts as replied.
-- Send corrections during a task. The agent can read them between steps. Both `/stop` and `／stop` request a stop. Handle permission requests in Paseo.
+- Send follow-ups directly during a task. The agent reads them in order at checkpoints, including changes phrased as questions. Both `/stop` and `／stop` request a stop. Handle permission requests in Paseo.
 - Manage finished tasks and open linked sessions from **Connections**. **Check connection** can restore a linked private session after confirmation on supported hosts.
 - Use the settings wizard and native Paseo tools. Removed the standalone dashboard, terminal setup wizard, external send API, MCP adapter, workspace picker, assistant routing, background commands, Bridge memory, review queries and in-chat tool approvals.
 
