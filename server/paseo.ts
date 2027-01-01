@@ -396,13 +396,10 @@ export class Paseo implements AgentPort {
     if (!route.userIds.includes(pin.owner) || !permitted(route, pin.projectId))
       throw new DestinationUnavailableError("agent_not_authorized");
     const client = this.verified();
-    const result = await client.fetchWorkspaces({
-      filter: { idPrefix: pin.workspaceId, includeBackground: false, includeInternal: false },
-      page: { limit: 100 },
-    });
-    const entry = result.entries.find((w) => w.id === pin.workspaceId);
+    const entry = await client.fetchWorkspace(pin.workspaceId);
     if (
       !entry ||
+      entry.id !== pin.workspaceId ||
       !visible(entry) ||
       this.store.reservedPrivateWorkspaces().has(entry.id) ||
       entry.projectId !== pin.projectId ||

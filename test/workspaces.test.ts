@@ -83,12 +83,9 @@ function fixture(t: TestContext, groups = false) {
   const client = {
     isConnected: true,
     getLastServerInfoMessage: () => ({ serverId: "server-a" }),
-    fetchWorkspaces: async (options: {
-      filter?: { idPrefix?: string };
-      page?: { cursor?: string };
-    }) => {
-      if (options.filter?.idPrefix)
-        return { entries: entries.filter((e) => e.id === options.filter?.idPrefix) };
+    fetchWorkspace: async (id: string) => entries.find((e) => e.id === id) ?? null,
+    // Listing may ignore idPrefix. Only the catalog needs to follow its pages.
+    fetchWorkspaces: async (options: { page?: { cursor?: string } }) => {
       return options.page?.cursor
         ? { entries: entries.slice(1) }
         : { entries: entries.slice(0, 1), pageInfo: { hasMore: true, nextCursor: "2" } };
@@ -301,8 +298,8 @@ test("private continuation instructions stay with the current agent even if a wo
 
 test("private /task creates a fresh parallel agent per root without changing the default or replaying on restart", async (t) => {
   const f = fixture(t);
-  f.agents.set("default", { agentId: "default", workspaceId: "a", title: "Owner", labels: {} });
-  f.entries[0]!.status = "running";
+  f.agents.set("default", { agentId: "default", workspaceId: "b", title: "Owner", labels: {} });
+  f.entries[1]!.status = "running";
   const input = (id: string, text: string) => ({
     messageId: id,
     conversation: id,
@@ -336,7 +333,7 @@ test("private /task creates a fresh parallel agent per root without changing the
       (s) => s.agent === id && s.text.includes("check PR 1") && !s.text.includes("/task"),
     ),
   );
-  assert.equal(f.agents.get(id)?.workspaceId, "a");
+  assert.equal(f.agents.get(id)?.workspaceId, "b");
   assert.equal(f.agents.get(id)?.providerOptions?.sandbox_mode, "read-only");
   assert.equal(f.created, 2);
   f.response.text = "first";
