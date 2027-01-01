@@ -1,4 +1,3 @@
-import { pluginAction } from "./helpers.js";
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -9,7 +8,7 @@ import type { BridgeContext } from "../server/actions.js";
 import { normalizeEvent } from "../server/inbound.js";
 import { Store } from "../server/store.js";
 import { Worker } from "../server/worker.js";
-import { config, event, identity } from "./helpers.js";
+import { config, event, identity, pluginAction, seedPrivateIdentity } from "./helpers.js";
 
 test("two auto-attached sessions send with the same key and receive only their own quoted replies", async (t) => {
   const dir = mkdtempSync(join(tmpdir(), "feishu-bridge-"));
@@ -334,7 +333,7 @@ test("proactive sends require a live authorized workspace at admission and again
         store.retry(id, 0, "timeout", true);
       }
       if (scenario === "moved") live = { ...live, workspaceId: "other" };
-      if (scenario === "private") store.reserveAssistant("private", "owner", "alice");
+      if (scenario === "private") seedPrivateIdentity(dir, "alice");
       let sent = 0;
       const worker = new Worker(
         cfg,

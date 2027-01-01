@@ -1,7 +1,23 @@
 import assert from "node:assert/strict";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { executeAction, type BridgeContext, type Action } from "../server/actions.js";
 import { configSchema, type Config } from "../server/config.js";
 import type { AgentIdentity } from "../server/source.js";
+export function seedPrivateIdentity(dir: string, agent: string, workspace: string | null = null) {
+  const db = new DatabaseSync(join(dir, "bridge.sqlite"));
+  try {
+    db.prepare("INSERT INTO private_assistants VALUES(?,?,?,?)").run(
+      agent,
+      "retired-route",
+      "ou_person",
+      workspace,
+    );
+  } finally {
+    db.close();
+  }
+}
+
 export function identity(agentId = "agent-a"): AgentIdentity {
   return {
     serverId: "server-a",

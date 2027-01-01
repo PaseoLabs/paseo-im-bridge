@@ -22,7 +22,7 @@ import { Feishu } from "../server/feishu.js";
 import { feishuSource, humanDirectMessage, savePairing } from "../server/feishu-setup.js";
 import { loadConfig, configSchema, stableAgentId } from "../server/config.js";
 import { Store, acquireLease } from "../server/store.js";
-import { config, identity, event } from "./helpers.js";
+import { config, identity, event, seedPrivateIdentity } from "./helpers.js";
 
 import { findSvgIconProblem } from "@getpaseo/plugin";
 import { bridgeIcon } from "../client/brand.js";
@@ -311,12 +311,7 @@ test("private identities stay isolated and old commands cannot start or redirect
   });
   const ledger = new Store(dir, stateIdentity(configured));
   ledger.close();
-  const { DatabaseSync } = await import("node:sqlite");
-  const dbSeed = new DatabaseSync(join(dir, "bridge.sqlite"));
-  dbSeed
-    .prepare("INSERT INTO private_assistants VALUES(?,?,?,?)")
-    .run("retired", "retired-route", "ou_person", "secret-workspace");
-  dbSeed.close();
+  seedPrivateIdentity(dir, "retired", "secret-workspace");
   let receive: ((input: unknown) => void) | undefined;
   t.mock.method(Paseo.prototype, "connect", async () => {});
   t.mock.method(Feishu.prototype, "start", async (accept: (input: unknown) => void) => {
