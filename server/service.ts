@@ -85,6 +85,7 @@ export interface BridgeService {
   context: BridgeContext;
   diagnose(): ReturnType<typeof diagnoseConnection>;
   restoreSession(ticket: string): Promise<boolean>;
+  canArchiveTasks(): boolean;
   taskArchive(
     route: string,
     tickets?: string[],
@@ -424,7 +425,9 @@ export async function startService(
       describeAgent: (agentId) => agent.describe(agentId),
       describeTaskWorkspace: (agentId, workspaceId, projectId) =>
         agent.describeTaskWorkspace(agentId, workspaceId, projectId),
-      validateReply: (route, id, conversation) => messages.validateReply(route, id, conversation),
+      validateReply: async (route, id, conversation) => {
+        await messages.validateReply(route, id, conversation);
+      },
     };
     timer = setInterval(tick, 1000);
     tick();
@@ -435,6 +438,7 @@ export async function startService(
       groups,
       diagnose: () => diagnoseConnection(config, messages, agent),
       restoreSession: (ticket) => agent.restoreSession(ticket, signal),
+      canArchiveTasks: () => agent.taskArchive.supported(),
       taskArchive: (route, tickets) => agent.taskArchive.run(route, tickets, signal),
       groupName: (chatId) => messages.groupName(chatId),
     };

@@ -87,6 +87,7 @@ export class FeishuRuntime implements ChannelRuntime {
 
   snapshot() {
     const ctx = this.current?.context;
+    const canArchive = this.current?.canArchiveTasks() ?? false;
     return {
       channel: this.id,
       domain: this.config.feishu.domain,
@@ -125,7 +126,7 @@ export class FeishuRuntime implements ChannelRuntime {
           queued: (counts["inbox.queued"] ?? 0) + (counts["outbox.queued"] ?? 0),
           attention: issues.length,
           hasActivity: Object.values(counts).some((n) => n > 0),
-          canManageTasks: !!ctx && supportsNewTask(route),
+          canManageTasks: canArchive && supportsNewTask(route),
           issues: issues.slice(0, 5).map((item) => ({
             state: String(item.state),
             direction: String(item.direction),

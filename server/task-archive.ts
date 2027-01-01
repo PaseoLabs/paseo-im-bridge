@@ -43,6 +43,21 @@ export class TaskArchive {
     private verified: () => HostClient,
   ) {}
 
+  private supportedClient() {
+    const client = this.verified();
+    const features = client.getLastServerInfoMessage()?.features;
+    return features?.agentMessageQueue && features.unarchiveAgent ? client : undefined;
+  }
+
+  supported(): boolean {
+    try {
+      return !!this.supportedClient();
+    } catch {
+      // The host can disconnect while the settings page is open.
+      return false;
+    }
+  }
+
   private owned(route: Route, t: Task, agent: HostAgent) {
     if (
       !this.config.routes.includes(route) ||
@@ -127,10 +142,8 @@ export class TaskArchive {
     signal: AbortSignal,
   ): Promise<ArchiveResult> {
     const route = this.config.routes.find((r) => r.id === id);
-    const client = this.verified();
-    const features = client.getLastServerInfoMessage()?.features;
-    if (!route || !features?.agentMessageQueue || !features.unarchiveAgent || signal.aborted)
-      throw Error("archive_unavailable");
+    const client = this.supportedClient();
+    if (!route || !client || signal.aborted) throw Error("archive_unavailable");
     for (const [key, p] of this.previews) if (p.expires <= Date.now()) this.previews.delete(key);
     const result: ArchiveResult = { items: [], archived: 0, skipped: 0 };
     if (!tickets) {

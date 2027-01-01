@@ -918,7 +918,9 @@ export class Store {
   replyOrigin(routeId: string, messageId: string) {
     const row = this.db
       .prepare(
-        "SELECT reply_origin FROM inbox WHERE route_id=? AND message_id=? AND conversation=message_id AND private_receipt=1",
+        `SELECT COALESCE(i.reply_origin,d.firstMessage) AS reply_origin FROM inbox i
+         LEFT JOIN shared_dms d ON d.id=i.route_id AND d.sender=i.sender_id AND i.detached=1 AND i.state='routed'
+         WHERE i.route_id=? AND i.message_id=? AND i.conversation=i.message_id AND i.private_receipt=1`,
       )
       .get(routeId, messageId);
     return typeof row?.reply_origin === "string" ? row.reply_origin : undefined;
@@ -927,7 +929,9 @@ export class Store {
   // belong to the task that requested them, including after a process restart.
   private topicForReceipt(routeId: string, receipt: string) {
     const origin = this.replyOrigin(routeId, receipt);
-    return origin && this.independentTask(routeId, origin) ? origin : receipt;
+    return origin && (this.independentTask(routeId, origin) || this.isDirectRoot(routeId, origin))
+      ? origin
+      : receipt;
   }
   conversationForMessage(routeId: string, messageId: string): string | undefined {
     const incoming = this.db
@@ -942,9 +946,12 @@ export class Store {
       .get(routeId, messageId) as { conversation: string | null } | undefined;
     return outgoing ? this.topicForReceipt(routeId, outgoing.conversation ?? messageId) : undefined;
   }
-  privateThread(routeId: string, conversation: string | null): boolean {
+  privateThread(routeId: string, conversation: string | null, inThread = false): boolean {
     if (!conversation) return false;
     conversation = this.topicForReceipt(routeId, conversation);
+    // The default DM agent spans the main chat and any manually opened topics.
+    // A historical thread on this agent says nothing about today's reply target.
+    if (this.isDirectRoot(routeId, conversation)) return inThread;
     return !!(
       this.independentTask(routeId, conversation) ||
       this.workspacePin(routeId, conversation) ||

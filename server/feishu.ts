@@ -764,7 +764,11 @@ export class Feishu implements MessagePort {
     if (text.length > maxText) throw new DeliveryError("permanent", "media_limit_exceeded");
     return { ...quote, text };
   }
-  async validateReply(route: Route, messageId: string, conversation: string | null): Promise<void> {
+  async validateReply(
+    route: Route,
+    messageId: string,
+    conversation: string | null,
+  ): Promise<boolean> {
     const response = await this.client.im.v1.message.get({ path: { message_id: messageId } });
     if (response.code !== 0) throw apiFailure(response.code);
     const message = response.data?.items?.find((item) => item.message_id === messageId);
@@ -793,6 +797,7 @@ export class Feishu implements MessagePort {
     ) {
       throw new DeliveryError("permanent", "reply_target_not_authorized");
     }
+    return Boolean(message.thread_id);
   }
   private async documentContent(delivery: Delivery, path: string): Promise<string> {
     if (!delivery.replyTo || !delivery.conversation || delivery.source.kind !== "agent")
@@ -875,9 +880,10 @@ export class Feishu implements MessagePort {
       if (delivery.source.kind === "legacy")
         throw new DeliveryError("permanent", "legacy_source_unverified");
       this.checkOutput(delivery);
+      let inThread = false;
       if (delivery.replyTo) {
         validating = true;
-        await this.validateReply(route, delivery.replyTo, delivery.conversation);
+        inThread = await this.validateReply(route, delivery.replyTo, delivery.conversation);
         validating = false;
         this.checkOutput(delivery);
       }
@@ -994,7 +1000,7 @@ export class Feishu implements MessagePort {
               reply_in_thread:
                 route.chatType === "group"
                   ? delivery.conversation !== GROUP_CHAT
-                  : this.store.privateThread(route.id, delivery.conversation),
+                  : this.store.privateThread(route.id, delivery.conversation, inThread),
             },
           })
         : await this.client.im.v1.message.create({

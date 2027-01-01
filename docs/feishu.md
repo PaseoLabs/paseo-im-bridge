@@ -213,7 +213,7 @@ The plugin checks the caller when accepting a post and again before delivery. Re
 
 ## Manage separate tasks
 
-Open **Connections** and expand **Manage separate tasks** under the chat that received a `/task` request. Check each topic ID, time and session before selecting one or more agents. Choose **Archive selection** and confirm within five minutes. Refresh for the next ten.
+Task management requires a connected host with agent queues and session restoration. Open **Connections** and expand **Manage separate tasks** under the chat that received a `/task` request. Check each topic ID, time and session before selecting one or more agents. Choose **Archive selection** and confirm within five minutes. Refresh for the next ten.
 
 Only idle agents with confirmed replies are eligible. The bridge skips active work, pending approvals, queued messages, uncertain deliveries and agents with unarchived children. It checks again at confirmation. Avoid starting work in the selected sessions while confirming. There is no automatic cleanup.
 

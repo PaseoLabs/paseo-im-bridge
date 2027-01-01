@@ -1451,6 +1451,80 @@ test("shared DM survives first commands, legacy unbound roots and group-only edi
   assert.notEqual(fresh.route.id, follow.route.id);
 });
 
+test("individual DM card replies validate against the same session without making ordinary replies threaded", async (t) => {
+  const { cfg, dir } = fixture(t);
+  const config = configSchema.parse({
+    ...cfg,
+    routes: [],
+    groupDefaults: { ...groupDefaults, direct: true },
+  });
+  const store = new Store(dir, "threaded-dm");
+  t.after(() => store.close());
+  const groups = new AutoGroups(config, store);
+  const transport = new Feishu(config, "unused", () => {}, store);
+  const messages = new Map();
+  const flags: boolean[] = [];
+  t.mock.method(transport.client.im.v1.message, "get", async ({ path }) => ({
+    code: 0,
+    data: { items: [messages.get(path.message_id)] },
+  }));
+  t.mock.method(transport.client.im.v1.message, "reply", async ({ data, path }) => {
+    flags.push(data.reply_in_thread!);
+    return { code: 0, data: { message_id: "om_out_" + path.message_id, chat_id: "oc_dm" } };
+  });
+  const receive = (message_id: string, text: string, refs = {}) => {
+    const e = event();
+    const message = {
+      ...e.message,
+      chat_type: "p2p",
+      chat_id: "oc_dm",
+      mentions: [],
+      message_id,
+      content: JSON.stringify({ text }),
+      ...refs,
+    };
+    messages.set(message_id, message);
+    return groups.normalize({ ...e, message }, "ou_self", (r, id, thread) =>
+      thread ? store.activeConversation(r, id, true) : store.conversationForMessage(r, id),
+    )!;
+  };
+  const deliver = async (id: string, text: string, refs = {}) => {
+    const { route, incoming } = receive(id, text, refs);
+    const command = commandKey(route, incoming);
+    const task = newTaskInput(route, incoming);
+    let key = "result:" + id + ":0";
+    if (command && !task) {
+      key = command;
+      store.acceptCommand(incoming, key);
+    } else {
+      store.accept(task ?? incoming);
+      const agent =
+        task || store.independentTask(route.id, incoming.conversation)
+          ? "agent-task"
+          : "agent-default";
+      store.bind(route.id, incoming.conversation, agent);
+      store.setJob(id, "running", agent, "anchor");
+      store.complete(store.getJob(id)!, ["ok"], identity(agent));
+    }
+    const part = store.delivery(key)!;
+    const sent = await transport.send(route, { ...part, text: "reply" }, id);
+    assert.equal(typeof sent, "string");
+    store.sent(key, String(sent));
+    return incoming.conversation;
+  };
+  await deliver("om_help", "/help");
+  assert.equal(
+    await deliver("om_quote", "question", { parent_id: "om_out_om_help", root_id: "om_help" }),
+    "direct-chat",
+  );
+  await deliver("om_topic", "more", { root_id: "om_quote", thread_id: "omt_discuss" });
+  await deliver("om_new", "ordinary");
+  await deliver("om_task", "/task inspect");
+  await deliver("om_status", "/status", { root_id: "om_task" });
+  assert.equal(await deliver("om_more", "continue", { parent_id: "om_out_om_status" }), "om_task");
+  assert.deepEqual(flags, [false, false, true, false, true, true, true]);
+});
+
 test("first ever shared DM can be a task without capturing future standalone messages", (t) => {
   const { cfg, dir } = fixture(t);
   const db = new Store(dir, "shared-dm");
@@ -1537,11 +1611,12 @@ test("group help and task commands stay scoped to the caller and archived topics
     archivedAt: null as string | null,
   };
   let archives = 0;
+  const features = { agentMessageQueue: true, unarchiveAgent: true };
   Reflect.set(port, "client", {
     isConnected: true,
     getLastServerInfoMessage: () => ({
       serverId: config.paseo.serverId,
-      features: { agentMessageQueue: true, unarchiveAgent: true },
+      features,
     }),
     fetchAgent: async () => ({ agent }),
     fetchAgents: async () => ({ entries: [] }),
@@ -1555,6 +1630,20 @@ test("group help and task commands stay scoped to the caller and archived topics
   });
   const run = (tickets?: string[]) =>
     port.taskArchive.run(route.id, tickets, new AbortController().signal);
+  const runtime = new FeishuRuntime(config, "unused", () => {});
+  Reflect.set(runtime, "current", {
+    context: { config, store, ready: () => true },
+    groups: { list: () => [] },
+    canArchiveTasks: () => port.taskArchive.supported(),
+  });
+  const canManage = () => runtime.snapshot().routes.find((r) => r.id === route.id)?.canManageTasks;
+  for (const key of ["agentMessageQueue", "unarchiveAgent"] as const) {
+    features[key] = false;
+    assert.equal(canManage(), false);
+    await assert.rejects(run(), /archive_unavailable/);
+    features[key] = true;
+  }
+  assert.equal(canManage(), true);
   assert.deepEqual((await run()).items, []);
   store.sent("result:om_clean:0", "om_reply");
   assert.match(ask("我的任务")!, /已回复 · inspect PR/);
