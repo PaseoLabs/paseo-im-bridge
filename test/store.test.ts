@@ -1,3 +1,4 @@
+import { groupNotice } from "../server/chat-commands.js";
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -556,4 +557,186 @@ test("retry-dispatch restores private feedback even when no card was opened", (t
   assert.equal(store.attention("team")[0]?.recovery, "retry-dispatch");
   assert.equal(store.retryDispatch("om_private"), true);
   assert.equal(store.pendingFeedback()[0]?.id, "om_private");
+});
+
+test("legacy groups retain topic mode and a mode change survives reopening", (t) => {
+  const { store, dir } = fixture(t);
+  store.close();
+  const legacy = new DatabaseSync(join(dir, "bridge.sqlite"));
+  legacy.exec(
+    "ALTER TABLE auto_groups DROP COLUMN mode; INSERT INTO auto_groups VALUES('oc_old','r','p','active',NULL)",
+  );
+  legacy.close();
+  const db = new Store(dir, "app:tenant:server:18767");
+  const [old] = db.autoGroups();
+  assert.equal(old!.mode, "thread");
+  db.putGroup({ ...old!, mode: "chat" });
+  db.close();
+  const next = new Store(dir, "app:tenant:server:18767");
+  assert.deepEqual({ ...next.autoGroups()[0] }, { ...old, mode: "chat" });
+  next.close();
+});
+test("group questions stay separate and a status request cannot suppress a task answer", (t) => {
+  const { store } = fixture(t);
+  const first = { ...incoming("om_a"), conversation: "group-chat" };
+  store.accept(first);
+  store.bind("team", "group-chat", "agent-a");
+  store.setJob("om_a", "running", "agent-a", "anchor");
+  const active = store.getJob("om_a")!;
+  store.accept({ ...first, messageId: "om_b", senderId: "ou_other" });
+  assert.deepEqual(store.pendingInputs(active), []);
+  assert.equal(store.hasPendingSuccessor(active), false);
+  store.complete(active, ["first"], identity());
+  store.accept({ ...first, messageId: "om_c" });
+  assert.equal(store.outputFence("team", "group-chat", "om_a", "agent-a"), undefined);
+  assert.equal(store.outputFence("team", "group-chat", "om_a", "other"), "newer_topic_input");
+  assert.equal(store.delivery("result:om_a:0")?.state, "queued");
+  const task = {
+    ...incoming("om_task"),
+    text: "/task check",
+    newTask: true as const,
+    detached: true as const,
+  };
+  store.accept(task);
+  store.setJob("om_task", "running", "agent-b", "anchor");
+  assert.equal(
+    store.pendingFeedback().some((f) => f.id === "om_task"),
+    true,
+  );
+  store.groupNotice({ ...task, messageId: "om_q", text: "/status" }, "running");
+  assert.equal(store.currentFeedback("om_task", "running"), true);
+  assert.equal(store.outputFence("team", "om_task", "om_task", "agent-b"), undefined);
+  assert.equal(store.conversationForMessage("team", "om_q"), "om_task");
+});
+
+test("upgrade isolates an ambiguous group reply without releasing its tail or bypassing topic ordering", (t) => {
+  const { store, dir } = fixture(t);
+  for (const id of ["first", "next", "topic"]) {
+    const conversation = id === "topic" ? id : "group-chat";
+    store.accept({ ...incoming(id), conversation });
+    store.setJob(id, "running", "agent-a", "anchor");
+    store.complete(store.getJob(id)!, ["one", "two"], identity());
+  }
+  assert.deepEqual(
+    store.due().map((d) => d.id),
+    ["result:first:0"],
+  );
+  store.sending("result:first:0");
+  assert.deepEqual(store.due(), []);
+  store.close();
+  const legacy = new DatabaseSync(join(dir, "bridge.sqlite"));
+  legacy.exec("UPDATE outbox SET state='unknown',error='lost' WHERE id='result:first:0'");
+  legacy.close();
+  const reopened = new Store(dir, "app:tenant:server:18767");
+  t.after(() => reopened.close());
+  assert.equal(reopened.delivery("result:first:0")?.state, "unknown");
+  assert.equal(reopened.delivery("result:first:1")?.state, "superseded");
+  assert.equal(reopened.deliveryBlocked("team", "group-chat"), false);
+  for (const part of [0, 1]) {
+    const id = "result:next:" + part;
+    assert.deepEqual(
+      reopened.due().map((d) => d.id),
+      [id],
+    );
+    reopened.sent(id, "ack-" + part);
+  }
+  reopened.deliveryFailed("result:topic:0", "unknown", "lost");
+  assert.equal(reopened.deliveryBlocked("team", "topic"), true);
+  assert.deepEqual(reopened.due(), []);
+  assert.equal(reopened.delivery("result:topic:1")?.state, "queued");
+});
+
+test("group commands show the latest follow-up receipt and bypass a blocked task", (t) => {
+  const { store } = fixture(t);
+  const root = {
+    ...incoming("om_task"),
+    newTask: true as const,
+    detached: true as const,
+    text: "/task review PR",
+  };
+  const query = { ...incoming("om_status"), conversation: root.messageId, text: "/status" };
+  const list = { ...query, text: "/tasks", conversation: "group-chat" };
+  store.accept(root);
+  store.setJob(root.messageId, "running", "agent-a", "anchor");
+  store.complete(store.getJob(root.messageId)!, ["first", "last"], identity());
+  store.sent("result:om_task:0", "om_a");
+  assert.match(groupNotice(store, query)!, /答复发送中 · review PR/);
+  assert.match(groupNotice(store, list, true)!, /Sending reply/);
+  store.sent("result:om_task:1", "om_b");
+  assert.match(groupNotice(store, list)!, /已回复/);
+  assert.match(groupNotice(store, query, true)!, /Replied/);
+  store.accept({ ...query, messageId: "om_more", text: "follow-up" });
+  store.setJob("om_more", "running", "agent-a", "anchor");
+  store.complete(store.getJob("om_more")!, ["more"], identity());
+  store.deliveryFailed("result:om_more:0", "unknown", "lost");
+  assert.match(groupNotice(store, list)!, /答复投递待核对 · review PR/);
+  assert.match(groupNotice(store, query, true)!, /Delivery unconfirmed/);
+  store.groupNotice(query, groupNotice(store, query)!);
+  assert.deepEqual(
+    store.due().map((d) => d.id),
+    ["group-info:om_status"],
+  );
+  assert.equal(store.delivery("result:om_more:0")?.state, "unknown");
+  assert.equal(store.deliveryBlocked("team", root.messageId), true);
+  assert.doesNotMatch(groupNotice(store, { ...list, senderId: "ou_other" })!, /review PR/);
+});
+
+test("archiving waits for the retry receipt after restart and recognizes older confirmed parts", (t) => {
+  const { store, dir } = fixture(t);
+  const root = { ...incoming("om_restart"), newTask: true as const, detached: true as const };
+  store.accept(root);
+  store.bind("team", root.messageId, "agent-a");
+  store.setJob(root.messageId, "running", "agent-a", "anchor");
+  store.complete(store.getJob(root.messageId)!, ["reply"], identity());
+  const part = "result:om_restart:0";
+  store.sending(part);
+  store.close();
+  const reopened = new Store(dir, "app:tenant:server:18767");
+  try {
+    assert.equal(reopened.delivery(part)?.writeUnconfirmed, true);
+    assert.equal(reopened.finishedTasks("team").length, 0);
+    reopened.sending(part);
+    reopened.sent(part, "om_ack");
+    assert.equal(reopened.finishedTasks("team").length, 1);
+  } finally {
+    reopened.close();
+  }
+  const legacy = new DatabaseSync(join(dir, "bridge.sqlite"));
+  try {
+    legacy.prepare("UPDATE outbox SET write_unconfirmed=1 WHERE id=?").run(part);
+  } finally {
+    legacy.close();
+  }
+  const upgraded = new Store(dir, "app:tenant:server:18767");
+  try {
+    assert.equal(upgraded.finishedTasks("team").length, 1);
+  } finally {
+    upgraded.close();
+  }
+});
+
+test("a retry stays pending until Feishu acknowledges the same reply", (t) => {
+  const { store } = fixture(t);
+  const root = {
+    ...incoming("om_retry"),
+    newTask: true as const,
+    detached: true as const,
+    text: "/task review PR",
+  };
+  store.accept(root);
+  store.setJob(root.messageId, "running", "agent-a", "anchor");
+  store.complete(store.getJob(root.messageId)!, ["answer"], identity());
+  const id = "result:om_retry:0";
+  store.sending(id);
+  store.retry(id, 0, "timeout", true);
+  const query = { ...root, text: "/status" };
+  assert.match(groupNotice(store, query)!, /答复发送中/);
+  store.sending(id);
+  store.sent(id, "om_ack");
+  assert.match(groupNotice(store, query)!, /已回复/);
+  const stop = { ...incoming("om_stop"), conversation: root.messageId, text: "/stop" };
+  store.accept(stop);
+  store.idleStop(store.getJob(stop.messageId)!, null);
+  store.sent("not_running:om_stop", "om_idle");
+  assert.match(groupNotice(store, query)!, /停止请求已处理/);
 });

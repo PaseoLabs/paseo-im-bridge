@@ -11,15 +11,16 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { z } from "zod";
 import type { Command, Management, Result } from "../shared/connect.js";
+import { profiles } from "./profiles.js";
 import { configSchema } from "./config.js";
 import { groupWorkspaces, privateAgents } from "./destinations.js";
-import { feishuSource, savePairing } from "./feishu-setup.js";
+import { feishuSource, savePairing, groupShape, type SharedTarget } from "./feishu-setup.js";
 import { Verification } from "./pairing.js";
 import { createHostClient } from "./host.js";
 import { configurationPath } from "./plugin-config.js";
 
 import { localHost } from "./local-host.js";
-const standard = () => join(homedir(), ".config", "paseo-im-bridge", "config.json");
+export const standard = () => join(homedir(), ".config", "paseo-im-bridge", "config.json");
 // Only round-trip the exact subset produced by our wizard. Never serialize the
 // normalized runtime schema: it adds defaults, resolved paths and managed IDs.
 const editable = z
@@ -49,15 +50,7 @@ const editable = z
           .strict(),
       )
       .max(1),
-    groupDefaults: z
-      .object({
-        workspaceId: z.string(),
-        cwd: z.string(),
-        ownerId: z.string(),
-        requireConfirmation: z.boolean(),
-      })
-      .strict()
-      .optional(),
+    groupDefaults: groupShape.extend({ ownerId: z.string() }).strict().optional(),
   })
   .strict()
   .refine(
@@ -76,7 +69,15 @@ export function describe(file: string, standardPath = standard()): Management {
   const info = {
     app: config.feishu.appId.slice(-6),
     ...(dm?.kind === "existing" ? { agent: dm.agentId } : {}),
-    ...(config.groupDefaults ? { workspace: config.groupDefaults.workspaceId } : {}),
+    ...(config.groupDefaults
+      ? {
+          workspace: config.groupDefaults.workspaceId,
+          profile: config.groupDefaults.profile,
+          direct: config.groupDefaults.direct,
+          disableGroups: config.groupDefaults.disableGroups,
+          memberIds: config.groupDefaults.memberIds,
+        }
+      : {}),
   };
   if (
     !expected ||
@@ -84,7 +85,7 @@ export function describe(file: string, standardPath = standard()): Management {
     existsSync(join(dirname(file), "compatibility.json")) ||
     !editable.safeParse(data).success
   )
-    return { kind: "advanced", ...info };
+    return { kind: "advanced", ...info, revision: digest(raw) };
   return { kind: "simple", ...info, revision: digest(raw) };
 }
 
@@ -92,7 +93,7 @@ export function revise(
   file: string,
   revision: string,
   agent: string | null,
-  group: { workspaceId: string; cwd: string; requireConfirmation: boolean } | undefined,
+  group: SharedTarget | undefined,
 ) {
   const raw = readFileSync(file, "utf8");
   if (digest(raw) !== revision) throw new Error("conflict");
@@ -128,7 +129,7 @@ async function catalog() {
   const { serverId: host, url } = localHost();
   const silent = () => {};
   const client = createHostClient(url, {
-    clientId: "im-bridge-settings",
+    clientId: "im-bridge-settings-" + randomUUID(),
     clientType: "cli",
     reconnect: { enabled: false },
     connectTimeoutMs: 5000,
@@ -137,11 +138,12 @@ async function catalog() {
   try {
     await client.connect();
     if (client.getLastServerInfoMessage()?.serverId !== host) throw new Error("wrong_host");
-    const [agents, workspaces] = await Promise.all([
+    const [agents, workspaces, roles] = await Promise.all([
       privateAgents(client),
       groupWorkspaces(client),
+      profiles(client).catch(() => []),
     ]);
-    return { host, url, agents, workspaces };
+    return { host, url, agents, workspaces, roles: roles.map((row) => row.ref) };
   } finally {
     await client.close();
   }
@@ -166,6 +168,9 @@ export class Connections {
     private standardPath = standard(),
     private current = configurationPath,
   ) {}
+  get pendingApp() {
+    return this.pending?.appId;
+  }
   cancel() {
     const old = this.pending;
     this.pending = undefined;
@@ -183,6 +188,7 @@ export class Connections {
     management: Management,
     canChange: () => boolean,
     apply: () => Promise<void>,
+    available: (id: string) => boolean = () => true,
   ): Promise<Result> {
     if (this.stopped) return failure("busy");
     if (cmd.action === "cancel") {
@@ -194,10 +200,11 @@ export class Connections {
     this.busy = true;
     try {
       if (cmd.action === "options") {
-        const { agents, workspaces } = await this.choices();
+        const { agents, workspaces, roles } = await this.choices();
         return {
           state: "options",
-          agents,
+          profiles: roles,
+          agents: agents.filter((a) => available(a.id)),
           workspaces: workspaces.map(({ id, label }) => ({ id, label })),
         };
       }
@@ -237,7 +244,7 @@ export class Connections {
           return failure("expired");
       } else if (!cmd.revision || cmd.revision !== management.revision || cmd.session)
         return failure("conflict");
-      const { agents, workspaces, host, url } = await this.choices();
+      const { agents, workspaces, host, url, roles } = await this.choices();
       const { agent, workspace, confirm } = cmd.target;
       const selected = workspaces.find((w) => w.id === workspace);
       if (
@@ -246,9 +253,33 @@ export class Connections {
         (workspace && (!selected || selected.label !== cmd.target.workspaceLabel))
       )
         return failure("target");
-      const group = selected
-        ? { workspaceId: selected.id, cwd: selected.cwd, requireConfirmation: confirm }
+      const { profile, direct, disableGroups, memberIds } = cmd.target;
+      if (
+        (direct && agent) ||
+        (disableGroups && !direct) ||
+        (!selected && (direct || profile || memberIds?.length)) ||
+        (profile &&
+          !roles.some(
+            (p) =>
+              p.id === profile.id &&
+              p.revision === profile.revision &&
+              p.name === profile.name &&
+              p.provider === profile.provider,
+          ))
+      )
+        return failure("target");
+      const group: SharedTarget | undefined = selected
+        ? {
+            workspaceId: selected.id,
+            cwd: selected.cwd,
+            requireConfirmation: confirm,
+            ...(profile ? { profile } : {}),
+            ...(direct ? { direct: true } : {}),
+            ...(disableGroups ? { disableGroups: true } : {}),
+            ...(memberIds?.length ? { access: "members", memberIds: [...new Set(memberIds)] } : {}),
+          }
         : undefined;
+      if (agent && !available(agent)) return failure("target");
       if (this.stopped || !canChange()) return failure("busy");
       if (management.kind === "new") {
         if (!pending || this.pending !== pending || !pending.verification.owner || !fresh())

@@ -18,6 +18,8 @@ const idempotencyKey = z
 export function registerFeishuTools(
   server: PluginServerContext,
   source: FeishuRuntime | (() => FeishuRuntime | undefined),
+  resolve?: (agentId: string) => FeishuRuntime | undefined,
+  hasConnections?: () => boolean,
 ) {
   const current = () => (typeof source === "function" ? source() : source);
   type Routes = FeishuRuntime["config"]["routes"];
@@ -30,7 +32,7 @@ export function registerFeishuTools(
       .join("; ");
 
   function call(context: AgentToolContext, group: string | undefined, action: Action) {
-    const runtime = current();
+    const runtime = resolve ? resolve(context.agent.id) : current();
     if (!runtime) return { isError: true, text: "Bridge unavailable" };
     return runtime.invoke(context.agent.id, group, action, context.signal);
   }
@@ -145,12 +147,12 @@ export function registerFeishuTools(
 
   return server.addHook("agent.open.before", async ({ request }) => {
     const runtime = current();
-    if (!runtime) return;
-    const routes = runtime.config.routes.filter((r) => r.reviewers !== undefined);
+    const routes = runtime?.config.routes.filter((r) => r.reviewers !== undefined) ?? [];
     if (
       !routes.length &&
-      !runtime.config.groupDefaults &&
-      !runtime.config.routes.some((r) => r.chatType === "p2p" && r.agent?.kind === "existing")
+      !hasConnections?.() &&
+      !runtime?.config.groupDefaults &&
+      !runtime?.config.routes.some((r) => r.chatType === "p2p" && r.agent?.kind === "existing")
     )
       return;
     if (request.purpose === "interactive" && request.workspaceId) {

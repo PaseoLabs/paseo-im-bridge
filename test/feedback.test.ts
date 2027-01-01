@@ -590,3 +590,32 @@ test("live edit failures skip old frames without delaying the newest progress", 
   assert.match(events.at(-1)!, /验证/);
   assert.equal(store.pendingFeedback()[0]?.attempts, 0);
 });
+
+test("private milestones share a live card with steps, with independent group visibility", async (t) => {
+  const { cfg, store, port, events } = fixture(t);
+  const route = cfg.routes[0]!;
+  cfg.hidePrivateProgressDetails = false;
+  cfg.hideProgressDetails = true;
+  store.matchProgress("om_a", 1234, "workspace-agent-a", "修改文件", "构建完成");
+  const feedback = new TaskFeedback(
+    cfg,
+    store,
+    port,
+    () => {},
+    () => true,
+    async () => "🔵 验证\n已完成 0/1 步",
+  );
+  await feedback.tick();
+  assert.doesNotMatch(events.join(" "), /验证|修改文件|构建完成/);
+  route.chatType = "p2p";
+  await feedback.tick();
+  assert.match(events.at(-1)!, /构建完成\n\n🔵 验证/);
+  cfg.hidePrivateProgressDetails = true;
+  cfg.hideProgressDetails = false;
+  await feedback.tick();
+  assert.doesNotMatch(events.at(-1)!, /验证|修改文件|构建完成/);
+  route.chatType = "group";
+  await feedback.tick();
+  assert.match(events.at(-1)!, /验证/);
+  assert.doesNotMatch(events.at(-1)!, /构建完成/);
+});

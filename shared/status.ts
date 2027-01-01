@@ -5,8 +5,18 @@ import { z } from "zod";
 export const preferences = defineSettings({
   id: "feedback",
   scope: "host",
-  version: 1,
-  schema: z.object({ hideProgressDetails: z.boolean().default(true) }),
+  version: 2,
+  schema: z.object({
+    hidePrivateProgressDetails: z.boolean().default(false),
+    hideProgressDetails: z.boolean().default(true),
+  }),
+  migrate(values, version) {
+    if (version !== 1) throw new Error("Unsupported feedback preferences");
+    const { hideProgressDetails } = z
+      .object({ hideProgressDetails: z.boolean().default(true) })
+      .parse(values);
+    return { hideProgressDetails, hidePrivateProgressDetails: hideProgressDetails };
+  },
 });
 
 const issue = z.object({
@@ -25,9 +35,15 @@ const route = z.object({
   active: z.number(),
   queued: z.number(),
   attention: z.number(),
+  hasActivity: z.boolean().optional(),
+  canManageTasks: z.boolean().optional(),
   issues: z.array(issue),
 });
+const connection = z.string().min(1).max(64).optional();
 const channel = z.object({
+  connection,
+  management: management.optional(),
+  disabled: z.boolean().optional(),
   channel: z.string(),
   domain: z.string().optional(),
   state: z.string(),
@@ -44,6 +60,7 @@ const channel = z.object({
           id: z.string(),
           chatId: z.string(),
           name: z.string().optional(),
+          mode: z.enum(["chat", "thread"]).optional(),
           state: z.enum(["active", "blocked", "pending"]),
         }),
       ),
@@ -65,11 +82,17 @@ export const statusRpc = defineRpc({
 // Owner-only RPC. The host defaults an omitted permission set to daemon.manage.
 export const groupRpc = defineRpc({
   name: "bridge.group",
-  input: z.object({ id: z.string(), action: z.enum(["approve", "block", "restore"]) }).strict(),
+  input: z
+    .object({
+      connection,
+      id: z.string(),
+      action: z.enum(["approve", "block", "restore", "chat", "thread"]),
+    })
+    .strict(),
   output: z.object({ changed: z.boolean() }),
 });
 
-// Keep host identifiers, credentials and upstream errors out of diagnostic responses.
+// The settings UI receives a display label and a one-time confirmation, never raw host errors or credentials.
 const probe = z.enum(["ok", "failed", "unknown"]);
 export const diagnosis = z.discriminatedUnion("state", [
   z.object({ state: z.literal("unconfigured") }),
@@ -82,6 +105,10 @@ export const diagnosis = z.discriminatedUnion("state", [
     permissions: probe,
     missing: z.array(z.string()),
     sessions: probe.optional(),
+    archived: z
+      .array(z.object({ label: z.string(), ticket: z.string().uuid().optional() }))
+      .optional(),
+    otherSessions: probe.optional(),
     workspace: probe.optional(),
     groups: z.boolean(),
   }),
@@ -91,6 +118,56 @@ export type Diagnosis = z.infer<typeof diagnosis>;
 // Like settings changes, manual checks require daemon.manage.
 export const diagnoseRpc = defineRpc({
   name: "bridge.diagnose",
-  input: z.object({}).strict(),
+  input: z.object({ connection }).strict(),
   output: diagnosis,
+});
+
+// Only the host settings surface can redeem a short-lived confirmation.
+export const restoreRpc = defineRpc({
+  name: "bridge.restore",
+  input: z.object({ connection, ticket: z.string().uuid() }).strict(),
+  output: z.object({ restored: z.boolean() }),
+});
+export const taskArchiveRpc = defineRpc({
+  name: "bridge.tasks.archive",
+  input: z
+    .object({
+      connection,
+      route: z.string().min(1).max(256),
+      tickets: z.array(z.string().uuid()).min(1).max(10).optional(),
+    })
+    .strict(),
+  output: z
+    .object({
+      items: z
+        .array(
+          z.object({
+            ticket: z.string().uuid(),
+            agent: z.string(),
+            task: z.string(),
+            at: z.number(),
+          }),
+        )
+        .max(10),
+      archived: z.number(),
+      skipped: z.number(),
+    })
+    .nullable(),
+});
+export const activityRpc = defineRpc({
+  name: "bridge.activity",
+  input: z.object({ connection, route: z.string().min(1).max(256) }).strict(),
+  output: z.object({
+    events: z
+      .array(
+        z.object({
+          direction: z.enum(["inbox", "outbox"]),
+          state: z.string(),
+          at: z.number(),
+          agent: z.string().nullable(),
+        }),
+      )
+      .max(10)
+      .nullable(),
+  }),
 });

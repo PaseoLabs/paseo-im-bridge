@@ -1,6 +1,12 @@
-import { elapsedLabel, disconnectedLabel, permissionLabel } from "./progress.js";
+import { progressFrame, elapsedLabel, disconnectedLabel, permissionLabel } from "./progress.js";
 import { permitted } from "./workspaces.js";
-import { allowedTaskSender, type Config, type Route } from "./config.js";
+import {
+  allowedSender,
+  allowedTaskSender,
+  showProgressDetails,
+  type Config,
+  type Route,
+} from "./config.js";
 import { interruption, interruptionLabel } from "./recovery.js";
 import { stopCommand } from "./inbound.js";
 import type { Feishu } from "./feishu.js";
@@ -20,6 +26,7 @@ type Status = { label: string; active?: boolean; terminal?: "DONE" | "ERROR" | "
 
 export function allowsFeedback(route: Route, sender: string, project: string | null): boolean {
   if (route.chatType === "p2p") return route.userIds.includes(sender);
+  if (route.automaticWorkspaceId) return allowedSender(route, sender, "user");
   return Boolean(
     route.tasks &&
     allowedTaskSender(route, { senderType: "user", senderId: sender }, Boolean(project)) &&
@@ -95,6 +102,8 @@ function status(store: Store, item: Item, connected: boolean, english = false): 
     };
   switch (item.state) {
     case "queued":
+      if (store.getJob(item.id)?.questionFor)
+        return { label: english ? "Question queued separately" : "追问已单独排队" };
       return { label: english ? "Queued" : "等待处理" };
     case "dispatching":
     case "running":
@@ -210,7 +219,8 @@ export class TaskFeedback {
       card &&
       (this.store.delivery("result:" + id + ":0") ??
         (item.state === "completed" ? this.store.delivery("result:" + id + ":pick") : undefined));
-    const mayHaveEdited = first && (direct || first.resultFormat === "interactive");
+    const mayHaveEdited =
+      first && ((direct && !first.resultFormat) || first.resultFormat === "interactive");
     const answering =
       first &&
       (first.messageId === card ||
@@ -225,13 +235,9 @@ export class TaskFeedback {
         state.active &&
         item.state === "running" &&
         item.issue !== "unavailable" &&
-        !this.config.hideProgressDetails &&
-        target.tasks?.progress !== false;
+        showProgressDetails(this.config, target);
       const waitingForReceipt =
-        item.state === "completed" &&
-        !terminal &&
-        !this.config.hideProgressDetails &&
-        target.tasks?.progress !== false;
+        item.state === "completed" && !terminal && showProgressDetails(this.config, target);
       let details = observing || waitingForReceipt ? this.details.get(id) : undefined;
       if (details?.since !== item.progressSince) details = undefined;
       if (
@@ -258,7 +264,7 @@ export class TaskFeedback {
           id,
           item.progressSince,
           item.workspaceId,
-          this.config.hideProgressDetails ? null : (text ?? null),
+          showProgressDetails(this.config, target) ? (text ?? null) : null,
         );
       }
       // A rejected card edit can leave an old progress card after a fallback post.
@@ -269,10 +275,18 @@ export class TaskFeedback {
             ? 0
             : elapsed;
       const content = renderProgress(
-        state,
+        direct &&
+          terminal === "DONE" &&
+          item.state === "completed" &&
+          first &&
+          this.store.resultState(id) === "sent"
+          ? { label: this.config.englishStatus ? "Completed" : "已完成" }
+          : state,
         duration,
-        observing && !this.config.hideProgressDetails ? item.activity : null,
-        this.config.hideProgressDetails ? undefined : details?.text,
+        observing && showProgressDetails(this.config, target) ? item.activity : null,
+        showProgressDetails(this.config, target) && (observing || waitingForReceipt)
+          ? progressFrame(direct ? item.milestone : null, details?.text)
+          : undefined,
         this.config.englishStatus,
       );
       const approval =
@@ -290,7 +304,20 @@ export class TaskFeedback {
         else if (terminal || this.store.currentFeedback(id, item.state)) {
           try {
             if (approval) await this.port.updateProgress(card, content, approval, id);
-            else await this.port.updateProgress(card, content);
+            else {
+              const summary =
+                direct &&
+                terminal === "DONE" &&
+                first &&
+                item.workspaceId &&
+                showProgressDetails(this.config, target) &&
+                this.store.resultState(id) === "sent"
+                  ? this.store.progressSummary(id, item.workspaceId, first.createdAt)
+                  : undefined;
+              if (summary)
+                await this.port.updateProgress(card, content, undefined, undefined, summary);
+              else await this.port.updateProgress(card, content);
+            }
             this.rendered.set(id, frame);
             if (item.attempts) this.store.patchRetry(id, label, 0);
           } catch (error) {

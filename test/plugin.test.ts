@@ -9,6 +9,8 @@ import { statSync, readFileSync, mkdtempSync, rmSync, writeFileSync, chmodSync }
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { Worker } from "../server/worker.js";
+import { commandKey, newTaskInput, groupNotice } from "../server/chat-commands.js";
 import { AutoGroups } from "../server/auto-groups.js";
 import { addGroups } from "../server/setup.js";
 import { FeishuRuntime } from "../server/runtime.js";
@@ -19,12 +21,19 @@ import { Paseo } from "../server/paseo.js";
 import { Feishu } from "../server/feishu.js";
 import { verifyOwner } from "../server/pairing.js";
 import { feishuSource, humanDirectMessage, savePairing } from "../server/feishu-setup.js";
-import { loadConfig, configSchema } from "../server/config.js";
+import { loadConfig, configSchema, stableAgentId } from "../server/config.js";
 import { Store, acquireLease } from "../server/store.js";
 import { config, identity, event } from "./helpers.js";
 
+import { findSvgIconProblem } from "@getpaseo/plugin";
+import { bridgeIcon } from "../client/brand.js";
 import { preferences } from "../shared/status.js";
 import { normalizeEvent } from "../server/inbound.js";
+
+test("the settings logo is a self-contained Paseo icon", () => {
+  assert.equal(findSvgIconProblem(bridgeIcon.svg), null);
+  assert.doesNotMatch(bridgeIcon.svg, /<image\b|href=/);
+});
 
 test("the registry listing includes a PNG icon and both localized screenshots", () => {
   const manifest = JSON.parse(
@@ -73,9 +82,15 @@ test("the published starter accepts only the named owner and enables no extra ro
   assert.equal(normalizeEvent(input, cfg, "ou_self"), undefined);
 });
 
-test("progress details require an explicit opt-in on a new host", () => {
-  assert.equal(preferences.schema.parse({}).hideProgressDetails, true);
-  assert.equal(preferences.schema.parse({ hideProgressDetails: false }).hideProgressDetails, false);
+test("new hosts show private progress only and saved privacy choices carry over", async () => {
+  const defaults = preferences.schema.parse({});
+  assert.deepEqual(defaults, { hidePrivateProgressDetails: false, hideProgressDetails: true });
+  for (const hidden of [true, false]) {
+    assert.deepEqual(await preferences.migrate!({ hideProgressDetails: hidden }, 1), {
+      hideProgressDetails: hidden,
+      hidePrivateProgressDetails: hidden,
+    });
+  }
 });
 
 test("a private conversation cannot share its agent with a different chat", () => {
@@ -743,6 +758,7 @@ test(
     const runtime = await start();
     const input = event();
     input.message.chat_id = "oc_actual";
+    input.message.content = JSON.stringify({ text: "@_user_1 /task inspect" });
     capture(input);
     capture(input);
     await waitFor(() => replies.length > 0);
@@ -776,10 +792,21 @@ test(
     });
     await waitFor(() => replies.length === 2);
     assert.equal(received[1], "agent-om_request-om_next");
+    for (const message_id of ["om_chat1", "om_chat2"])
+      capture({
+        ...input,
+        message: {
+          ...input.message,
+          message_id,
+          content: JSON.stringify({ text: "@_user_1 question" }),
+        },
+      });
+    await waitFor(() => replies.length === 4);
+    assert.deepEqual(received.slice(2), ["agent-group-chat-om_chat1", "agent-group-chat-om_chat2"]);
     assert.equal(next.changeGroup(id, "block"), true);
     capture({ ...input, message: { ...input.message, message_id: "om_blocked" } });
     await next.close();
-    assert.equal(received.length, 2);
+    assert.equal(received.length, 4);
     assert.equal(config.routes.length, 2);
   },
 );
@@ -824,6 +851,7 @@ function onboarding(t: TestContext) {
         { id: "b", label: "B" },
       ],
       workspaces: [{ id: "w", label: "W", cwd: "/verified" }],
+      roles: [{ id: "p1", name: "Review", provider: "omp" as const, revision: "a".repeat(64) }],
     }),
     file,
     () => file,
@@ -1004,4 +1032,549 @@ test("turning group access off and on never resumes older chats silently", (t) =
   assert.equal(record.state, "pending");
   assert.notEqual(record.id, original.id);
   assert.equal(restored.receive(input), undefined);
+});
+
+test("recent activity is scoped to active routes and omits message content, senders and errors", async (t) => {
+  const { cfg, path } = fixture(t);
+  const runtime = new FeishuRuntime(cfg, path, () => {});
+  const route = cfg.routes[0]!.id;
+  assert.equal(runtime.activity(route), null);
+  const rows = Array.from({ length: 15 }, (_, i) => ({
+    direction: i % 2 ? "inbox" : "outbox",
+    createdAt: 100 - i,
+    state: "queued",
+    agentId: i ? "a" : null,
+    text: "secret",
+    error: "sensitive",
+    senderId: "person",
+    messageId: "om_internal",
+  }));
+  let calls = 0;
+  Reflect.set(runtime, "current", {
+    context: {
+      config: cfg,
+      store: {
+        activity: (id: string) => {
+          calls++;
+          assert.equal(id, route);
+          return rows;
+        },
+      },
+    },
+  });
+  assert.equal(runtime.activity("inactive"), null);
+  const result = runtime.activity(route);
+  assert.equal(result?.length, 10);
+  assert.deepEqual(result?.[0], { direction: "outbox", at: 100, state: "queued", agent: null });
+  assert.deepEqual(result?.[1], { direction: "inbox", at: 99, state: "queued", agent: "a" });
+  assert.doesNotMatch(JSON.stringify(result), /secret|sensitive|person|om_internal/);
+  cfg.routes = [];
+  assert.equal(runtime.activity(route), null);
+  assert.equal(calls, 1);
+});
+
+test("shared DMs isolate each member, retain authorized members and revoke removed members across reloads", (t) => {
+  const { cfg, dir } = fixture(t);
+  const store = new Store(dir, stateIdentity(cfg));
+  t.after(() => store.close());
+  const open = (members = ["ou_other"]) => {
+    const config = configSchema.parse({
+      ...cfg,
+      routes: [],
+      groupDefaults: {
+        ...groupDefaults,
+        direct: true,
+        disableGroups: true,
+        memberIds: members,
+        access: "members",
+      },
+    });
+    const groups = new AutoGroups(config, store);
+    return (chat: string, user: string, message: string) => {
+      const e = event();
+      return groups.normalize(
+        {
+          ...e,
+          message: {
+            ...e.message,
+            chat_type: "p2p",
+            chat_id: chat,
+            message_id: message,
+            mentions: [],
+          },
+          sender: { ...e.sender, sender_id: { open_id: user } },
+        },
+        "ou_self",
+      );
+    };
+  };
+  const receive = open();
+  assert.equal(receive("oc_x", "ou_stranger", "om_1"), undefined);
+  const x = receive("oc_x", "ou_person", "om_2")!;
+  const y = receive("oc_y", "ou_other", "om_3")!;
+  assert.notEqual(x.route.id, y.route.id);
+  assert.equal(receive("oc_x", "ou_other", "om_4"), undefined);
+  assert.equal(open()("oc_x", "ou_person", "om_5")!.incoming.conversation, x.incoming.conversation);
+  const changed = open(["ou_new"]);
+  assert.equal(changed("oc_y", "ou_other", "om_6"), undefined);
+  assert.equal(changed("oc_x", "ou_person", "om_7")!.route.id, x.route.id);
+  assert.notEqual(open()("oc_y", "ou_other", "om_8")!.route.id, y.route.id);
+});
+
+import { Registry } from "../server/registry.js";
+import { randomUUID } from "node:crypto";
+
+test(
+  "two apps on the same host isolate messages, tools and lifecycle across reload",
+  { timeout: 18000 },
+  async (t) => {
+    const home = mkdtempSync(join(tmpdir(), "accounts-"));
+    const previous = process.env.PASEO_HOME;
+    process.env.PASEO_HOME = home;
+    const file = join(home, "bot", "config.json");
+    const second = randomUUID();
+    const other = join(file + ".connections", second, "config.json");
+    const another = "cli_0000000000000001";
+    const apps = [testBot, another];
+    const captured = new Map<string, (input: unknown) => void>();
+    const received: string[] = [];
+    const sent: string[] = [];
+    let registry: Registry | undefined;
+    t.after(async () => {
+      await registry?.close();
+      if (previous === undefined) delete process.env.PASEO_HOME;
+      else process.env.PASEO_HOME = previous;
+      rmSync(home, { recursive: true, force: true });
+    });
+    writeFileSync(join(home, "server-id"), "server-a");
+    for (const appId of apps) {
+      savePairing(appId === testBot ? file : other, {
+        appId,
+        secret: "fixture" + appId,
+        owner: { ...ownerChat, accountId: appId, userId: "ou_person", tenantId: "tenant-a" },
+        serverId: "server-a",
+        url: "ws://127.0.0.1:6767/ws",
+        groups: { cwd: "/project", workspaceId: "wks_sample", requireConfirmation: false },
+      });
+    }
+    const original = readFileSync(file);
+    t.mock.method(Paseo.prototype, "connect", async () => {});
+    t.mock.method(Paseo.prototype, "capabilities", () => ({ connected: true }));
+    t.mock.method(Paseo.prototype, "ensure", async (route) => route.id);
+    t.mock.method(Paseo.prototype, "describe", async (id) => ({
+      ...identity(id),
+      workspaceId: "wks_sample",
+    }));
+    t.mock.method(Paseo.prototype, "turnAccess", async () => "idle");
+    t.mock.method(Paseo.prototype, "anchor", async (agentId, messageId) =>
+      JSON.stringify({ agentId, messageId, epoch: "test", seq: 0, since: Date.now() }),
+    );
+    t.mock.method(Paseo.prototype, "send", async (id) => {
+      received.push(id);
+    });
+    t.mock.method(Paseo.prototype, "observe", async () => ({ state: "completed", text: "ok" }));
+    t.mock.method(Feishu.prototype, "groupName", async () => "Demo");
+    t.mock.method(Feishu.prototype, "start", async function (this: Feishu, accept) {
+      this.botOpenId = "ou_self";
+      captured.set(Reflect.get(this, "config").feishu.appId, accept);
+    });
+    t.mock.method(Feishu.prototype, "status", () => "connected");
+    t.mock.method(Feishu.prototype, "send", async function (this: Feishu, route, delivery) {
+      sent.push([Reflect.get(this, "config").feishu.appId, route.id, delivery.replyTo].join(":"));
+      return "om_reply";
+    });
+    const waitFor = async (predicate: () => boolean) => {
+      for (let i = 0; i < 250 && !predicate(); i++) await delay(20);
+      assert.ok(predicate());
+    };
+    registry = new Registry(file, () => {});
+    registry.start();
+    await waitFor(() => registry!.status().channels.every((c) => c.ready));
+    assert.equal(captured.size, 2);
+    const first = registry.active()!;
+    const next = registry.active(second)!;
+    assert.notEqual(first.config.stateDir, next.config.stateDir);
+    assert.equal(registry.active("bad"), undefined);
+    assert.deepEqual(
+      await registry.connect({
+        connection: "new",
+        action: "start",
+        appId: another,
+        secret: "fake",
+      }),
+      { state: "error", reason: "duplicate" },
+    );
+    for (const app of apps) {
+      captured.get(app)!(event());
+      if (app !== testBot) assert.equal(next.snapshot().groupDefaults?.groups.length, 0);
+      captured.get(app)!({ ...event(), app_id: app });
+    }
+    await waitFor(() => sent.length === 2 && next.canReconfigure() && first.canReconfigure());
+    const a = first.snapshot().groupDefaults!.groups[0]!.id;
+    const b = next.snapshot().groupDefaults!.groups[0]!.id;
+    assert.notEqual(a, b);
+    assert.deepEqual(new Set(received), new Set([a, b]));
+    assert.deepEqual(
+      new Set(sent),
+      new Set([testBot + ":" + a + ":om_request", another + ":" + b + ":om_request"]),
+    );
+    assert.equal(registry.forAgent(b), next);
+    assert.equal(registry.forAgent(a), first);
+    assert.equal(first.activity(b), null);
+    assert.equal(first.changeGroup(b, "block"), false);
+    assert.ok(!JSON.stringify(registry.status()).includes("fixture"));
+    const revision = registry.status().channels.find((c) => c.connection === second)!
+      .management!.revision!;
+    assert.equal(await registry.manage(second, "stale", "disable"), false);
+    assert.equal(await registry.manage(second, revision, "remove"), false);
+    assert.equal(await registry.manage(second, revision, "disable"), true);
+    assert.equal(registry.active(second), undefined);
+    assert.equal(registry.active(), first);
+    assert.equal(first.snapshot().ready, true);
+    await registry.close();
+    registry = new Registry(file, () => {});
+    registry.start();
+    assert.equal(registry.active(second), undefined);
+    assert.equal(await registry.manage(second, revision, "enable"), true);
+    await waitFor(() => registry!.status().channels.every((c) => c.ready));
+    assert.equal(registry.active(second)!.snapshot().groupDefaults!.groups[0]!.id, b);
+    assert.equal(await registry.manage(second, revision, "disable"), true);
+    assert.equal(await registry.manage(second, revision, "remove"), true);
+    assert.equal(registry.status().channels.length, 1);
+    assert.deepEqual(readFileSync(file), original);
+    assert.throws(() => readFileSync(other), /ENOENT/);
+  },
+);
+
+test("wizard rechecks the profile and never grants member access to a fixed DM", async (t) => {
+  const f = onboarding(t);
+  const session = await f.start();
+  const issue = await f.run({ action: "issue", session });
+  assert.equal(issue.state, "code");
+  f.receive(issue.code);
+  const options = await f.run({ action: "options" });
+  assert.equal(options.state, "options");
+  const profile = options.profiles![0]!;
+  const target = {
+    workspace: "w",
+    workspaceLabel: "W",
+    agent: null,
+    direct: true,
+    disableGroups: true,
+    memberIds: ["ou_peer"],
+    confirm: true,
+    profile,
+  };
+  const save = { action: "save", session, revision: null, target } as const;
+  assert.deepEqual(await f.run({ ...save, target: { ...target, agent: "a" } }), {
+    state: "error",
+    reason: "target",
+  });
+  assert.deepEqual(
+    await f.run({
+      ...save,
+      target: { ...target, profile: { ...profile, revision: "b".repeat(64) } },
+    }),
+    { state: "error", reason: "target" },
+  );
+  assert.equal((await f.run(save)).state, "saved");
+  const info = describe(f.file, f.file);
+  assert.equal(info.kind, "simple");
+  assert.deepEqual(info.profile, profile);
+  assert.equal(info.direct, true);
+  assert.equal(info.disableGroups, true);
+  assert.deepEqual(info.memberIds, ["ou_peer"]);
+  const config = loadConfig(f.file);
+  assert.equal(config.routes.length, 0);
+  const dir = mkdtempSync(join(tmpdir(), "wizard-dm-"));
+  const store = new Store(dir, stateIdentity(config));
+  t.after(() => {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const groups = new AutoGroups(config, store);
+  const e = event();
+  e.tenant_key = "tenant";
+  e.sender.tenant_key = "tenant";
+  e.sender.sender_id.open_id = "ou_peer";
+  assert.equal(groups.normalize(e, "ou_self"), undefined);
+  e.message.chat_type = "p2p";
+  assert.deepEqual(groups.normalize(e, "ou_self")?.route.agent, {
+    kind: "per-thread",
+    provider: "omp",
+    modeId: "ask",
+    cwd: "/verified",
+  });
+});
+test("an additional bot requires its own matching private credential file", (t) => {
+  const { cfg, path, env } = fixture(t);
+  assert.throws(() => pluginOptions(path, cfg, true), /app_identity_mismatch/);
+  rmSync(env);
+  assert.throws(() => pluginOptions(path, cfg, true), /missing_credential/);
+});
+
+test("chat and topic modes survive reload and old conversations keep their binding", (t) => {
+  const { store, open, input, groups, receive } = groupFixture(t, {
+    ...groupDefaults,
+    access: "all",
+  });
+  const first = receive(input)!;
+  const { route } = first;
+  assert.equal(first.incoming.conversation, "group-chat");
+  assert.equal(groups.list()[0]?.mode, "chat");
+  store.accept(first.incoming);
+  store.bind(route.id, "group-chat", "shared");
+  const ev = (message_id: string, text: string, opts: object = {}, sender = "ou_person") => ({
+    ...input,
+    sender: { ...input.sender, sender_id: { open_id: sender } },
+    message: {
+      ...input.message,
+      content: JSON.stringify({ text: "@_user_1 " + text }),
+      message_id,
+      ...opts,
+    },
+  });
+  const normalize = (msg: unknown) =>
+    groups.normalize(msg, "ou_self", (r, i, thread) => store.activeConversation(r, i, thread));
+  assert.equal(
+    normalize(ev("om_other", "what about 17?", {}, "ou_other"))?.incoming.conversation,
+    "group-chat",
+  );
+  assert.equal(
+    normalize(ev("om_unrelated", "hi", { mentions: [], parent_id: "om_request" })),
+    undefined,
+  );
+  const job = newTaskInput(route, normalize(ev("om_task", "/task inspect"))!.incoming)!;
+  store.accept(job);
+  assert.equal(normalize(ev("om_steal", "/stop", { parent_id: "om_task" }, "ou_other")), undefined);
+  const follow = normalize(ev("om_next", "more", { parent_id: "om_task" }))!.incoming;
+  assert.equal(follow.conversation, "om_task");
+  assert.match(groupNotice(store, { ...follow, text: "/status" })!, /inspect/);
+  assert.doesNotMatch(
+    groupNotice(store, { ...follow, text: "/tasks", senderId: "ou_other" })!,
+    /inspect/,
+  );
+  assert.equal(groups.change(route.id, "thread"), true);
+  const reopened = open();
+  assert.equal(reopened.groups.list()[0]?.mode, "thread");
+  assert.equal(reopened.receive(ev("om_new", "hello"))?.incoming.conversation, "om_new");
+  assert.equal(reopened.groups.change(route.id, "chat"), true);
+  assert.equal(open().receive(ev("om_chat", "hello"))?.incoming.conversation, "group-chat");
+  assert.equal(store.session(route.id, "group-chat"), "shared");
+});
+
+test("shared DM survives first commands, legacy unbound roots and group-only edits", async (t) => {
+  const { cfg, dir } = fixture(t);
+  let db = new Store(dir, "first-dm");
+  t.after(() => db.close());
+  const settings = (override = {}) =>
+    configSchema.parse({
+      ...cfg,
+      routes: [],
+      groupDefaults: { ...groupDefaults, direct: true, ...override },
+    });
+  const msg = (chat_id: string, message_id: string, text: string, refs = {}) => {
+    const e = event();
+    return {
+      ...e,
+      message: {
+        ...e.message,
+        chat_id,
+        chat_type: "p2p",
+        message_id,
+        mentions: [],
+        content: JSON.stringify({ text }),
+        ...refs,
+      },
+    };
+  };
+  const original = settings();
+  const legacy = stableAgentId(JSON.stringify(original.groupDefaults));
+  db.bindDM("oc_legacy", "old", legacy, "ou_person", "om_unbound");
+  db.bindDM("oc_bound", "bound", legacy, "ou_person", "om_bound");
+  db.bind("bound", "om_bound", "existing-agent");
+  const first = new AutoGroups(original, db);
+  const commands = ["/help", "/tasks", "/status", "/result", "帮助", "/stop", "/task demo"];
+  for (const [n, text] of commands.entries()) {
+    const { route, incoming } = first.normalize(msg("oc_" + n, "om_" + n, text), "ou_self")!;
+    const key = commandKey(route, incoming);
+    const task = newTaskInput(route, incoming);
+    if (task) db.accept(task);
+    else if (key) db.acceptCommand(incoming, key);
+    else db.accept(incoming);
+  }
+  db.close();
+  db = new Store(dir, "first-dm");
+  const cfg2 = settings({ requireConfirmation: true });
+  const groups = new AutoGroups(cfg2, db);
+  const bound = groups.normalize(msg("oc_bound", "om_hello", "hello"), "ou_self")!;
+  assert.equal(db.session(bound.route.id, bound.incoming.conversation), "existing-agent");
+  const follow = groups.normalize(
+    msg("oc_6", "om_more", "continue", { root_id: "om_6" }),
+    "ou_self",
+    (r, id) => db.conversationForMessage(r, id),
+  )!;
+  assert.equal(follow.incoming.conversation, "om_6");
+  const sent: string[] = [];
+  const worker = new Worker(
+    cfg2,
+    db,
+    {
+      ensure: async (r) => r.id,
+      turnAccess: async () => "idle",
+      anchor: async () => "anchor",
+      correctionAnchor: async () => null,
+      send: async (_, id) => {
+        sent.push(id);
+      },
+      describe: async (id) => ({ ...identity(id), workspaceId: "wks_sample" }),
+      observe: async () => ({ state: "completed", text: "ok" }),
+    },
+    { send: async (_, d) => "om_sent_" + d.id },
+    () => {},
+  );
+  for (const n of [...commands.keys(), "legacy"]) {
+    const { incoming } = groups.normalize(msg("oc_" + n, "om_next_" + n, "hello"), "ou_self")!;
+    db.accept(incoming);
+    for (let i = 0; i < 4; i++) await worker.tick();
+    assert.ok(sent.includes(incoming.messageId), String(n));
+  }
+  const moved = new AutoGroups(settings({ workspaceId: "wks_other" }), db);
+  const stale = moved.normalize(
+    msg("oc_6", "om_stale", "continue", { root_id: "om_6" }),
+    "ou_self",
+    (r, id) => db.conversationForMessage(r, id),
+  );
+  assert.equal(stale, undefined);
+  assert.ok(db.delivery("group-info:om_stale"));
+  const fresh = moved.normalize(msg("oc_6", "om_fresh", "hi"), "ou_self")!;
+  assert.notEqual(fresh.route.id, follow.route.id);
+});
+
+test("first ever shared DM can be a task without capturing future standalone messages", (t) => {
+  const { cfg, dir } = fixture(t);
+  const db = new Store(dir, "shared-dm");
+  t.after(() => db.close());
+  const open = () =>
+    new AutoGroups(
+      configSchema.parse({
+        ...cfg,
+        routes: [],
+        groupDefaults: { ...groupDefaults, direct: true, disableGroups: true },
+      }),
+      db,
+    );
+  const e = event();
+  const msg = (id: string, text: string, fields = {}) => ({
+    ...e,
+    message: {
+      ...e.message,
+      chat_id: "oc_dm",
+      chat_type: "p2p",
+      mentions: [],
+      content: JSON.stringify({ text }),
+      message_id: id,
+      ...fields,
+    },
+  });
+  const { route, incoming } = open().normalize(msg("om_first", "/task Read a file"), "ou_self")!;
+  const task = newTaskInput(route, incoming)!;
+  db.accept(task);
+  const next = open();
+  const normal = next.normalize(msg("om_chat", "hi"), "ou_self")!;
+  assert.notEqual(normal.incoming.conversation, task.conversation);
+  assert.equal(
+    next.normalize(msg("om_follow", "continue", { parent_id: "om_first" }), "ou_self", (r, id) =>
+      db.conversationForMessage(r, id),
+    )?.incoming.conversation,
+    "om_first",
+  );
+  assert.equal(
+    next.normalize(msg("om_chat2", "hello"), "ou_self")?.incoming.conversation,
+    normal.incoming.conversation,
+  );
+});
+
+test("group help and task commands stay scoped to the caller and archived topics keep their binding", async (t) => {
+  const { store, config, receive, input } = groupFixture(t, { ...groupDefaults, access: "all" });
+  const { route, incoming } = receive(input)!;
+  const ask = (text: string, english = false) => groupNotice(store, { ...incoming, text }, english);
+  assert.match(ask("／HELP？")!, /群聊快捷操作[\s\S]*\/task [\s\S]*原话题/);
+  assert.match(ask("帮助", true)!, /Group shortcuts/);
+  assert.match(ask("/new inspect")!, /\/task /);
+  assert.match(ask("/result #11223344")!, /原话题/);
+  for (const text of ["我的任务进度", "怎么使用 /help", "/tasking", "当前状态如何"])
+    assert.equal(ask(text), undefined);
+  const root = newTaskInput(route, {
+    ...incoming,
+    conversation: "om_clean",
+    messageId: "om_clean",
+    text: "/task inspect PR",
+  })!;
+  store.accept(root);
+  const key = JSON.stringify([
+    config.feishu.appId,
+    config.feishu.tenantKey,
+    route.id,
+    root.messageId,
+  ]);
+  const id = stableAgentId(key);
+  store.bind(route.id, root.messageId, id);
+  store.setJob(root.messageId, "running", id, "anchor");
+  store.complete(store.getJob(root.messageId)!, ["answer"], identity(id));
+  const port = new Paseo(config, store, () => {});
+  const agent = {
+    id,
+    workspaceId: route.automaticWorkspaceId,
+    updatedAt: "v1",
+    pendingPermissions: [],
+    status: "closed",
+    labels: {
+      feishuBridge: config.feishu.appId,
+      feishuAutomaticGroup: route.id,
+      feishuConversation: key,
+    },
+    archivedAt: null as string | null,
+  };
+  let archives = 0;
+  Reflect.set(port, "client", {
+    isConnected: true,
+    getLastServerInfoMessage: () => ({
+      serverId: config.paseo.serverId,
+      features: { agentMessageQueue: true, unarchiveAgent: true },
+    }),
+    fetchAgent: async () => ({ agent }),
+    fetchAgents: async () => ({ entries: [] }),
+    listAgentQueue: async () => ({ items: [] }),
+    archiveAgent: async (target: string) => {
+      assert.equal(target, id);
+      archives++;
+      agent.archivedAt = "now";
+      return { archivedAt: "now" };
+    },
+  });
+  const run = (tickets?: string[]) =>
+    port.taskArchive.run(route.id, tickets, new AbortController().signal);
+  assert.deepEqual((await run()).items, []);
+  store.sent("result:om_clean:0", "om_reply");
+  assert.match(ask("我的任务")!, /已回复 · inspect PR/);
+  assert.match(ask("当前状态？")!, /inspect PR/);
+  assert.doesNotMatch(
+    groupNotice(store, { ...incoming, text: "/tasks", senderId: "ou_other" })!,
+    /inspect PR/,
+  );
+  const old = (await run()).items[0]!;
+  agent.status = "running";
+  assert.equal((await run([old.ticket])).skipped, 1);
+  assert.equal(archives, 0);
+  agent.status = "closed";
+  const fresh = (await run()).items[0]!;
+  assert.equal((await run([fresh.ticket])).archived, 1);
+  assert.equal(archives, 1);
+  assert.doesNotMatch(ask("/tasks")!, /inspect PR/);
+  assert.match(
+    groupNotice(store, { ...incoming, conversation: root.messageId, text: "/status" })!,
+    /已归档/,
+  );
+  assert.equal(store.activeConversation(route.id, "om_reply"), root.messageId);
 });

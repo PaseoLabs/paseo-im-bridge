@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, statSync, symlinkSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { newTaskInput, taskCommand, commandKey } from "../server/chat-commands.js";
 import { config } from "./helpers.js";
 import { configSchema } from "../server/config.js";
 import { Paseo } from "../server/paseo.js";
@@ -50,6 +51,8 @@ function entry(id: string, title: string) {
   };
 }
 type Actor = {
+  provider?: string;
+  providerOptions?: Record<string, string>;
   modeId?: string;
   agentId: string;
   workspaceId: string;
@@ -95,7 +98,7 @@ function fixture(t: TestContext, groups = false, assistant?: "managed" | "existi
     fetchAgent: async (id: string) => {
       const agent = agents.get(id);
       if (!agent) throw new Error("Agent not found: " + id);
-      return { agent: { ...agent, id } };
+      return { agent: { ...agent, id, options: agent.providerOptions } };
     },
     fetchAgentTimeline: async () => ({ error: null }),
     createWorkspace: async (input: {
@@ -111,7 +114,7 @@ function fixture(t: TestContext, groups = false, assistant?: "managed" | "existi
     createAgent: async (input: Actor) => {
       created++;
       agents.set(input.agentId, input);
-      return { ...input, id: input.agentId };
+      return { ...input, id: input.agentId, options: input.providerOptions };
     },
   };
   function worker() {
@@ -899,7 +902,7 @@ function clickEvent(request = "root", index = 1) {
   };
 }
 
-test("one button resumes the original question once after restart and replaces the picker with the final answer", async (t) => {
+test("one button resumes the original question once after restart and posts a separate answer", async (t) => {
   const f = automatic(t);
   await f.message("q", "迁移有哪些注意事项");
   f.response.text = JSON.stringify({
@@ -927,7 +930,7 @@ test("one button resumes the original question once after restart and replaces t
   assert.equal(f.sends.length, 3);
   assert.match(f.sends.at(-1)!.text, /迁移有哪些注意事项[\s\S]*核实一下/);
   assert.equal(f.replies.at(-1), "核实结果");
-  assert.equal(f.deliveries.at(-1)?.progressCardId, click.context.open_message_id);
+  assert.equal(f.deliveries.at(-1)?.progressCardId, undefined);
   assert.equal(handleChoice(f.cfg, f.db, click).toast.type, "info");
 });
 
@@ -972,7 +975,7 @@ test("a selection cannot bypass revoked or renamed workspaces", async (t) => {
   assert.equal(f.sends.length, 1);
 });
 
-test("the same progress card can show choices then the selected worker's result", async (t) => {
+test("a progress card can show choices and settle after a separate private result", async (t) => {
   const f = automatic(t);
   f.response.text = JSON.stringify({ propose: [shortId("a"), shortId("b")] });
   f.accept("root", "查一下");
@@ -1008,9 +1011,10 @@ test("the same progress card can show choices then the selected worker's result"
   await w.tick();
   await w.tick();
   await feedback.tick();
-  assert.equal(f.deliveries.at(-1)?.progressCardId, card);
+  assert.equal(f.deliveries.at(-1)?.progressCardId, undefined);
   assert.equal(f.db.delivery("result:root:0")?.state, "sent");
-  assert.deepEqual(updates, ["DONE"]);
+  assert.match(updates[0]!, /已完成/);
+  assert.equal(updates[1], "DONE");
 });
 
 function recallFixture(t: TestContext) {
@@ -1314,4 +1318,241 @@ test("background requests never guess a partial title or submit a renamed choice
   assert.equal(f.db.getJob("bg")?.state, "failed");
   assert.equal(f.created, 0);
   assert.equal(f.sends.length, 0);
+});
+
+test("private continuation instructions stay with the current agent even if a workspace title matches", async (t) => {
+  const f = fixture(t);
+  f.agents.set("default", { agentId: "default", workspaceId: "a", title: "Owner", labels: {} });
+  f.entries[1]!.title = "发布 PG 17.6";
+  for (const text of [
+    "继续发布 PG 17.6",
+    "继续检查刚才的结果",
+    "继续处理这个问题",
+    "接着处理迁移失败的原因",
+  ]) {
+    assert.equal(workspaceIntent(text, f.route), undefined);
+  }
+  await f.message("normal", "继续发布 PG 17.6");
+  assert.equal(f.created, 0);
+  assert.equal(f.sends[0]?.agent, "default");
+  assert.match(f.sends[0]!.text, /继续发布 PG 17.6/);
+  assert.equal(f.db.workspacePin("im", "normal"), undefined);
+  for (const text of [
+    "继续",
+    "继续上次的任务",
+    "继续 Redis",
+    "继续处理 Redis",
+    "继续#abcd1234",
+    "/resume 发布 PG 17.6",
+  ]) {
+    assert.equal(workspaceIntent(text, f.route)?.kind, "resume", text);
+  }
+  await f.message("explicit", "/resume does-not-exist");
+  assert.equal(f.sends.length, 1);
+  assert.match(f.replies.at(-1)!, /未找到/);
+});
+
+test("private /task creates a fresh parallel agent per root without changing the default or replaying on restart", async (t) => {
+  const f = fixture(t);
+  f.agents.set("default", { agentId: "default", workspaceId: "a", title: "Owner", labels: {} });
+  f.entries[0]!.status = "running";
+  const input = (id: string, text: string) => ({
+    messageId: id,
+    conversation: id,
+    routeId: "im",
+    senderId: "ou_one",
+    senderType: "user" as const,
+    text,
+    privateReceipt: true as const,
+  });
+  const a = newTaskInput(f.route, input("om_a", "/task check PR 1"))!;
+  const b = newTaskInput(f.route, input("om_b", "新任务：检查 PR 2"))!;
+  assert.equal(f.db.accept(a), "accepted");
+  assert.equal(f.db.accept(a), "duplicate");
+  f.db.accept(b);
+  assert.ok(f.db.privateThread("im", "om_a"));
+  f.accept("om_plain", "hi");
+  const worker = f.worker();
+  await worker.tick();
+  assert.equal(
+    f.sends.length,
+    3,
+    JSON.stringify([f.db.getJob("om_a"), f.db.getJob("om_b"), f.replies]),
+  );
+  assert.equal(new Set(f.sends.map((s) => s.agent)).size, 3);
+  assert.equal(f.db.session("im", "om_plain"), "default");
+  assert.equal(f.db.openPrivateTopic("im", "ou_one", "default", true), "om_plain");
+  const id = f.db.session("im", "om_a")!;
+  assert.ok(id && id !== "default");
+  assert.ok(
+    f.sends.some(
+      (s) => s.agent === id && s.text.includes("check PR 1") && !s.text.includes("/task"),
+    ),
+  );
+  assert.equal(f.agents.get(id)?.workspaceId, "a");
+  assert.equal(f.agents.get(id)?.providerOptions?.sandbox_mode, "read-only");
+  assert.equal(f.created, 2);
+  f.response.text = "first";
+  await worker.tick();
+  f.restart();
+  f.response.text = "second";
+  await f.message("om_resume", "go on", "om_a");
+  assert.equal(f.sends.at(-1)?.agent, id);
+  await f.message("om_default", "hello");
+  assert.equal(f.sends.at(-1)?.agent, "default");
+  assert.equal(f.created, 2);
+  assert.equal(f.entries.length, 3);
+  assert.equal(f.sends.length, 5);
+  assert.equal(f.db.openPrivateTopic("im", "ou_one", "default", true), undefined);
+  for (const [index, text] of ["／HELP？", "我的任务", "当前状态"].entries()) {
+    const query = {
+      ...input("om_view" + index, text),
+      ...(index === 2 ? { conversation: "om_b" } : {}),
+    };
+    f.db.acceptCommand(query, commandKey(f.route, query)!);
+    await f.worker().deliverTick();
+    const answer = f.replies.at(-1)!;
+    if (index === 0) assert.match(answer, /原话题[\s\S]*主窗口/);
+    if (index === 1) {
+      assert.equal(answer.match(/check PR 1/g)?.length, 1);
+      assert.match(answer, /检查 PR 2/);
+      assert.doesNotMatch(answer, /go on/);
+    }
+    if (index === 2) {
+      assert.match(answer, /本话题[\s\S]*检查 PR 2/);
+      assert.doesNotMatch(answer, /check PR 1/);
+    }
+  }
+  assert.equal(f.sends.length, 5);
+  const q = { ...input("om_q", "/result"), conversation: "om_b" };
+  f.db.acceptCommand(q, commandKey(f.route, q)!);
+  await f.worker().deliverTick();
+  assert.match(f.replies.at(-1)!, /first/);
+  assert.doesNotMatch(f.replies.at(-1)!, /second/);
+  assert.equal(f.db.conversationForMessage("im", "om_q"), "om_b");
+  assert.equal(f.db.conversationForMessage("im", "out-" + commandKey(f.route, q)), "om_b");
+  for (const bad of [
+    { ...a, threadId: "omt_1" },
+    { ...a, conversation: "om_other" },
+    { ...a, senderId: "ou_else" },
+    input("om_3", "/task"),
+    input("om_4", "/new test"),
+  ])
+    assert.equal(newTaskInput(f.route, bad), undefined);
+  assert.equal(taskCommand("/tasks"), undefined);
+  assert.equal(taskCommand("新任务有什么进展"), undefined);
+  assert.equal(taskCommand("／task：检查进度"), "检查进度");
+});
+
+test("archive confirmation is bound to one delivered /task and a fresh idle host snapshot", async (t) => {
+  const f = fixture(t);
+  f.agents.set("default", { agentId: "default", workspaceId: "a", title: "Owner", labels: {} });
+  const create = async (id: string) => {
+    f.db.accept(
+      newTaskInput(f.route, {
+        routeId: "im",
+        conversation: id,
+        messageId: id,
+        text: "/task inspect",
+        senderId: "ou_one",
+        senderType: "user",
+        privateReceipt: true,
+      })!,
+    );
+    const worker = f.worker();
+    await worker.tick();
+    await worker.tick();
+    const agent = f.db.session("im", id)!;
+    Object.assign(f.agents.get(agent)!, {
+      status: "idle",
+      pendingPermissions: [],
+      updatedAt: "v1",
+    });
+    return agent;
+  };
+  const agent = await create("om_first");
+  assert.equal(f.db.resultState("om_first"), "sent");
+  await f.message("om_normal", "ordinary");
+  const port = new Paseo(f.cfg, f.db, () => {});
+  let queued = false,
+    child = false;
+  const archived: string[] = [];
+  Object.assign(f.client, {
+    getLastServerInfoMessage: () => ({
+      serverId: "server-a",
+      features: { agentMessageQueue: true, unarchiveAgent: true },
+    }),
+    fetchAgents: async () => ({ entries: child ? [{}] : [] }),
+    listAgentQueue: async () => ({ items: queued ? [{}] : [] }),
+    archiveAgent: async (id: string) => {
+      archived.push(id);
+      Object.assign(f.agents.get(id)!, { archivedAt: "now" });
+      return { archivedAt: "now" };
+    },
+  });
+  Reflect.set(port, "client", f.client);
+  const signal = new AbortController().signal;
+  const run = (tickets?: string[]) => port.taskArchive.run("im", tickets, signal);
+  const session = f.agents.get(agent)!;
+  const preview = await run();
+  assert.deepEqual(
+    preview.items.map((i) => i.agent),
+    [agent],
+  );
+  assert.ok(!JSON.stringify(preview).includes("inspect"));
+  const ticket = preview.items[0]!.ticket;
+  assert.equal((await run([agent])).skipped, 1);
+  Object.assign(session, { updatedAt: "v2" });
+  assert.equal((await run([ticket])).skipped, 1);
+  Object.assign(session, { updatedAt: "v1" });
+  assert.equal((await run([ticket])).skipped, 1);
+  for (const blocker of [
+    { status: "running" },
+    { pendingPermissions: [{}] },
+    { backgroundWork: { count: 1 } },
+    { nextTurnPending: true },
+    { activeTurn: { turnId: "x" } },
+    { workspaceId: "moved" },
+    { labels: {} },
+  ]) {
+    const before = { ...session };
+    Object.assign(session, blocker);
+    assert.deepEqual((await run()).items, []);
+    for (const key of Object.keys(blocker)) Reflect.deleteProperty(session, key);
+    Object.assign(session, before);
+  }
+  queued = true;
+  assert.deepEqual((await run()).items, []);
+  queued = false;
+  child = true;
+  assert.deepEqual((await run()).items, []);
+  child = false;
+  const stale = (await run()).items[0]!;
+  const second = await create("om_second");
+  const next = (await run()).items.find((i) => i.agent === second)!;
+  f.accept("om_more", "continue", "om_first");
+  assert.equal((await run([stale.ticket])).skipped, 1);
+  assert.deepEqual(archived, []);
+  const confirmed = await run([next.ticket, next.ticket]);
+  assert.equal(confirmed.archived, 1);
+  assert.equal(confirmed.skipped, 1);
+  assert.deepEqual(archived, [second]);
+  assert.equal(f.db.session("im", "om_normal"), "default");
+  assert.equal(f.db.session("im", "om_second"), second);
+  assert.equal(f.db.taskArchived("om_second"), true);
+  f.restart();
+  assert.ok(!f.db.privateJobs("im", "ou_one").some((j) => j.conversation === "om_second"));
+  const sent = f.sends.length;
+  await f.message("om_try", "continue", "om_second");
+  assert.equal(f.db.getJob("om_try")?.error, "task_archived");
+  assert.ok(f.replies.some((r) => r.includes("已归档")));
+  Reflect.deleteProperty(f.agents.get(second)!, "archivedAt");
+  await f.message("om_restored", "continue", "om_second");
+  assert.equal(f.sends.at(-1)?.agent, second);
+  assert.equal(f.db.taskArchived("om_second"), false);
+  assert.equal(
+    f.sends.slice(sent, -1).some((s) => s.agent === second || s.agent === "default"),
+    false,
+  );
+  assert.equal(f.created, 2);
 });

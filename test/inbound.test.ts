@@ -339,3 +339,20 @@ test("authorized humans can keep replying without @ to known tasks, including sc
   assert.equal(read("text", { text: "没有等待的机器人回复" }), undefined);
   assert.equal(read("image", { image_key: "img_x" }), undefined);
 });
+
+test("private thread replies require a unique topic and cannot fall back to default", () => {
+  const { privateConfig, input } = privateInput("text", JSON.stringify({ text: "continue" }));
+  const read = (extra: object) =>
+    normalizeEvent(
+      { ...input, message: { ...input.message, ...extra } },
+      privateConfig,
+      "ou_self",
+      (_r, id) => ({ omt_a: "om_a", om_result: "om_a", om_other: "om_b" })[id],
+    );
+  assert.equal(read({ thread_id: "omt_a" })?.incoming.conversation, "om_a");
+  assert.equal(read({ thread_id: "omt_unknown" }), undefined);
+  assert.equal(
+    read({ parent_id: "om_result", thread_id: "omt_a", root_id: "om_other" }),
+    undefined,
+  );
+});

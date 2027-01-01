@@ -31,8 +31,8 @@ async function chooseGroups(
 ) {
   console.log(
     t(
-      "群聊使用已有工作区，每个话题使用独立的 Codex 只读会话。仅你可以发起，答复全群可见。",
-      "Each group topic gets a read-only Codex session in an existing workspace. Only you can ask. Everyone in the group can see replies.",
+      "新群默认共用本群的 Codex 只读会话。用 /task 开启独立话题。仅你可以发起，答复全群可见。",
+      "Each new group shares a read-only Codex session. Use /task for a separate topic. Only you can ask. Everyone in the group can see replies.",
     ),
   );
   const mode = await ask(
@@ -217,8 +217,8 @@ export async function setup(groupsOnly = false) {
     muted = false;
     console.log(
       t(
-        "\n请在飞书后台启用长连接、订阅 im.message.receive_v1 并发布应用。",
-        "\nEnable long connections, subscribe to im.message.receive_v1 and publish the app in Feishu.",
+        "\n请启用长连接并订阅 im.message.receive_v1。使用卡片按钮需在回调配置中订阅 card.action.trigger，原地更新还需 im:message:update 权限。配置后发布应用。",
+        "\nEnable long connections and subscribe to im.message.receive_v1. For card buttons, subscribe to card.action.trigger in Callback Configuration. Grant im:message:update for in-place updates. Then publish the app.",
       ),
     );
     if (!/^[\w-]+$/.test(secret)) throw new Error("invalid_app_secret");

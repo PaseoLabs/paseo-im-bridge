@@ -1,4 +1,8 @@
-import type { Config, Secrets } from "./config.js";
+import { commandKey, newTaskInput, groupNotice, groupQuery } from "./chat-commands.js";
+import { isQuestion } from "./recall.js";
+import type { Incoming } from "./store.js";
+import type { Config, Secrets, Route } from "./config.js";
+import { CommandCards } from "./command-card.js";
 import { handleChoice } from "./choice-card.js";
 import { reviewLogin } from "./private-queries.js";
 import { memoryIntent } from "./assistant.js";
@@ -15,6 +19,58 @@ import { Worker, type Log } from "./worker.js";
 import { listen } from "./http.js";
 import type { BridgeContext } from "./actions.js";
 
+// Split only informational questions to a dedicated DM. Corrections, stops,
+// media, workspace commands and ambiguous instructions keep the original path.
+export function privateFollowUp(
+  store: Store,
+  route: Route,
+  input: Incoming,
+  standalone: boolean,
+): Incoming {
+  if (
+    route.chatType !== "p2p" ||
+    route.agent?.kind !== "existing" ||
+    route.assistant ||
+    route.userIds.length !== 1 ||
+    route.userIds[0] !== input.senderId ||
+    !input.privateReceipt ||
+    input.senderType !== "user" ||
+    input.mediaKind ||
+    input.detached ||
+    input.threadId ||
+    input.messageId === input.conversation ||
+    store.workspacePin(route.id, input.conversation) ||
+    store.session(route.id, input.conversation) !== route.agent.agentId
+  )
+    return input;
+  const text = input.text.trim();
+  const explicit = /^(?:追问[：:]\s*|\/ask\s+)\S/iu.test(text);
+  if (
+    !explicit &&
+    ((!isQuestion(text) && !/是不是|有没有|能不能|可不可以|么[。！]?$/.test(text)) ||
+      /补充|修改|改为|调整|取消|中止|终止|暂停|停止|别发|禁止|先停|先别|撤回|别动|删除|回滚|改一下|先做|先把|请把|能否先|别再|不要|不用|请先|先不|等等|先等|换成|改成|帮我|你来|能不能先|\b(?:stop|hold|cancel|wait|instead|pause|don't|do not|change|please)\b/iu.test(
+        text,
+      ))
+  )
+    return input;
+  const owner = store.owner(route.id, input.conversation, route.agent.agentId);
+  if (
+    !owner?.anchor ||
+    owner.state !== "running" ||
+    owner.senderId !== input.senderId ||
+    owner.questionFor ||
+    store.hasPendingSuccessor(owner)
+  )
+    return input;
+  return {
+    ...input,
+    conversation: input.messageId,
+    detached: true,
+    questionFor: owner.messageId,
+    ...(!standalone ? { replyOrigin: input.conversation } : {}),
+  };
+}
+
 export function stateIdentity(config: Config): string {
   return JSON.stringify([
     1,
@@ -28,6 +84,11 @@ export function stateIdentity(config: Config): string {
 export interface BridgeService {
   context: BridgeContext;
   diagnose(): ReturnType<typeof diagnoseConnection>;
+  restoreSession(ticket: string): Promise<boolean>;
+  taskArchive(
+    route: string,
+    tickets?: string[],
+  ): Promise<import("./task-archive.js").ArchiveResult>;
   groups: AutoGroups;
   groupName(chatId: string): Promise<string | undefined>;
   close(pending?: Iterable<Promise<void>>): Promise<void>;
@@ -50,6 +111,9 @@ export async function startService(
     ...initial,
     englishStatus: options.englishStatus ?? initial.englishStatus ?? false,
     routes: [...initial.routes],
+    get hidePrivateProgressDetails() {
+      return initial.hidePrivateProgressDetails ?? initial.hideProgressDetails ?? true;
+    },
     get hideProgressDetails() {
       return initial.hideProgressDetails ?? true;
     },
@@ -190,7 +254,28 @@ export async function startService(
       deliveries.add(delivery);
       updateFeedback();
     };
+    const cards = new CommandCards(
+      config,
+      durable,
+      (route, job, name, page) =>
+        worker.command(route, job, agent.capabilities().connected, name, page),
+      (card, content) => messages.updateQuery(card, content),
+      (route, job, target) => {
+        if (!agent.capabilities().connected || !worker.requestCardStop(route, job, target))
+          return false;
+        dispatchInput();
+        return true;
+      },
+      (work) => {
+        const update = work
+          .catch(() => log("command_update_failed", {}))
+          .finally(() => deliveries.delete(update));
+        deliveries.add(update);
+      },
+    );
     const onChoice = (event: unknown) => {
+      const query = cards.click(event);
+      if (query) return query;
       const approval = agent.approvals.click(event);
       if (approval) {
         if (approval.toast.type === "success") dispatchInput();
@@ -217,6 +302,26 @@ export async function startService(
       );
       if (!normalized) return;
       const { incoming, route } = normalized;
+      const separate = newTaskInput(route, incoming);
+      if (separate) {
+        if (durable.accept(separate) === "accepted") {
+          dispatchInput();
+          updateFeedback();
+        }
+        return;
+      }
+      if (route.automaticWorkspaceId && route.chatType === "group") {
+        const notice = groupNotice(durable, incoming, config.englishStatus);
+        if (notice) {
+          durable.groupNotice(incoming, notice, groupQuery(incoming));
+          return;
+        }
+      }
+      const key = commandKey(route, incoming);
+      if (key) {
+        durable.acceptCommand(incoming, key);
+        return;
+      }
       const askAssistant =
         route.assistant &&
         normalized.standalonePrivate &&
@@ -279,11 +384,15 @@ export async function startService(
         )
           return;
       }
+      const request =
+        command || independent || askAssistant
+          ? incoming
+          : privateFollowUp(durable, route, incoming, !!normalized.standalonePrivate);
       const result = durable.accept(
-        normalized.incoming,
+        request,
         normalized.route.reviewers !== undefined,
         Boolean(route.tasks && incoming.conversation === incoming.messageId),
-        command || independent || askAssistant
+        command || independent || askAssistant || request.questionFor
           ? 0
           : normalized.standalonePrivate ||
               task ||
@@ -325,6 +434,8 @@ export async function startService(
       close,
       groups,
       diagnose: () => diagnoseConnection(config, messages, agent),
+      restoreSession: (ticket) => agent.restoreSession(ticket, signal),
+      taskArchive: (route, tickets) => agent.taskArchive.run(route, tickets, signal),
       groupName: (chatId) => messages.groupName(chatId),
     };
   } catch (error) {

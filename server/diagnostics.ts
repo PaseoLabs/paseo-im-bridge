@@ -132,11 +132,14 @@ async function read<T>(query: () => Promise<T>, ms: number): Promise<T | undefin
 export async function diagnoseConnection(
   config: Config,
   messages: Pick<Feishu, "client" | "botOpenId" | "status">,
-  agent: Pick<Paseo, "capabilities" | "describe" | "groupWorkspaceAvailable">,
+  agent: Pick<Paseo, "capabilities" | "checkSession" | "groupWorkspaceAvailable"> &
+    Partial<Pick<Paseo, "sharedTargetAvailable">>,
   timeout = 6000,
 ) {
-  const groups = !!config.groupDefaults || config.routes.some((r) => r.chatType === "group");
-  const direct = config.routes.some((r) => r.chatType === "p2p");
+  const groups =
+    (!!config.groupDefaults && !config.groupDefaults.disableGroups) ||
+    config.routes.some((r) => r.chatType === "group");
+  const direct = !!config.groupDefaults?.direct || config.routes.some((r) => r.chatType === "p2p");
   const rules: Rule[] = [send, readMessages];
   if (direct) rules.push(dm);
   if (groups) rules.push(mention);
@@ -160,21 +163,30 @@ export async function diagnoseConnection(
     ),
     read(() => messages.client.application.v6.scope.list({}), timeout),
     connected && ids.size
-      ? read(async (): Promise<Probe> => {
+      ? read(async () => {
           const deadline = Date.now() + timeout;
+          const archived: { label: string; ticket?: string }[] = [];
+          let state: Probe = "ok";
           for (const id of ids) {
-            if (Date.now() >= deadline) return "unknown";
+            if (Date.now() >= deadline) return;
             try {
-              await agent.describe(id);
+              const issue = await agent.checkSession(id);
+              if (issue) archived.push(issue);
             } catch (error) {
-              return error instanceof DestinationUnavailableError ? "failed" : "unknown";
+              if (error instanceof DestinationUnavailableError) state = "failed";
+              else if (state !== "failed") state = "unknown";
             }
           }
-          return "ok";
+          return { state, archived };
         }, timeout)
       : undefined,
     connected && shared
-      ? read(() => agent.groupWorkspaceAvailable(shared.workspaceId, shared.cwd), timeout)
+      ? read(
+          () =>
+            agent.sharedTargetAvailable?.(shared.workspaceId, shared.cwd) ??
+            agent.groupWorkspaceAvailable(shared.workspaceId, shared.cwd),
+          timeout,
+        )
       : undefined,
   ]);
   const scopes =
@@ -196,7 +208,19 @@ export async function diagnoseConnection(
     permissions: !scopes ? "unknown" : missing.length ? "failed" : "ok",
     missing,
     groups,
-    ...(ids.size ? { sessions: host && sessions ? sessions : ("unknown" as const) } : {}),
+    ...(ids.size
+      ? {
+          sessions:
+            !host || !sessions
+              ? ("unknown" as const)
+              : sessions.archived.length
+                ? ("failed" as const)
+                : sessions.state,
+        }
+      : {}),
+    ...(host && sessions?.archived.length
+      ? { archived: sessions.archived, otherSessions: sessions.state }
+      : {}),
     ...(shared ? { workspace: workspaceProbe(host, workspace) } : {}),
   } as const;
 }

@@ -1,3 +1,4 @@
+import { binding } from "./profiles.js";
 import { createHash } from "node:crypto";
 import { readFileSync, statSync } from "node:fs";
 import { resolve, dirname, isAbsolute } from "node:path";
@@ -157,6 +158,9 @@ export const configSchema = z
           .max(256)
           .default([]),
         requireConfirmation: z.boolean(),
+        profile: binding.optional(),
+        direct: z.literal(true).optional(),
+        disableGroups: z.literal(true).optional(),
       })
       .strict()
       .optional(),
@@ -179,6 +183,17 @@ export const configSchema = z
     return config;
   })
   .superRefine((config, ctx) => {
+    if (
+      (config.groupDefaults?.disableGroups && !config.groupDefaults.direct) ||
+      (config.groupDefaults?.direct &&
+        (config.groupDefaults.access === "all" || config.routes.some((r) => r.chatType === "p2p")))
+    ) {
+      ctx.addIssue({
+        code: "custom",
+        message: "Shared direct messages require named users and no existing private route",
+        path: ["groupDefaults"],
+      });
+    }
     if (!config.routes.length && !config.groupDefaults)
       ctx.addIssue({
         code: "custom",
@@ -381,12 +396,21 @@ export const configSchema = z
       });
   });
 type StaticConfig = z.infer<typeof configSchema>;
+// Feishu message IDs start with om_. This session key is scoped to a single route.
+export const GROUP_CHAT = "group-chat";
 export type Route = StaticConfig["routes"][number] & { automaticWorkspaceId?: string };
 export type Config = Omit<StaticConfig, "routes"> & {
   routes: Route[];
   hideProgressDetails?: boolean;
+  hidePrivateProgressDetails?: boolean;
   englishStatus?: boolean;
 };
+export function showProgressDetails(config: Config, route: Route): boolean {
+  if (route.tasks?.progress === false) return false;
+  return !(route.chatType === "p2p"
+    ? (config.hidePrivateProgressDetails ?? config.hideProgressDetails)
+    : config.hideProgressDetails);
+}
 export interface Secrets {
   appSecret: string;
   paseoPassword?: string;

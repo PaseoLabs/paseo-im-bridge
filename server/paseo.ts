@@ -1,17 +1,28 @@
+import { TaskArchive, conversationKey, workspaceAgentKey } from "./task-archive.js";
+import { supportsNewTask } from "./chat-commands.js";
+import { resolveProfile } from "./profiles.js";
 import { createHash, randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
-import { createHostClient } from "./host.js";
+import { createHostClient, lookupAgent } from "./host.js";
 import type { HostClient, HostAgent } from "./host.js";
-import { assistantKey, stableAgentId, type Config, type Route } from "./config.js";
+import {
+  GROUP_CHAT,
+  showProgressDetails,
+  assistantKey,
+  stableAgentId,
+  type Config,
+  type Route,
+} from "./config.js";
 import { interruption, preflightInterruption } from "./recovery.js";
 import { ApprovalCards } from "./approval-card.js";
 import { privateApproval } from "./private-approval.js";
-import { toolActivity } from "./progress.js";
+import { privateAnswer, privateMilestone, toolActivity } from "./progress.js";
 import { Store } from "./store.js";
 import {
   permitted,
+  shortId,
   visible,
   workspaceCatalog,
   type WorkspacePin,
@@ -25,6 +36,7 @@ import {
   anchorSchema,
   cooperativeDeliveryEnd,
   ownedPrompt,
+  verifyReviewerTurns,
   selectResponse,
   TurnAccessChanged,
   type TurnAnchor,
@@ -49,20 +61,14 @@ function assistantWorkspaceId(config: Config, route: Route) {
   );
 }
 
-// The host reports an absent ID as either null or a targeted RPC error.
-// A timeout or an unrelated lookup failure must never authorize creation.
-async function lookupAgent(client: HostClient, agentId: string) {
-  try {
-    return await client.fetchAgent(agentId);
-  } catch (error) {
-    if (error instanceof Error && error.message === "Agent not found: " + agentId) return null;
-    throw error;
-  }
-}
-
 export class Paseo implements AgentPort {
   readonly approvals: ApprovalCards;
+  readonly taskArchive: TaskArchive;
+  archiving(id: string) {
+    return this.taskArchive.busy.has(id);
+  }
   private readonly answered = new Set<string>();
+  private readonly reviewerProofs = new Set<string>();
   private client: HostClient | undefined;
   private readonly subscriptions = new Map<string, { handle: Subscription; lastUse: number }>();
   // Keep uncommitted evidence across a reconnect. A different event for the same
@@ -75,6 +81,7 @@ export class Paseo implements AgentPort {
     private readonly password?: string,
   ) {
     this.approvals = new ApprovalCards(config, store);
+    this.taskArchive = new TaskArchive(config, store, () => this.verified());
   }
   async connect(): Promise<void> {
     if (this.client?.isConnected) {
@@ -116,6 +123,7 @@ export class Paseo implements AgentPort {
   async close(): Promise<void> {
     const client = this.client;
     this.client = undefined;
+    this.recovery.clear();
     this.subscriptions.clear();
     if (client) await client.close();
   }
@@ -208,6 +216,13 @@ export class Paseo implements AgentPort {
     }
     if (this.subscriptions.get(agentId) !== watch) throw new Error("timeline_connection_lost");
   }
+  async sharedTargetAvailable(id: string, cwd: string) {
+    const ref = this.config.groupDefaults?.profile;
+    return (
+      (await this.groupWorkspaceAvailable(id, cwd)) &&
+      (!ref || !!(await resolveProfile(this.verified(), ref)))
+    );
+  }
   async groupWorkspaceAvailable(id: string, cwd: string) {
     const client = this.verified();
     const list = await client.fetchWorkspaces({
@@ -264,28 +279,33 @@ export class Paseo implements AgentPort {
   }
   private async resolveWorkspace(agentId: string, client = this.verified()) {
     const found = await lookupAgent(client, agentId);
-    if (!found || found.agent.id !== agentId || found.agent.archivedAt || !found.agent.workspaceId)
+    if (!found || found.agent.id !== agentId || found.agent.archivedAt)
       throw new DestinationUnavailableError("agent_unavailable");
+    return this.findWorkspace(found.agent, client);
+  }
+  private async findWorkspace(agent: HostAgent, client: HostClient) {
+    const agentId = agent.id;
+    if (!agent.workspaceId) throw new DestinationUnavailableError("agent_unavailable");
     let cursor: string | undefined;
     const visited = new Set<string>();
     do {
       const workspaces = await client.fetchWorkspaces({
         includeBackground: true,
         filter: {
-          idPrefix: found.agent.workspaceId,
+          idPrefix: agent.workspaceId,
           includeBackground: true,
           includeInternal: true,
         },
         page: { limit: 100, ...(cursor ? { cursor } : {}) },
       });
-      const workspace = workspaces.entries.find((entry) => entry.id === found.agent.workspaceId);
+      const workspace = workspaces.entries.find((entry) => entry.id === agent.workspaceId);
       if (workspace) {
         if (workspace.archivingAt) throw new DestinationUnavailableError("agent_unavailable");
         if (this.verified() !== client) throw new Error("paseo_connection_changed");
         const identity: AgentIdentity = {
           serverId: this.config.paseo.serverId,
           agentId,
-          agentName: found.agent.title || agentId,
+          agentName: agent.title || agentId,
           workspaceId: workspace.id,
           workspaceName: workspace.title || workspace.name,
         };
@@ -299,6 +319,90 @@ export class Paseo implements AgentPort {
     } while (cursor);
     throw new DestinationUnavailableError("agent_unavailable");
   }
+
+  // A confirmation names one observed archive event. Never take an arbitrary agent ID from the UI.
+  private readonly recovery = new Map<
+    string,
+    { ticket: string; expires: number; workspace: string; archivedAt: string; route: string }
+  >();
+  private fixedPrivateRoute(id: string) {
+    return this.config.routes.find(
+      (r) =>
+        r.chatType === "p2p" &&
+        r.assistant !== "managed" &&
+        r.agent?.kind === "existing" &&
+        r.agent.agentId === id,
+    );
+  }
+
+  private async fixedTarget(id: string, client: HostClient) {
+    const agent = (await lookupAgent(client, id))?.agent;
+    if (!agent || agent.id !== id || !agent.workspaceId)
+      throw new DestinationUnavailableError("agent_unavailable");
+    const route = this.fixedPrivateRoute(id);
+    if (route) {
+      const binding = this.store.assistant(id);
+      if (
+        agent.labels?.feishuBridge ||
+        agent.labels?.feishuAssistant ||
+        agent.labels?.feishuConversation ||
+        (binding &&
+          (binding.route !== route.id ||
+            binding.owner !== route.userIds[0] ||
+            (binding.workspace && binding.workspace !== agent.workspaceId)))
+      )
+        throw new DestinationUnavailableError("agent_identity_collision");
+    }
+    const { workspace } = await this.findWorkspace(agent, client);
+    return { agent, workspace, route };
+  }
+
+  async checkSession(id: string) {
+    this.recovery.delete(id);
+    const client = this.verified();
+    const { agent, workspace, route } = await this.fixedTarget(id, client);
+    if (!agent.archivedAt) return;
+    const label =
+      (agent.title || agent.provider || "Paseo").replace(/[\r\n]+/g, " ").slice(0, 80) +
+      " · " +
+      id.slice(0, 8);
+    if (!route || client.getLastServerInfoMessage()?.features?.unarchiveAgent !== true)
+      return { label };
+    const ticket = randomUUID();
+    this.recovery.set(id, {
+      ticket,
+      workspace: workspace.id,
+      archivedAt: agent.archivedAt,
+      route: route.id,
+      expires: Date.now() + 300000,
+    });
+    return { label, ticket };
+  }
+
+  async restoreSession(ticket: string, signal: AbortSignal) {
+    const entry = [...this.recovery].find(([, record]) => record.ticket === ticket);
+    if (!entry) return false;
+    const [id, record] = entry;
+    this.recovery.delete(id);
+    if (signal.aborted || Date.now() >= record.expires) return false;
+    const client = this.verified();
+    const { agent, workspace, route } = await this.fixedTarget(id, client);
+    if (
+      !route ||
+      route.id !== record.route ||
+      workspace.id !== record.workspace ||
+      agent.archivedAt !== record.archivedAt ||
+      signal.aborted ||
+      Date.now() >= record.expires ||
+      client.getLastServerInfoMessage()?.features?.unarchiveAgent !== true ||
+      this.verified() !== client
+    )
+      return false;
+    await client.unarchiveAgent(id, { timeout: 6000 });
+    const current = await this.fixedTarget(id, client);
+    return !current.agent.archivedAt && current.workspace.id === record.workspace;
+  }
+
   private async reservedWorkspaces(client: HostClient) {
     const reserved = this.store.assistantWorkspaces();
     for (const other of this.config.routes) {
@@ -358,48 +462,76 @@ export class Paseo implements AgentPort {
     const policy = route.workspaceRouting;
     if (!policy || policy === true || route.chatType !== "p2p")
       throw new DestinationUnavailableError("agent_not_authorized");
-    // Private workspaces can contain unrelated Paseo sessions. Never adopt an arbitrary agent.
-    const key = JSON.stringify([
-      "private-workspace",
-      this.config.feishu.appId,
-      this.config.feishu.tenantKey,
-      route.id,
-      route.chatId,
-      pin.owner,
-      pin.projectId,
-      pin.workspaceId,
-    ]);
+    // Regular workspace tasks reuse one agent. /task has a distinct identity
+    // per inbound message, including after a lost creation ACK or restart.
+    const separate = this.store.independentTask(route.id, pin.request);
+    const key = workspaceAgentKey(this.config, route, pin, separate);
     const agentId = stableAgentId(key);
     if (knownId && knownId !== agentId)
       throw new DestinationUnavailableError("agent_identity_collision");
     let agent = (await lookupAgent(client, agentId))?.agent;
     if (!agent && !knownId) {
-      if (this.store.privateAgentUsed(route.id, pin.owner, pin.workspaceId))
+      if (!separate && this.store.privateAgentUsed(route.id, pin.owner, pin.workspaceId))
         throw new DestinationUnavailableError("agent_unavailable");
       if (
         !entry.workspaceDirectory ||
         !isAbsolute(entry.workspaceDirectory) ||
         (entry.setupStatus && entry.setupStatus !== "completed") ||
-        entry.status === "running" ||
-        entry.status === "needs_input" ||
+        (!separate && (entry.status === "running" || entry.status === "needs_input")) ||
         this.verified() !== client
       )
         throw new DestinationUnavailableError("agent_unavailable");
+      let launch = {};
+      if (separate) {
+        if (!supportsNewTask(route) || route.agent?.kind !== "existing")
+          throw new DestinationUnavailableError("agent_not_authorized");
+        const parent = (await lookupAgent(client, route.agent.agentId))?.agent;
+        if (
+          !parent ||
+          parent.archivedAt ||
+          parent.id !== route.agent.agentId ||
+          parent.workspaceId !== entry.id ||
+          this.verified() !== client
+        )
+          throw new DestinationUnavailableError("agent_not_authorized");
+        if (parent.provider === policy.provider)
+          launch = {
+            ...(parent.model ? { model: parent.model } : {}),
+            ...(parent.thinkingOptionId ? { thinkingOptionId: parent.thinkingOptionId } : {}),
+          };
+      }
       agent = await client.createAgent({
         agentId,
+        ...launch,
         workspaceId: entry.id,
         cwd: entry.workspaceDirectory,
         provider: policy.provider,
-        modeId: policy.modeId,
-        title: "Feishu · " + (entry.title || entry.name).slice(0, 64),
+        modeId: separate && policy.provider === "omp" ? "ask" : policy.modeId,
+        ...(separate && policy.provider === "codex"
+          ? {
+              providerOptions: { sandbox_mode: "read-only", approval_policy: "on-request" },
+            }
+          : {}),
+        title:
+          "Feishu · " +
+          (entry.title || entry.name).slice(0, 64) +
+          (separate ? " · " + shortId(pin.request) : ""),
         idempotencyKey: "feishu:" + agentId,
         labels: { feishuBridge: this.config.feishu.appId, feishuConversation: key },
       });
     }
+    if (agent?.archivedAt && separate && knownId)
+      throw new DestinationUnavailableError("task_archived");
     if (!agent || agent.archivedAt) throw new DestinationUnavailableError("agent_unavailable");
     if (
       agent.id !== agentId ||
       agent.workspaceId !== entry.id ||
+      (separate &&
+        (agent.provider !== policy.provider ||
+          (policy.provider === "codex" &&
+            (agent.options?.sandbox_mode !== "read-only" ||
+              agent.options.approval_policy !== "on-request")) ||
+          (policy.provider === "omp" && agent.currentModeId !== "ask"))) ||
       agent.labels.feishuConversation !== key ||
       agent.labels.feishuBridge !== this.config.feishu.appId
     )
@@ -482,12 +614,7 @@ export class Paseo implements AgentPort {
     if (route.assistant && route.agent?.kind === "existing")
       return this.ensureAssistant(route, route.agent.agentId, knownId);
     const client = this.verified();
-    const key = JSON.stringify([
-      this.config.feishu.appId,
-      this.config.feishu.tenantKey,
-      route.id,
-      conversation,
-    ]);
+    const key = conversationKey(this.config, route, conversation);
     if (target) {
       const agentId = stableAgentId(key);
       const attempt = this.store.task(route.id, conversation)?.workspaceAttempt ?? 0;
@@ -560,6 +687,10 @@ export class Paseo implements AgentPort {
         this.verified() !== client)
     )
       throw new DestinationUnavailableError("agent_not_authorized");
+    const ref = route.automaticWorkspaceId ? this.config.groupDefaults?.profile : undefined;
+    const launch = ref ? await resolveProfile(client, ref) : undefined;
+    if (ref && (!launch || this.verified() !== client))
+      throw new DestinationUnavailableError("agent_not_authorized");
     let found = await lookupAgent(client, agentId);
     if (!found && !knownId && route.agent?.kind === "per-thread") {
       const agent = await client.createAgent({
@@ -571,21 +702,29 @@ export class Paseo implements AgentPort {
         ...(route.automaticWorkspaceId
           ? {
               workspaceId: route.automaticWorkspaceId,
-              providerOptions: { sandbox_mode: "read-only", approval_policy: "on-request" },
+              ...launch,
+              ...(ref?.provider === "omp"
+                ? {}
+                : {
+                    providerOptions: { sandbox_mode: "read-only", approval_policy: "on-request" },
+                  }),
             }
           : {}),
         title: route.automaticWorkspaceId
-          ? `飞书 · ${route.chatId.slice(-6)} · ${conversation.slice(-6)}`
+          ? `飞书 · ${route.chatId.slice(-6)} · ${conversation === GROUP_CHAT ? "群聊" : conversation.slice(-6)}`
           : `Feishu ${route.id}`,
         idempotencyKey: `feishu:${agentId}`,
         labels: {
           feishuBridge: this.config.feishu.appId,
           feishuConversation: key,
+          ...(ref ? { feishuProfile: ref.revision } : {}),
           ...(route.automaticWorkspaceId ? { feishuAutomaticGroup: route.id } : {}),
         },
       });
       found = { agent, project: null };
     }
+    if (found?.agent.archivedAt && knownId && this.store.independentTask(route.id, conversation))
+      throw new DestinationUnavailableError("task_archived");
     if (!found || found.agent.archivedAt)
       throw new DestinationUnavailableError("agent_unavailable");
     if (
@@ -594,8 +733,12 @@ export class Paseo implements AgentPort {
         route.agent?.kind !== "per-thread" ||
         found.agent.provider !== route.agent.provider ||
         found.agent.currentModeId !== route.agent.modeId ||
-        found.agent.options?.sandbox_mode !== "read-only" ||
-        found.agent.options?.approval_policy !== "on-request" ||
+        found.agent.labels.feishuProfile !== ref?.revision ||
+        (!!launch?.model && found.agent.model !== launch.model) ||
+        (!!launch?.thinkingOptionId && found.agent.thinkingOptionId !== launch.thinkingOptionId) ||
+        (ref?.provider !== "omp" &&
+          (found.agent.options?.sandbox_mode !== "read-only" ||
+            found.agent.options?.approval_policy !== "on-request")) ||
         found.agent.labels.feishuAutomaticGroup !== route.id ||
         found.agent.cwd !== route.agent.cwd)
     )
@@ -676,9 +819,46 @@ export class Paseo implements AgentPort {
       return { ...page, agent: page.agent, gap: true };
     return { ...page, agent: page.agent };
   }
-  private async liveOwner(agentId: string, anchor: TurnAnchor) {
+  private async observationPage(
+    client: HostClient,
+    agentId: string,
+    anchor: TurnAnchor,
+    encodedAnchor?: string,
+  ) {
+    const history = await this.history(client, agentId, anchor);
+    const route = this.fixedPrivateRoute(agentId);
+    const job = route && this.store.getJob(anchor.messageId);
+    const privateServerId =
+      route &&
+      job &&
+      job.routeId === route.id &&
+      job.agentId === agentId &&
+      job.anchor === encodedAnchor &&
+      job.senderType === "user" &&
+      route.userIds.length === 1 &&
+      route.userIds[0] === job.senderId
+        ? this.config.paseo.serverId
+        : undefined;
+    const page = privateServerId
+      ? await verifyReviewerTurns(
+          history,
+          anchor,
+          privateServerId,
+          (id) => client.fetchAgentTimeline(id, { direction: "tail", limit: 40, wholeTurns: true }),
+          this.reviewerProofs,
+        )
+      : history;
+    if (this.verified() !== client) throw new Error("timeline_observation_unavailable");
+    return { page, route, job, privateServerId };
+  }
+  private async liveOwner(agentId: string, anchor: TurnAnchor, readAnchor?: string) {
     const client = this.verified();
-    const page = await this.history(client, agentId, anchor);
+    const { page, privateServerId } = await this.observationPage(
+      client,
+      agentId,
+      anchor,
+      readAnchor,
+    );
     const { agent } = page;
     const access = stateAccess(agent);
     if (access === "idle") return { access: await this.idleQueue(client, agentId) };
@@ -690,7 +870,7 @@ export class Paseo implements AgentPort {
       !agent.capabilities.supportsMcpServers
     )
       return { access };
-    const own = ownedPrompt(page, anchor);
+    const own = ownedPrompt(page, anchor, privateServerId);
     if (
       !("turnId" in own) ||
       own.turnId !== agent.activeTurn.turnId ||
@@ -717,11 +897,17 @@ export class Paseo implements AgentPort {
     const queue = await client.listAgentQueue(agentId);
     return !queue.held && !queue.items.length ? "idle" : "wait";
   }
-  async turnAccess(agentId: string, ownerAnchor: string | null): Promise<TurnAccess> {
+  async turnAccess(
+    agentId: string,
+    ownerAnchor: string | null,
+    checkUpdates = false,
+  ): Promise<TurnAccess> {
     if (ownerAnchor) {
       const anchor = anchorSchema.parse(JSON.parse(ownerAnchor));
       if (anchor.agentId !== agentId) return "wait";
-      return (await this.liveOwner(agentId, anchor)).access;
+      // Only the read check accepts proven child receipts. Steering and approvals
+      // independently require the original strict ownership check.
+      return (await this.liveOwner(agentId, anchor, checkUpdates ? ownerAnchor : undefined)).access;
     }
     const client = this.verified();
     const found = await client.fetchAgent(agentId);
@@ -873,12 +1059,18 @@ export class Paseo implements AgentPort {
     const client = this.verified();
     let successfulTerminalObserved = false;
     const readResponse = async (): Promise<Observation> => {
-      const page = await this.history(client, agentId, anchor);
+      const { page, route, job, privateServerId } = await this.observationPage(
+        client,
+        agentId,
+        anchor,
+        encodedAnchor,
+      );
       const agent = page.agent;
       const observed = selectResponse(
         page,
         anchor,
         {
+          privateServerId,
           status: agent.status,
           activeTurnId: agent.activeTurn?.turnId ?? null,
           pendingPermissions: agent.pendingPermissions.length > 0,
@@ -893,7 +1085,8 @@ export class Paseo implements AgentPort {
       );
       if (observed.state !== "permission") this.approvals.clear(anchor.messageId);
       if (observed.state === "running" || observed.state === "permission") {
-        const own = ownedPrompt(page, anchor);
+        const strict = ownedPrompt(page, anchor);
+        const own = "turnId" in strict ? strict : ownedPrompt(page, anchor, privateServerId);
         if ("turnId" in own) {
           this.store.observeActivity(
             anchor.messageId,
@@ -907,6 +1100,7 @@ export class Paseo implements AgentPort {
           if (agent.activeTurn?.turnId === own.turnId && after !== undefined) {
             if (
               observed.state === "permission" &&
+              "turnId" in strict &&
               !stop &&
               (await this.approvePrivateTool(
                 client,
@@ -920,8 +1114,13 @@ export class Paseo implements AgentPort {
               this.store.observeActivity(anchor.messageId, page.window.nextSeq, null);
               return { state: "running" };
             }
+            // Child completions move the final-answer boundary, not the start of this run.
             const boundary = page.entries.find(
-              (e) => e.turnId === own.turnId && e.seqEnd === after,
+              (e) =>
+                e.turnId === own.turnId &&
+                (anchor.cooperative
+                  ? e.seqEnd === after
+                  : e.item.type === "user_message" && e.item.clientMessageId === anchor.messageId),
             );
             const since = Date.parse(boundary?.timestamp ?? "");
             this.store.matchProgress(
@@ -929,7 +1128,29 @@ export class Paseo implements AgentPort {
               Number.isFinite(since) ? Math.max(since, anchor.since) : null,
               agent.workspaceId,
               toolActivity(page.entries, own.turnId, after, this.config.englishStatus),
+              privateServerId && route && showProgressDetails(this.config, route)
+                ? privateMilestone(page.entries, own.turnId, after)
+                : null,
             );
+          }
+        }
+      }
+      if (
+        privateServerId &&
+        job &&
+        job.state === "running" &&
+        !anchor.cooperative &&
+        (observed.state === "running" || observed.state === "completed")
+      ) {
+        const q = this.store.pendingQuestion(job);
+        if (q) {
+          const own = ownedPrompt(page, anchor, privateServerId);
+          if (
+            "turnId" in own &&
+            (observed.state === "completed" || agent.activeTurn?.turnId === own.turnId)
+          ) {
+            const reply = privateAnswer(page.entries, own.turnId, own.promptEnd, q.receipt);
+            if (reply) return { ...observed, sideReply: reply };
           }
         }
       }

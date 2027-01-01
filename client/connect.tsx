@@ -13,7 +13,8 @@ type Props = Pick<PluginSurfaceProps, "theme" | "host"> & {
   info: Management;
   confirm: boolean;
   english: boolean;
-  done: () => void;
+  connection: string;
+  done: (saved?: string) => void;
 };
 type Session = Extract<Result, { session: string }>;
 type T = (zh: string, en: string) => string;
@@ -27,6 +28,9 @@ const drafts = new Map<
     session: string;
     agent: string | null;
     workspace: string | null;
+    profile?: Target["profile"];
+    direct?: boolean | undefined;
+    members: string;
     dm: boolean;
     groups: boolean;
     confirm: boolean;
@@ -134,7 +138,7 @@ function Picker({
   );
 }
 
-export function ConnectionEditor({ theme, host, info, english, confirm, done }: Props) {
+export function ConnectionEditor({ connection, theme, host, info, english, confirm, done }: Props) {
   const t: T = (zh, en) => (english ? en : zh);
   const c = theme.colors;
   const title = {
@@ -169,12 +173,17 @@ export function ConnectionEditor({ theme, host, info, english, confirm, done }: 
   const [pollFailures, setPollFailures] = useState(0);
   const [review, setReview] = useState(false);
   const [dm, setDm] = useState(draft?.dm ?? !!info.agent);
-  const [groups, setGroups] = useState(draft?.groups ?? !!info.workspace);
+  const [groups, setGroups] = useState(draft?.groups ?? (!!info.workspace && !info.disableGroups));
+  const [members, setMembers] = useState(draft?.members ?? info.memberIds?.join("\n") ?? "");
+  const memberIds = [...new Set(members.split(/[\s,，]+/).filter(Boolean))];
   const [target, setTarget] = useState<Omit<Target, "workspaceLabel">>({
     agent: draft?.agent ?? info.agent ?? null,
     workspace: draft?.workspace ?? info.workspace ?? null,
+    profile: draft ? draft.profile : info.profile,
+    direct: draft?.direct ?? info.direct ?? false,
     confirm: draft?.confirm ?? confirm,
   });
+  const shared = groups || !!target.direct;
   const invoke = useRef(call);
   invoke.current = call;
   useEffect(() => {
@@ -186,8 +195,8 @@ export function ConnectionEditor({ theme, host, info, english, confirm, done }: 
   }, []);
   useEffect(() => {
     if (stage && session.current === stage.session)
-      drafts.set(host.id, { appId, session: stage.session, dm, groups, ...target });
-  }, [stage, host.id, dm, groups, target, appId]);
+      drafts.set(host.id, { appId, session: stage.session, dm, groups, members, ...target });
+  }, [stage, host.id, dm, groups, members, target, appId]);
   const errors: Record<string, string> = {
     rpc:
       pollFailures > 0 && pollFailures < 3
@@ -196,6 +205,10 @@ export function ConnectionEditor({ theme, host, info, english, confirm, done }: 
     start_rpc: t(
       "连接结果未收到，请检查主机连接并重新输入密钥。如果另一个窗口正在验证，请回到该窗口。",
       "No response from the host. Check the connection and re-enter the secret. If verification is active in another window, continue there.",
+    ),
+    duplicate: t(
+      "这个飞书应用已经连接，请选择其他应用。",
+      "Already connected. Choose a different Feishu app.",
     ),
     credentials: t("请检查 App ID 和 App Secret。", "Check the App ID and App Secret."),
     expired: t("本次设置已过期，请重新连接。", "Setup expired. Reconnect to continue."),
@@ -226,10 +239,12 @@ export function ConnectionEditor({ theme, host, info, english, confirm, done }: 
       setError("");
     }
     try {
-      const result = await invoke.current(cmd);
+      const result = await invoke.current({ ...cmd, connection });
       if (!alive.current || id !== request.current) {
         if (cmd.action === "start" && "session" in result)
-          void invoke.current({ action: "cancel", session: result.session }).catch(() => {});
+          void invoke
+            .current({ connection, action: "cancel", session: result.session })
+            .catch(() => {});
         return;
       }
       setPollFailures(0);
@@ -252,13 +267,16 @@ export function ConnectionEditor({ theme, host, info, english, confirm, done }: 
         setOptions(result);
         const missing =
           (dm && !result.agents.some((a) => a.id === target.agent)) ||
-          (groups && !result.workspaces.some((w) => w.id === target.workspace));
+          (shared &&
+            !!target.profile &&
+            !result.profiles?.some((p) => p.revision === target.profile?.revision)) ||
+          (shared && !result.workspaces.some((w) => w.id === target.workspace));
         if (beforeReview && !missing) setReview(true);
         setError(beforeReview && missing ? "target" : "");
       } else if (result.state === "saved" || result.state === "cancelled") {
         drafts.delete(host.id);
         session.current = null;
-        done();
+        done(result.state === "saved" ? result.connection : undefined);
       } else if ("session" in result) {
         setExpired(result.state === "publish" && (expired || stage?.state === "code"));
         session.current = result.session;
@@ -319,7 +337,20 @@ export function ConnectionEditor({ theme, host, info, english, confirm, done }: 
   );
   const agent = options?.agents.find((a) => a.id === target.agent);
   const workspace = options?.workspaces.find((w) => w.id === target.workspace);
-  const valid = (dm || groups) && (!dm || agent) && (!groups || workspace);
+  const role = target.profile;
+  const permission =
+    role?.provider === "omp"
+      ? t("OMP · 询问权限", "OMP · Ask")
+      : t("Codex · 只读", "Codex · Read only");
+  const membersValid =
+    memberIds.length <= 256 && memberIds.every((id) => /^ou_[a-zA-Z0-9_-]{1,250}$/.test(id));
+  const valid =
+    (dm || shared) &&
+    (!dm || agent) &&
+    (!shared ||
+      (workspace &&
+        membersValid &&
+        (!role || options?.profiles?.some((p) => p.revision === role.revision))));
   const policy = target.confirm ? t("逐群确认", "Approve each group") : t("自动接入", "Automatic");
   return (
     <View style={{ gap: 12 }}>
@@ -398,8 +429,8 @@ export function ConnectionEditor({ theme, host, info, english, confirm, done }: 
           </Text>
           <Text selectable style={muted}>
             {t(
-              "在飞书开放平台选择长连接，订阅 im.message.receive_v1。发布后等待审批通过，再生成验证码。",
-              "Enable long connections and subscribe to im.message.receive_v1. Publish the app and wait for approval before generating the code.",
+              "在飞书开放平台选择长连接，订阅 im.message.receive_v1。要使用卡片按钮，请在「回调配置」中也选择长连接并订阅 card.action.trigger。仅使用文字命令可跳过回调。发布并通过审批后再生成验证码。",
+              "Enable long connections and subscribe to im.message.receive_v1. For card buttons, also select long connections in Callback Configuration and subscribe to card.action.trigger. Text commands work without callbacks. Publish and wait for approval before generating a code.",
             )}
           </Text>
           {button(
@@ -443,7 +474,14 @@ export function ConnectionEditor({ theme, host, info, english, confirm, done }: 
           {options && !review && (
             <>
               {fresh
-                ? toggle(t("私聊", "Direct messages"), dm, setDm)
+                ? toggle(
+                    t("绑定我的已有私聊会话", "Link my existing private session"),
+                    dm,
+                    (value) => {
+                      setDm(value);
+                      if (value) setTarget({ ...target, direct: false });
+                    },
+                  )
                 : info.agent && <Text style={title}>{t("私聊", "Direct messages")}</Text>}
               {dm && (
                 <>
@@ -463,12 +501,12 @@ export function ConnectionEditor({ theme, host, info, english, confirm, done }: 
                   />
                 </>
               )}
-              {fresh || !!info.agent ? (
-                toggle(t("群聊", "Group chats"), groups, setGroups)
-              ) : (
-                <Text style={title}>{t("仅群聊", "Groups only")}</Text>
-              )}
-              {groups && (
+              {!dm &&
+                toggle(t("独立私聊", "Individual DMs"), !!target.direct, (direct) =>
+                  setTarget({ ...target, direct }),
+                )}
+              {toggle(t("群聊", "Group chats"), groups, setGroups)}
+              {shared && (
                 <>
                   <Picker
                     theme={theme}
@@ -478,14 +516,61 @@ export function ConnectionEditor({ theme, host, info, english, confirm, done }: 
                     selected={target.workspace}
                     change={(workspace) => setTarget({ ...target, workspace })}
                   />
-                  {toggle(t("新群需确认", "Approve each new group"), target.confirm, (confirm) =>
-                    setTarget({ ...target, confirm }),
-                  )}
+                  <Picker
+                    theme={theme}
+                    t={t}
+                    items={[
+                      { id: "default", label: t("默认 · Codex 只读", "Default · Read-only Codex") },
+                      ...(options.profiles ?? []).map((p) => ({
+                        id: p.revision,
+                        label: p.name + " · " + p.provider,
+                      })),
+                    ]}
+                    label={t("智能体角色", "Agent profile")}
+                    selected={role?.revision ?? "default"}
+                    change={(id) =>
+                      setTarget({
+                        ...target,
+                        profile: options.profiles?.find((p) => p.revision === id),
+                      })
+                    }
+                  />
                   <Text style={muted}>
-                    {policy} ·{" "}
+                    {permission} ·{" "}
                     {t(
-                      "仅本人可发起，答复全群可见。每个话题创建独立的 Codex 只读会话。",
-                      "Only you can ask. Everyone in the group can read answers. Each topic uses a separate read-only Codex session.",
+                      "复用模型、推理级别和系统提示词。私聊按人隔离。新群默认共享群内对话，可按群切换到话题模式。工作区文件共享。",
+                      "Reuse the model, reasoning level and system prompt. DMs are private to each person. New groups share context within the group. You can switch each group to topic mode. Workspace files are shared.",
+                    )}
+                  </Text>
+                  {groups &&
+                    toggle(t("新群需确认", "Approve each new group"), target.confirm, (confirm) =>
+                      setTarget({ ...target, confirm }),
+                    )}
+                  <Text style={title}>
+                    {t("允许使用的同事（可选）", "Additional users (optional)")}
+                  </Text>
+                  <TextInput
+                    accessibilityLabel={t("飞书 Open ID", "Feishu Open IDs")}
+                    multiline
+                    value={members}
+                    onChangeText={setMembers}
+                    autoCapitalize="none"
+                    autoCorrect={false}
+                    placeholder="ou_…"
+                    placeholderTextColor={c.foregroundMuted}
+                    style={{
+                      color: c.foreground,
+                      borderColor: c.border,
+                      borderWidth: 1,
+                      borderRadius: 8,
+                      padding: 10,
+                      minHeight: 50,
+                    }}
+                  />
+                  <Text style={{ ...muted, ...(!membersValid ? { color: c.statusDanger } : {}) }}>
+                    {t(
+                      "留空仅限自己。填写这个应用下的 Open ID，每行一个，最多 256 人。",
+                      "Leave empty for owner only. Use Open IDs from this app, one per line, up to 256.",
                     )}
                   </Text>
                 </>
@@ -493,10 +578,10 @@ export function ConnectionEditor({ theme, host, info, english, confirm, done }: 
               {!valid && (
                 <Text style={muted}>
                   {t(
-                    !dm && !groups
+                    !dm && !shared
                       ? "请开启私聊或群聊，至少选择一种。"
                       : "请为每个启用的选项选择目标。",
-                    !dm && !groups
+                    !dm && !shared
                       ? "Enable direct messages, groups or both."
                       : "Select each enabled destination.",
                   )}
@@ -514,17 +599,38 @@ export function ConnectionEditor({ theme, host, info, english, confirm, done }: 
             <>
               <Text style={title}>{t("请核对授权范围", "Review access")}</Text>
               <Text selectable style={muted}>
-                {t("私聊", "Direct messages")} · {dm ? agent?.label : t("关闭", "Off")}
+                {t("私聊", "Direct messages")} ·{" "}
+                {dm
+                  ? agent?.label
+                  : target.direct
+                    ? t("每人独立会话", "One session per user")
+                    : t("关闭", "Off")}
               </Text>
               <Text selectable style={muted}>
-                {t("群聊", "Groups")} ·{" "}
-                {groups ? workspace?.label + " · " + policy : t("关闭", "Off")}
+                {t("群聊", "Groups")} · {groups ? policy : t("关闭", "Off")}
               </Text>
+              {shared && (
+                <>
+                  <Text selectable style={muted}>
+                    {workspace?.label} · {role?.name} {permission}
+                  </Text>
+                  <Text selectable style={muted}>
+                    {t("授权给自己", "Owner")}
+                    {memberIds.length ? " + " + memberIds.join(", ") : ""}
+                  </Text>
+                  <Text style={muted}>
+                    {t(
+                      "仅选择适合分享的角色和目录。共享文件可能出现在回复中。",
+                      "Choose a profile and directory safe to share. Replies may include workspace files.",
+                    )}
+                  </Text>
+                </>
+              )}
               {groups && (
                 <Text style={muted}>
                   {t(
-                    "只有你可以提问，群内所有人都能看到答复。",
-                    "Only you can ask. Replies are visible to the entire group.",
+                    "授权成员可以提问和接入新群，答复全群可见。",
+                    "Authorized users can ask and introduce the bot to new groups. Replies are visible to everyone.",
                   )}
                 </Text>
               )}
@@ -535,8 +641,8 @@ export function ConnectionEditor({ theme, host, info, english, confirm, done }: 
                       "Messages are stored on this host and may reach your model provider.",
                     )
                   : t(
-                      "保存时将短暂重连。更换会话后使用新的对话绑定。更换工作区、接入策略或重新启用群聊后，已有群需重新确认。",
-                      "Saving briefly reconnects. Switching sessions starts a new binding. Changing workspace or policy, or re-enabling groups, requires approval again.",
+                      "保存时将短暂重连。更换会话、工作区或角色会切换私聊上下文。更换工作区、角色、接入策略或重新启用群聊后，已有群需重新确认。",
+                      "Saving briefly reconnects. Changing the linked session, shared workspace or profile switches the corresponding DM context. Approve groups again after changing the workspace, profile or policy, or re-enabling groups.",
                     )}
               </Text>
               {button(
@@ -551,9 +657,13 @@ export function ConnectionEditor({ theme, host, info, english, confirm, done }: 
                     session: session.current,
                     target: {
                       ...target,
-                      workspaceLabel: groups ? (workspace?.label ?? null) : null,
+                      direct: !!target.direct,
+                      disableGroups: !!target.direct && !groups,
+                      profile: shared ? role : undefined,
+                      memberIds: shared ? memberIds : [],
+                      workspaceLabel: shared ? (workspace?.label ?? null) : null,
                       agent: dm ? target.agent : null,
-                      workspace: groups ? target.workspace : null,
+                      workspace: shared ? target.workspace : null,
                     },
                   }),
                 !valid,
@@ -606,14 +716,14 @@ export function ConnectionEditor({ theme, host, info, english, confirm, done }: 
                 )}
               </Text>
               <View style={{ flexDirection: "row", gap: 20, flexWrap: "wrap" }}>
-                {button(t("稍后继续", "Continue later"), done)}
+                {button(t("稍后继续", "Continue later"), () => done())}
                 {button(t("结束验证", "End verification"), () => setDiscard(true))}
               </View>
             </>
           )}
         </>
       ) : (
-        button(t("取消", "Cancel"), done)
+        button(t("取消", "Cancel"), () => done())
       )}
     </View>
   );

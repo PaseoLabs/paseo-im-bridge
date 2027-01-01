@@ -1,3 +1,7 @@
+import { CommandCards } from "../server/command-card.js";
+import { commandKey, groupNotice, groupQuery } from "../server/chat-commands.js";
+import { shortId } from "../server/workspaces.js";
+import type { Incoming } from "../server/store.js";
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -460,6 +464,55 @@ test("reply destinations retain the original sender while new messages use the d
   assert.equal(store.getJob("om_reply_b")?.agentId, "agent-b");
 });
 
+test("group status refreshes at first send after reconnect, then retries the same reply", async (t) => {
+  const { cfg, store } = fixture(t);
+  const route = cfg.routes[0]!;
+  route.automaticWorkspaceId = "workspace-agent-a";
+  route.agent = { kind: "per-thread", provider: "codex", modeId: "auto", cwd: "/project" };
+  const task: Incoming = {
+    routeId: route.id,
+    messageId: "om_task",
+    conversation: "om_task",
+    newTask: true,
+    detached: true,
+    text: "/task test",
+    senderType: "user",
+    senderId: "ou_person",
+  };
+  store.accept(task);
+  store.bind(route.id, "om_task", "agent-a");
+  store.setJob("om_task", "running", "agent-a", "anchor");
+  const texts: string[] = [];
+  const worker = new Worker(
+    cfg,
+    store,
+    new Agents(),
+    {
+      send: async (_, delivery) => {
+        texts.push(delivery.text);
+        if (texts.length === 1) throw new DeliveryError("ambiguous", "timeout");
+        return "om_answer";
+      },
+    },
+    () => {},
+  );
+  const query: Incoming = { ...task, messageId: "om_status", text: "当前状态" };
+  const snapshot = groupNotice(store, query)!;
+  assert.match(snapshot, /执行中/);
+  store.groupNotice(query, snapshot, groupQuery(query));
+  await worker.deliverTick(false);
+  assert.equal(texts.length, 0);
+  store.complete(store.getJob(task.messageId)!, ["result"], identity());
+  store.sent("result:om_task:0", "om_r");
+  await worker.deliverTick(true);
+  assert.match(texts[0]!, /已回复/);
+  assert.equal(store.delivery("group-info:om_status")?.text, texts[0]);
+  store.setTaskArchived(task.messageId, true);
+  store.retry("group-info:om_status", 0, "due");
+  await worker.deliverTick(true);
+  assert.deepEqual(texts, [texts[0], texts[0]]);
+});
+
 test("unavailable and unbound reply destinations fail explicitly without default dispatch", async (t) => {
   for (const bound of [true, false])
     await t.test(bound ? "archived sender" : "unknown origin", async (t) => {
@@ -495,6 +548,10 @@ test("unavailable and unbound reply destinations fail explicitly without default
       const notice = store.delivery("destination_unavailable:om_reply");
       assert.equal(notice?.state, "sent");
       assert.deepEqual(notice?.source, { kind: "bridge" });
+      if (!bound) {
+        assert.match(notice!.text, /群聊主窗口/);
+        assert.doesNotMatch(notice!.text, /授权/);
+      }
       assert.equal(store.session("team", "om_origin"), bound ? "agent-b" : undefined);
     });
 });
@@ -1096,7 +1153,7 @@ test("a task file reaches only the queue of the bound Agent, using the daemon up
     });
 });
 
-test("rejected private card resumes as a post across restart, then text before later parts", async (t) => {
+test("a rejected private post resumes as text across restart before later parts", async (t) => {
   const dir = mkdtempSync(join(tmpdir(), "feishu-fallback-")),
     cfg = config(dir),
     route = cfg.routes[0]!;
@@ -1129,7 +1186,7 @@ test("rejected private card resumes as a post across restart, then text before l
     }));
     t.mock.method(transport.client.im.v1.message, "reply", async ({ path, data }) => {
       assert.equal(path.message_id, input.messageId);
-      assert.equal(data.reply_in_thread, true);
+      assert.equal(data.reply_in_thread, false);
       uuids.push(data.uuid);
       events.push(data.msg_type);
       if (events.length === 1)
@@ -1140,9 +1197,8 @@ test("rejected private card resumes as a post across restart, then text before l
             data: { code: 230099, msg: "ext=ErrCode: 200550; ErrMsg: private" },
           },
         };
-      if (events.length === 2) return { code: 230001 };
-      if (events.length === 3) assert.equal(JSON.parse(data.content).text, "[1/2] first");
-      if (events.length === 4) assert.match(data.content, /second/);
+      if (events.length === 2) assert.equal(JSON.parse(data.content).text, "[1/2] first");
+      if (events.length === 3) assert.match(data.content, /second/);
       return { code: 0, data: { message_id: "om_sent_" + events.length, chat_id: route.chatId } };
     });
     return new Worker(cfg, store, new Agents(), transport, (event, fields) =>
@@ -1155,9 +1211,9 @@ test("rejected private card resumes as a post across restart, then text before l
   store = new Store(dir, "test");
   const restarted = worker();
   for (let i = 0; i < 4; i++) await restarted.deliverTick();
-  assert.deepEqual(events, ["interactive", "post", "text", "interactive"]);
-  assert.equal(new Set(uuids.slice(0, 3)).size, 1);
-  assert.notEqual(uuids[2], uuids[3]);
+  assert.deepEqual(events, ["post", "text", "post"]);
+  assert.equal(uuids[0], uuids[1]);
+  assert.notEqual(uuids[1], uuids[2]);
   assert.match(logs.join(" "), /200550/);
   assert.doesNotMatch(logs.join(" "), /private/);
   assert.equal(store.resultState(input.messageId), "sent");
@@ -1218,118 +1274,107 @@ test("a permanent rejection cancels only unsent pieces of that answer, and a cor
     });
 });
 
-test("a private turn shows elapsed time and steps, drains progress, and answers in place or falls back to a post", async (t) => {
-  for (const rejected of [false, true])
-    await t.test(rejected ? "refused patch" : "in place", async (t) => {
-      const { store, cfg } = fixture(t),
-        route = cfg.routes[0]!,
-        agent = identity();
-      store.setJob("om_request", "completed", agent.agentId, null);
-      route.chatType = "p2p";
-      let now = Date.now();
-      t.mock.method(Date, "now", () => now);
-      const input = {
-        routeId: route.id,
-        messageId: "om_dm",
-        conversation: "om_dm",
-        senderId: "ou_person",
-        senderType: "user" as const,
-        text: "work",
-        privateReceipt: true as const,
-      };
-      store.accept(input);
-      const transport = new Feishu(cfg, "unused", () => {}, store);
-      const calls: string[] = [],
-        reactions: string[] = [];
-      const started = Promise.withResolvers<void>(),
-        release = Promise.withResolvers<void>();
-      t.mock.method(transport, "react", async (_id: string, emoji: string) => {
-        reactions.push(emoji);
-        return "reaction";
-      });
-      t.mock.method(transport, "removeReaction", async () => {});
-      const api = transport.client.im.v1.message;
-      t.mock.method(api, "get", async () => ({
-        code: 0,
-        data: { items: [{ message_id: "om_dm", chat_id: route.chatId }] },
-      }));
-      t.mock.method(api, "reply", async ({ path, data }) => {
-        assert.equal(path.message_id, "om_dm");
-        calls.push(data.msg_type);
-        if (data.msg_type === "post") assert.match(data.content, /final answer/);
-        return {
-          code: 0,
-          data: {
-            message_id: data.msg_type === "post" ? "om_post" : "om_card",
-            chat_id: route.chatId,
-          },
-        };
-      });
-      t.mock.method(api, "patch", async ({ path, data }) => {
-        assert.equal(path.message_id, "om_card");
-        if (data.content.includes("final answer")) {
-          const panel = JSON.parse(data.content).body.elements[1];
-          calls.push(panel ? "answer" : "body only");
-          if (panel) assert.equal(panel.elements[0].text.content, "步骤完成 1/2");
-          if (rejected) return { code: 230099 };
-        } else if (data.content.includes("步骤完成")) {
-          started.resolve();
-          await release.promise;
-          calls.push("steps");
-        } else if (data.content.includes("耗时")) calls.push("settled");
-        else if (data.content.includes("**正在思考** · 15 秒")) calls.push("elapsed");
-        else calls.push("unexpected");
-        return { code: 0 };
-      });
-      const worker = new Worker(cfg, store, new Agents(), transport, () => {});
-      const feedback = new TaskFeedback(
-        cfg,
-        store,
-        transport,
-        () => {},
-        () => true,
-        async (id, workspace, project, since) => {
-          assert.deepEqual([id, workspace, project], [agent.agentId, agent.workspaceId, null]);
-          return now - since >= 20000 ? "步骤完成 1/2" : undefined;
-        },
-      );
-      await worker.dispatchTick();
-      const since = now;
-      await feedback.tick();
-      await worker.deliverTick();
-      assert.deepEqual(calls, []);
-      assert.deepEqual(reactions, ["OnIt"]);
-      now += 10000;
-      await feedback.tick();
-      await worker.deliverTick();
-      assert.deepEqual(calls, ["interactive"]);
-      store.matchProgress("om_dm", since, agent.workspaceId);
-      now += 5000;
-      await feedback.tick();
-      assert.deepEqual(calls, ["interactive", "elapsed"]);
-      now += 5000;
-      const pending = feedback.tick();
-      await started.promise;
-      store.complete(store.getJob("om_dm")!, ["final answer"], agent);
-      const sending = worker.deliverTick();
-      await new Promise((resolve) => setImmediate(resolve));
-      assert.deepEqual(calls, ["interactive", "elapsed"]);
-      release.resolve();
-      await Promise.all([sending, pending]);
-      await feedback.tick();
-      await worker.deliverTick();
-      await feedback.tick();
-      assert.deepEqual(calls, [
-        "interactive",
-        "elapsed",
-        "steps",
-        "answer",
-        ...(rejected ? ["body only", "post", "settled"] : []),
-      ]);
-      assert.deepEqual(reactions, ["OnIt", "DONE"]);
-      assert.equal(store.delivery("result:om_dm:0")?.messageId, rejected ? "om_post" : "om_card");
-      assert.deepEqual(store.pendingFeedback(), []);
-    });
+test("a separate answer does not wait for progress edits; the card then folds its history", async (t) => {
+  const { store, cfg } = fixture(t),
+    route = cfg.routes[0]!,
+    agent = identity();
+  store.setJob("om_request", "completed", agent.agentId, null);
+  route.chatType = "p2p";
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const input = {
+    routeId: route.id,
+    messageId: "om_dm",
+    conversation: "om_dm",
+    senderId: "ou_person",
+    senderType: "user" as const,
+    text: "work",
+    privateReceipt: true as const,
+  };
+  store.accept(input);
+  const transport = new Feishu(cfg, "unused", () => {}, store);
+  const calls: string[] = [],
+    reactions: string[] = [];
+  const started = Promise.withResolvers<void>(),
+    release = Promise.withResolvers<void>();
+  t.mock.method(transport, "react", async (_id: string, emoji: string) => {
+    reactions.push(emoji);
+    return "reaction";
+  });
+  t.mock.method(transport, "removeReaction", async () => {});
+  const api = transport.client.im.v1.message;
+  t.mock.method(api, "get", async () => ({
+    code: 0,
+    data: { items: [{ message_id: "om_dm", chat_id: route.chatId }] },
+  }));
+  t.mock.method(api, "reply", async ({ path, data }) => {
+    assert.equal(path.message_id, "om_dm");
+    calls.push(data.msg_type);
+    if (data.msg_type === "post") assert.match(data.content, /final answer/);
+    return {
+      code: 0,
+      data: {
+        message_id: data.msg_type === "post" ? "om_post" : "om_card",
+        chat_id: route.chatId,
+      },
+    };
+  });
+  t.mock.method(api, "patch", async ({ path, data }) => {
+    assert.equal(path.message_id, "om_card");
+    assert.doesNotMatch(data.content, /final answer/);
+    if (data.content.includes("已完成")) {
+      const panel = JSON.parse(data.content).body.elements.at(-1);
+      assert.equal(panel.expanded, false);
+      assert.equal(panel.elements[0].text.content, "步骤完成 1/2");
+      calls.push("settled");
+    } else if (data.content.includes("步骤完成")) {
+      started.resolve();
+      await release.promise;
+      calls.push("steps");
+    } else if (data.content.includes("耗时")) calls.push("settled");
+    else if (data.content.includes("**正在思考** · 15 秒")) calls.push("elapsed");
+    else calls.push("unexpected");
+    return { code: 0 };
+  });
+  const worker = new Worker(cfg, store, new Agents(), transport, () => {});
+  const feedback = new TaskFeedback(
+    cfg,
+    store,
+    transport,
+    () => {},
+    () => true,
+    async (id, workspace, project, since) => {
+      assert.deepEqual([id, workspace, project], [agent.agentId, agent.workspaceId, null]);
+      return now - since >= 20000 ? "步骤完成 1/2" : undefined;
+    },
+  );
+  await worker.dispatchTick();
+  const since = now;
+  await feedback.tick();
+  await worker.deliverTick();
+  assert.deepEqual(calls, []);
+  assert.deepEqual(reactions, ["OnIt"]);
+  now += 10000;
+  await feedback.tick();
+  await worker.deliverTick();
+  assert.deepEqual(calls, ["interactive"]);
+  store.matchProgress("om_dm", since, agent.workspaceId);
+  now += 5000;
+  await feedback.tick();
+  assert.deepEqual(calls, ["interactive", "elapsed"]);
+  now += 5000;
+  const pending = feedback.tick();
+  await started.promise;
+  store.complete(store.getJob("om_dm")!, ["**final answer**"], agent);
+  await worker.deliverTick();
+  assert.deepEqual(calls, ["interactive", "elapsed", "post"]);
+  release.resolve();
+  await pending;
+  await feedback.tick();
+  assert.deepEqual(calls, ["interactive", "elapsed", "post", "steps", "settled"]);
+  assert.deepEqual(reactions, ["OnIt", "DONE"]);
+  assert.equal(store.delivery("result:om_dm:0")?.messageId, "om_post");
+  assert.deepEqual(store.pendingFeedback(), []);
 });
 
 test("task answers replace only their own live card and omit the initial question on every follow-up", async (t) => {
@@ -1685,7 +1730,7 @@ test("a permission request alerts immediately without a competing progress card"
   assert.equal(store.delivery("progress:live:om_wait"), undefined);
 });
 
-test("only an explicit closed private card rejection can redirect the answer to the original input", async (t) => {
+test("pre-upgrade private card retries can redirect only after an explicit rejection", async (t) => {
   for (const reason of [
     230011,
     230031,
@@ -1749,6 +1794,9 @@ test("only an explicit closed private card rejection can redirect the answer to 
       const live = new TaskFeedback(cfg, store, transport, () => {});
       if (reason === "already closed") await live.tick();
       store.complete(store.getJob(id)!, ["final"], identity());
+      // Simulate the format persisted before a legacy card update was rate-limited.
+      store.sending("result:" + id + ":0", "interactive");
+      store.retry("result:" + id + ":0", 0, "rate_limited");
       await worker.deliverTick();
       if (["lost", "lost then deleted", "limited", "lookup retry"].includes(String(reason)))
         store.retry("result:" + id + ":0", 0, "due");
@@ -2286,4 +2334,623 @@ test("unclassified pre-submit errors back off instead of hot-looping and are log
   assert.equal(store.getJob("om_request")?.state, "failed");
   assert.equal(store.getJob("om_request")?.error, "retry_exhausted_transient");
   assert.deepEqual(agents.sent, []);
+});
+
+test("mixed inputs get a single localizable notice without replay or forwarding", async (t) => {
+  for (const englishStatus of [false, true]) {
+    const { store, cfg } = fixture(t);
+    const agents = new Agents();
+    agents.result = { state: "unknown", code: "another_prompt_joined_the_turn" };
+    const sent: string[] = [];
+    const worker = new Worker(
+      { ...cfg, englishStatus },
+      store,
+      agents,
+      {
+        send: async (_r, d) => {
+          sent.push(d.text);
+          return "om_notice";
+        },
+      },
+      () => {},
+    );
+    for (let i = 0; i < 4; i++) await worker.tick();
+    assert.equal(store.getJob("om_request")?.error, "another_prompt_joined_the_turn");
+    assert.deepEqual(agents.sent, ["om_request"]);
+    assert.equal(sent.length, 1);
+    assert.match(sent[0]!, englishStatus ? /may still be running/ : /任务可能仍在运行/);
+    assert.match(sent[0]!, /agent-a/);
+    assert.doesNotMatch(sent[0]!, /another_prompt_joined_the_turn/);
+  }
+});
+
+test("private questions leave the original answer and control cursor intact", async (t) => {
+  const { privateFollowUp } = await import("../server/service.js");
+  for (const inline of [true, false])
+    await t.test(inline ? "during work" : "next turn", async (t) => {
+      const { cfg, store } = fixture(t);
+      const route = cfg.routes[0]!;
+      route.chatType = "p2p";
+      const agents = new Agents();
+      const replies: string[] = [];
+      const worker = new Worker(
+        cfg,
+        store,
+        agents,
+        {
+          send: async (_r, d) => {
+            replies.push(d.replyTo + " " + d.text);
+            return "om_sent" + replies.length;
+          },
+        },
+        () => {},
+      );
+      await worker.tick();
+      const q = {
+        messageId: "om_q",
+        routeId: "team",
+        conversation: "om_request",
+        privateReceipt: true as const,
+        senderId: "ou_person",
+        senderType: "user" as const,
+        text: "17.6 是否兼容？",
+      };
+      for (const text of ["停止", "先不要发布可以吗？", "补充：能否只做本地测试？", "改成 17.7"]) {
+        assert.equal(
+          privateFollowUp(store, route, { ...q, text }, true).conversation,
+          "om_request",
+        );
+      }
+      assert.equal(privateFollowUp(store, { ...route, chatType: "group" }, q, true), q);
+      assert.equal(
+        privateFollowUp(store, route, { ...q, senderId: "other" }, true).conversation,
+        "om_request",
+      );
+      assert.equal(privateFollowUp(store, route, q, false).replyOrigin, "om_request");
+      const split = privateFollowUp(store, route, q, true);
+      assert.equal(split.questionFor, "om_request");
+      assert.equal(split.replyOrigin, undefined);
+      assert.equal(store.accept(split), "accepted");
+      assert.equal(store.accept(split), "duplicate");
+      assert.equal(store.session("team", "om_q"), "agent-a");
+      assert.equal(store.openPrivateTopic("team", "ou_person", "agent-a"), "om_request");
+      assert.equal(store.hasPendingSuccessor(store.getJob("om_request")!), false);
+      agents.access = "steer";
+      await worker.tick();
+      assert.deepEqual(agents.sent, ["om_request"]);
+      if (inline) {
+        const update = await worker.readUpdates(route, "agent-a", "om_request");
+        assert.deepEqual(update.messages, []);
+        assert.equal(update.sideQuestion?.text, q.text);
+        assert.deepEqual(await worker.readUpdates(route, "agent-a", "om_request"), update);
+        const receipt = update.sideQuestion!.answerPrefix.slice("【飞书答疑:".length, -1);
+        agents.result = { state: "running", sideReply: { receipt: "wrong", text: "wrong" } };
+        await worker.tick();
+        assert.equal(replies.length, 0);
+        agents.result = { state: "running", sideReply: { receipt, text: "side answer" } };
+        await worker.tick();
+        await worker.tick();
+        assert.deepEqual(replies, ["om_q side answer"]);
+        assert.equal(store.getJob("om_request")?.state, "running");
+        assert.deepEqual(await worker.readUpdates(route, "agent-a", "om_request"), {
+          messages: [],
+        });
+      }
+      agents.access = "idle";
+      agents.result = { state: "completed", text: "main result" };
+      await worker.tick();
+      assert.equal(store.getJob("om_request")?.state, "completed");
+      if (!inline) {
+        agents.result = { state: "completed", text: "side answer" };
+        await worker.tick();
+        await worker.tick();
+      }
+      assert.deepEqual(replies.sort(), ["om_q side answer", "om_request main result"]);
+      assert.deepEqual(agents.sent, inline ? ["om_request"] : ["om_request", "om_q"]);
+    });
+});
+
+function privateCommands(t: TestContext) {
+  const { cfg, store } = fixture(t);
+  store.setJob("om_request", "superseded", null, null);
+  const route = cfg.routes[0]!;
+  route.chatType = "p2p";
+  const agents = new Agents();
+  const replies = new Map<string, string>();
+  const worker = new Worker(
+    cfg,
+    store,
+    agents,
+    {
+      send: async (_r, d) => {
+        assert.ok(d.replyTo);
+        assert.deepEqual(d.mentions, []);
+        assert.ok(!replies.has(d.replyTo));
+        replies.set(d.replyTo, d.text);
+        return "out_" + d.replyTo;
+      },
+    },
+    () => {},
+  );
+  const input = (id: string, text: string): Incoming => ({
+    messageId: id,
+    conversation: id,
+    routeId: route.id,
+    senderId: "ou_person",
+    senderType: "user",
+    privateReceipt: true,
+    text,
+  });
+  const add = (text: string, root?: string) => {
+    const j = input(randomUUID(), text);
+    if (root) j.conversation = root;
+    const key = commandKey(route, j);
+    assert.ok(key);
+    assert.equal(store.acceptCommand(j, key), true);
+    assert.equal(store.acceptCommand(j, key), false);
+    return { key, j };
+  };
+  const ask = async (text: string, root?: string, connected = true) => {
+    const { j, key } = add(text, root);
+    await Promise.all([worker.deliverTick(connected), worker.deliverTick(connected)]);
+    assert.equal(store.delivery(key)?.state, "sent");
+    return replies.get(j.messageId)!;
+  };
+  const start = (id: string, text: string, agent = "agent-a") => {
+    store.accept(input(id, text));
+    store.bind(route.id, id, agent);
+    store.setJob(id, "running", agent, "anchor");
+    return store.getJob(id)!;
+  };
+  return { cfg, route, store, agents, worker, replies, input, add, ask, start };
+}
+
+test("owner queries are isolated from active work, input merging and the model queue", async (t) => {
+  const { cfg, route, store, agents, ask, input, start } = privateCommands(t);
+  const original = start("one", "check deployment");
+  store.matchProgress("one", 1, "workspace-agent-a", "public step");
+  assert.match(await ask("/help"), /\/ask.*\n\/stop/);
+  assert.match(await ask("当前状态？", "one"), /执行中.*check deployment[\s\S]*public step/);
+  const offline = await ask("/status", undefined, false);
+  assert.match(offline, /连接中断/);
+  assert.doesNotMatch(offline, /public step|执行中/);
+  assert.deepEqual(store.getJob("one"), original);
+  assert.equal(store.hasPendingSuccessor(original), false);
+  assert.equal(store.openPrivateTopic("team", "ou_person", "agent-a"), "one");
+  assert.equal(store.outputFence("team", "one", "one", "agent-a"), undefined);
+  cfg.hidePrivateProgressDetails = true;
+  assert.doesNotMatch(await ask("/status"), /public step/);
+  store.accept(input("two", "next task"));
+  store.accept(input("three", "later task"));
+  assert.match(await ask("排队列表"), /next task[\s\S]*later task/);
+  store.accept({ ...input("foreign", "other person's data"), senderId: "ou_else" });
+  store.accept({ ...input("another", "another robot"), routeId: "elsewhere" });
+  start("wrong", "wrong agent", "agent-b");
+  const list = await ask("我的任务");
+  assert.match(list, /check deployment/);
+  assert.doesNotMatch(list, /other person|another robot|wrong agent|\/status|排队列表/);
+  assert.equal(agents.sends, 0);
+  for (const text of ["/ask why", "/stop", "发送 /help 给我", "我的任务是什么", "/queueing"])
+    assert.equal(commandKey(route, input("raw", text)), undefined);
+  const help = input("h", "帮助");
+  assert.equal(commandKey({ ...route, chatType: "group" }, help), undefined);
+  assert.equal(commandKey({ ...route, userIds: ["ou_person", "ou_else"] }, help), undefined);
+  assert.equal(commandKey(route, { ...help, senderType: "bot" }), undefined);
+  assert.equal(commandKey(route, { ...help, mediaKind: "file" }), undefined);
+  assert.equal(commandKey(route, { ...help, senderId: "ou_else" }), undefined);
+});
+
+test("DM follow-ups show the archive topic and keep request-specific result IDs after a retry", async (t) => {
+  const { store, ask, input } = privateCommands(t);
+  for (const id of ["root", "follow"]) {
+    const job = {
+      ...input(id, id === "root" ? "/task verify" : "continue"),
+      conversation: "root",
+      ...(id === "root" ? { newTask: true as const, detached: true as const } : {}),
+    };
+    store.accept(job);
+    store.bind(job.routeId, "root", "agent-a");
+    store.setJob(id, "running", "agent-a", "anchor");
+    store.complete(store.getJob(id)!, [id + " answer"], identity());
+    const part = "result:" + id + ":0";
+    store.sending(part);
+    store.retry(part, 0, "timeout", true);
+    store.sending(part);
+    store.sent(part, "om_" + id);
+  }
+  const list = await ask("/tasks");
+  assert.ok(list.includes(shortId("root")) && list.includes(shortId("follow")), list);
+  assert.equal(list.match(/verify/g)?.length, 1);
+  for (const id of ["root", "follow"])
+    assert.match(await ask("/result " + shortId(id)), new RegExp(id + " answer"));
+});
+
+test("only completely acknowledged owner replies can be read back, even with an older failed send", async (t) => {
+  const { store, agents, ask, start } = privateCommands(t);
+  const id = shortId("ok");
+  store.complete(start("ok", "previous"), ["first answer", "second answer"], identity());
+  store.sent("result:ok:0", "a");
+  assert.doesNotMatch(await ask("/result"), /first answer|second answer/);
+  store.sent("result:ok:1", "b");
+  assert.match(await ask("最近结果"), new RegExp("first answer[\\s\\S]*/result " + id + " 2"));
+  assert.match(await ask("/result " + id + " 2"), /second answer/);
+  assert.match(await ask("/result #bad"), /用法/);
+  start("lost", "mixed messages");
+  store.setJob("lost", "unknown", "agent-a", "anchor", "another_prompt_joined_the_turn");
+  assert.match(await ask("/result"), /未确认.*Paseo/);
+  assert.doesNotMatch(await ask("/result " + shortId("lost")), /first answer|second answer/);
+  store.complete(start("broken", "partial"), ["private", "unfinished"], identity());
+  store.sent("result:broken:0", "c");
+  store.deliveryFailed("result:broken:1", "unknown", "lost_ack");
+  assert.doesNotMatch(await ask("/result"), /private|unfinished|first answer/);
+  assert.match(await ask("/result " + id), /first answer/);
+  agents.describe = async () => ({ ...identity(), workspaceId: "moved" });
+  assert.doesNotMatch(await ask("/result " + id), /first answer/);
+  assert.equal(store.deliveryBlocked("team"), true);
+  assert.equal(agents.sends, 0);
+});
+
+test("a command cannot follow a changed destination or replay an uncertain send", async (t) => {
+  const { route, worker, store, add, replies } = privateCommands(t);
+  const first = add("/tasks");
+  route.chatId = "oc_changed";
+  await worker.deliverTick();
+  assert.equal(store.delivery(first.key)?.state, "failed");
+  const second = add("/status");
+  store.sending(second.key);
+  store.retry(second.key, 0, "lost_ack", true);
+  await worker.deliverTick();
+  assert.equal(store.delivery(second.key)?.state, "unknown");
+  assert.equal(replies.size, 0);
+  assert.equal(store.deliveryBlocked("team"), false);
+  assert.equal(store.pendingDeliveries("team"), 0);
+});
+
+test("command reply quotes the query in ordinary chat and escapes mention markup", async (t) => {
+  const { cfg, store, route, agents, add, start } = privateCommands(t);
+  store.complete(start("base", "private task"), ['<at user_id="all"></at>'], identity());
+  store.sent("result:base:0", "sent");
+  const { j, key } = add("/result", "base");
+  const transport = new Feishu(cfg, "unused", () => {}, store);
+  t.mock.method(transport.client.im.v1.message, "get", async () => ({
+    code: 0,
+    data: {
+      items: [
+        {
+          message_id: j.messageId,
+          root_id: "base",
+          chat_id: route.chatId,
+        },
+      ],
+    },
+  }));
+  const writes: Array<{
+    path: { message_id: string };
+    data: { reply_in_thread: boolean; msg_type: string; content: string };
+  }> = [];
+  t.mock.method(transport.client.im.v1.message, "reply", async (req: unknown) => {
+    writes.push(req as (typeof writes)[number]);
+    return { code: 0, data: { message_id: "om_receipt", chat_id: route.chatId } };
+  });
+  await new Worker(cfg, store, agents, transport, () => {}).deliverTick();
+  assert.equal(store.delivery(key)?.state, "sent");
+  assert.equal(writes.length, 1);
+  assert.equal(writes[0].path.message_id, j.messageId);
+  assert.equal(writes[0].data.reply_in_thread, false);
+  assert.equal(writes[0].data.msg_type, "text");
+  assert.match(writes[0].data.content, /&lt;at/);
+});
+
+function queryFlow(t: TestContext, failure?: "lost" | "rejected") {
+  const f = privateCommands(t);
+  const { cfg, store, agents, route } = f;
+  const transport = new Feishu(cfg, "unused", () => {}, store);
+  const api = transport.client.im.v1.message;
+  const sends: Array<{ msg_type: string; content: string; reply_in_thread?: boolean }> = [];
+  const patches: string[] = [];
+  t.mock.method(api, "get", async ({ path }) => ({
+    code: 0,
+    data: { items: [{ message_id: path.message_id, chat_id: route.chatId }] },
+  }));
+  t.mock.method(api, "reply", async ({ data }) => {
+    sends.push(data);
+    if (sends.length === 1 && failure === "rejected") return { code: 230099 };
+    if (failure === "lost") throw new Error("timeout");
+    return { code: 0, data: { message_id: "om_sent_" + sends.length, chat_id: route.chatId } };
+  });
+  t.mock.method(api, "patch", async ({ path, data }) => {
+    assert.equal(path.message_id, "om_sent_1");
+    patches.push(data.content);
+    return { code: 0 };
+  });
+  const pending: Promise<void>[] = [];
+  const worker = new Worker(cfg, store, agents, transport, () => {});
+  const cards = new CommandCards(
+    cfg,
+    store,
+    (route, j, name, page) => worker.command(route, j, true, name, page),
+    (id, content) => transport.updateQuery(id, content),
+    (route, j, target) => worker.requestCardStop(route, j, target),
+    (p) => pending.push(p),
+  );
+  function event(op: string, content = patches.at(-1) ?? sends[0]!.content) {
+    const columns = JSON.parse(content).body.elements.flatMap(
+      (e: { columns?: unknown[] }) => e.columns ?? [],
+    );
+    const values = columns.map(
+      (c: { elements: Array<{ behaviors: Array<{ value: Record<string, unknown> }> }> }) =>
+        c.elements[0]!.behaviors[0]!.value,
+    );
+    const value = values.find((v: Record<string, unknown>) => v.op === op);
+    assert.ok(value, "expected " + op);
+    return {
+      app_id: cfg.feishu.appId,
+      tenant_key: cfg.feishu.tenantKey,
+      operator: { open_id: "ou_person", tenant_key: cfg.feishu.tenantKey },
+      context: { open_chat_id: route.chatId, open_message_id: "om_sent_1" },
+      action: { tag: "button", value },
+    };
+  }
+  async function click(e: ReturnType<typeof event>) {
+    const response = cards.click(e);
+    await Promise.all(pending.splice(0));
+    return response?.toast.content;
+  }
+  return { ...f, worker, sends, patches, event, click };
+}
+
+test("the owner navigates and refreshes one private command card without prompting", async (t) => {
+  const { store, worker, agents, add, sends, patches, input, event, click } = queryFlow(t);
+  for (let i = 1; i <= 6; i++) store.accept(input("task" + i, "queued " + i));
+  add("/help");
+  await worker.deliverTick();
+  assert.equal(sends[0]?.msg_type, "interactive");
+  assert.equal(sends[0]?.reply_in_thread, false);
+  const tasks = event("tasks");
+  for (const bad of [
+    { ...tasks, app_id: "wrong" },
+    { ...tasks, tenant_key: "other" },
+    { ...tasks, operator: { ...tasks.operator, open_id: "other" } },
+    { ...tasks, operator: { ...tasks.operator, tenant_key: "other" } },
+    { ...tasks, context: { ...tasks.context, open_chat_id: "wrong" } },
+    { ...tasks, context: { ...tasks.context, open_message_id: "om_copy" } },
+  ])
+    assert.match((await click(bad))!, /失效/);
+  assert.equal(patches.length, 0);
+  await click(tasks);
+  assert.match(patches.at(-1)!, /1\/2/);
+  assert.match(patches.at(-1)!, /queued 6/);
+  await click(event("queue"));
+  assert.match(patches.at(-1)!, /queued 1/);
+  assert.doesNotMatch(patches.at(-1)!, /queued 6/);
+  const next = event("queue");
+  next.action.value = { ...next.action.value, page: 1 };
+  await click(next);
+  assert.match(patches.at(-1)!, /2\/2/);
+  assert.match(patches.at(-1)!, /queued 6/);
+  store.setJob("task6", "failed", null, null);
+  await click(event("queue"));
+  assert.doesNotMatch(patches.at(-1)!, /queued 6/);
+  assert.equal(sends.length, 1);
+  assert.equal(agents.sends, 0);
+});
+
+test("a repeated result callback posts just one verified native reply", async (t) => {
+  const { store, worker, start, add, sends, event, click } = queryFlow(t);
+  store.complete(start("base", "summarize"), ["**confirmed**"], identity());
+  store.sent("result:base:0", "om_base");
+  add("/help");
+  await worker.deliverTick();
+  const result = event("result");
+  await click(result);
+  await click(result);
+  await worker.deliverTick();
+  assert.deepEqual(
+    sends.map((d) => d.msg_type),
+    ["interactive", "post"],
+  );
+  assert.match(sends[1]!.content, /confirmed/);
+  assert.equal(sends[1]!.reply_in_thread, false);
+});
+
+test("stop buttons need fresh owner confirmation for the exact turn; only the stop cursor advances", async (t) => {
+  for (const when of ["cancel", "expired", "changed", "success"]) {
+    await t.test(when, async (t) => {
+      const { store, worker, route, agents, start, add, patches, event, click } = queryFlow(t);
+      let now = Date.now();
+      t.mock.method(Date, "now", () => now);
+      const original = start("om_active", "active work");
+      store.setJob(
+        original.messageId,
+        "running",
+        "agent-a",
+        await agents.anchor("agent-a", original.messageId),
+      );
+      agents.access = "steer";
+      add("/status");
+      await worker.deliverTick();
+      const stop = event("stop");
+      await click(stop);
+      assert.match(patches.at(-1)!, /确认停止/);
+      assert.equal(store.pendingInputs(original).length, 0);
+      const confirm = event("confirm");
+      if (when === "cancel") await click(event("status"));
+      if (when === "expired") now += 60001;
+      if (when === "changed")
+        store.setJob(original.messageId, "running", "agent-a", "different-turn");
+      const answer = await click(confirm);
+      if (when !== "success") {
+        assert.match(answer!, /失效/);
+        assert.equal(store.pendingInputs(original).length, 0);
+        return;
+      }
+      assert.match(answer!, /已请求停止/);
+      assert.match((await click(confirm))!, /失效/);
+      assert.equal(store.pendingInputs(original).length, 1);
+      const updates = await worker.readUpdates(route, "agent-a", original.messageId);
+      assert.equal(updates.messages[0]?.stop, true);
+      assert.equal(updates.messages.length, 1);
+      assert.equal(agents.sends, 0);
+      const cursor = updates.messages[0]!.messageId;
+      agents.result = { state: "completed", text: "not forwarded" };
+      await worker.dispatchTick();
+      assert.equal(store.delivery("stopped:" + cursor)?.replyTo, "om_active");
+      assert.ok(!store.pendingFeedback().some((r) => r.id === cursor));
+    });
+  }
+});
+
+test("a rejected command card falls back to text once; an ambiguous write stays unconfirmed", async (t) => {
+  for (const failure of ["rejected", "lost"] as const) {
+    const { add, worker, sends, store } = queryFlow(t, failure);
+    const { key } = add("/help");
+    await worker.deliverTick();
+    await worker.deliverTick();
+    if (failure === "lost") {
+      assert.deepEqual(
+        sends.map((s) => s.msg_type),
+        ["interactive"],
+      );
+      assert.equal(store.delivery(key)?.state, "unknown");
+    } else {
+      assert.deepEqual(
+        sends.map((s) => s.msg_type),
+        ["interactive", "text"],
+      );
+      assert.equal(store.delivery(key)?.resultFormat, "text");
+      assert.equal(store.delivery(key)?.state, "sent");
+      assert.match(sends[1]!.content, /\/tasks/);
+    }
+    assert.equal(store.deliveryBlocked("team"), false);
+  }
+});
+
+test("a private multipart task only settles after all the separate native replies arrive", async (t) => {
+  const { store, worker, start, cfg, sends } = queryFlow(t);
+  const job = start("om_input", "hello");
+  store.notify(job, "progress:live", "working");
+  store.sent("progress:live:om_input", "om_progress");
+  store.complete(job, ["first", "second"], identity());
+  const updates: string[] = [];
+  const feedback = new TaskFeedback(
+    cfg,
+    store,
+    {
+      react: async () => "reaction",
+      removeReaction: async () => {},
+      updateProgress: async (card, content) => {
+        assert.equal(card, "om_progress");
+        updates.push(content);
+      },
+    },
+    () => {},
+  );
+  await worker.deliverTick();
+  await feedback.tick();
+  assert.equal(sends.length, 1);
+  assert.equal(
+    updates.some((s) => s.includes("已完成")),
+    false,
+  );
+  await worker.deliverTick();
+  await feedback.tick();
+  assert.deepEqual(
+    sends.map((s) => s.msg_type),
+    ["post", "post"],
+  );
+  assert.match(updates.at(-1)!, /已完成/);
+  assert.doesNotMatch(updates.join(""), /first|second/);
+  const simple = start("om_next", "ok?");
+  store.complete(simple, ["收到"], identity());
+  await worker.deliverTick();
+  assert.equal(sends.at(-1)?.msg_type, "text");
+});
+
+test("later group mentions run and deliver after a broken multipart answer", async (t) => {
+  for (const state of ["unknown", "failed"] as const)
+    await t.test(state, async (t) => {
+      const { store, cfg } = fixture(t);
+      const route = cfg.routes[0]!;
+      route.automaticWorkspaceId = "workspace-agent-a";
+      route.agent = { kind: "per-thread", provider: "codex", modeId: "auto", cwd: cfg.stateDir };
+      store.setJob("om_request", "completed", "agent-a", "anchor");
+      const question = (messageId: string): Incoming => ({
+        routeId: "team",
+        messageId,
+        senderId: "ou_person",
+        senderType: "user",
+        text: "hello",
+        conversation: "group-chat",
+      });
+      store.accept(question("om_first"));
+      store.bind("team", "group-chat", "agent-a");
+      store.setJob("om_first", "running", "agent-a", "anchor");
+      store.complete(store.getJob("om_first")!, ["one", "two"], identity());
+      const head = "result:om_first:0";
+      store.sending(head);
+      store.deliveryFailed(head, state, "simulated");
+      store.accept(question("om_second"));
+      const agents = new Agents();
+      agents.result = { state: "completed", text: "next answer" };
+      const sent: string[] = [];
+      const worker = new Worker(
+        cfg,
+        store,
+        agents,
+        {
+          send: async (_route, d) => {
+            sent.push(d.id);
+            return "om_ack";
+          },
+        },
+        () => {},
+      );
+      for (let i = 0; i < 4; i++) await worker.tick();
+      assert.deepEqual(agents.sent, ["om_second"]);
+      assert.deepEqual(sent, ["result:om_second:0"]);
+      assert.equal(store.resultState("om_second"), "sent");
+      assert.equal(store.delivery(head)?.state, state);
+      assert.equal(store.delivery("result:om_first:1")?.state, "superseded");
+      assert.equal(store.pendingDeliveries("team"), 0);
+    });
+});
+
+test("a follow-up during archive waits for the host and stays in its original topic", async (t) => {
+  const { store, cfg } = fixture(t);
+  const route = cfg.routes[0]!;
+  route.automaticWorkspaceId = "workspace-agent-a";
+  route.agent = { kind: "per-thread", provider: "codex", modeId: "auto", cwd: cfg.stateDir };
+  store.setJob("om_request", "completed", "agent-a", "anchor");
+  const root: Incoming = {
+    messageId: "om_bg",
+    routeId: route.id,
+    senderType: "user",
+    senderId: "ou_person",
+    conversation: "om_bg",
+    newTask: true,
+    detached: true,
+    text: "/task review",
+  };
+  store.accept(root);
+  store.bind(route.id, "om_bg", "agent-a");
+  store.setJob("om_bg", "completed", "agent-a", "anchor");
+  store.accept({
+    messageId: "om_follow",
+    routeId: route.id,
+    senderType: "user",
+    senderId: "ou_person",
+    conversation: "om_bg",
+    text: "more",
+  });
+  const agents = new Agents();
+  let busy = true;
+  Object.assign(agents, { archiving: (id: string) => busy && id === "agent-a" });
+  const worker = new Worker(cfg, store, agents, { send: async () => "om_ack" }, () => {});
+  await worker.dispatchTick();
+  assert.equal(store.getJob("om_follow")?.state, "queued");
+  assert.deepEqual(agents.sent, []);
+  busy = false;
+  await worker.dispatchTick();
+  assert.deepEqual(agents.sent, ["om_follow"]);
+  assert.equal(store.getJob("om_follow")?.agentId, "agent-a");
 });

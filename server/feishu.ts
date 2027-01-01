@@ -1,3 +1,4 @@
+import { privateFormat } from "./chat-commands.js";
 import { elapsedLabel } from "./progress.js";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { Readable } from "node:stream";
@@ -7,7 +8,13 @@ import type * as Lark from "@larksuiteoapi/node-sdk";
 import { approvalContent, type ApprovalCard } from "./approval-card.js";
 import { choiceCard } from "./choice-card.js";
 import { localRequire } from "./sdk.js";
-import { allowedTaskSender, type Config, type Route } from "./config.js";
+import {
+  GROUP_CHAT,
+  allowedTaskSender,
+  showProgressDetails,
+  type Config,
+  type Route,
+} from "./config.js";
 import type { Delivery, Job, Store } from "./store.js";
 import { DeliveryError, type MessagePort, type Log } from "./worker.js";
 import type { MessageSource } from "./source.js";
@@ -100,7 +107,13 @@ function resultMessage(
 ) {
   const format =
     delivery.resultFormat ??
-    (route.chatType === "group" && !delivery.progressCardId ? "post" : "interactive");
+    (delivery.progressCardId || delivery.choiceLabels
+      ? "interactive"
+      : route.chatType === "group"
+        ? "post"
+        : delivery.attempts
+          ? "interactive"
+          : privateFormat(delivery.text));
   if (format === "text") return { msg_type: format, content: reviewContent(delivery.text, []) };
   if (format === "interactive")
     return {
@@ -118,7 +131,11 @@ function resultMessage(
   };
 }
 
-function progressCard(text: string): string {
+function progressCard(
+  text: string,
+  summary?: Delivery["progressSummary"],
+  english = false,
+): string {
   // Only the bridge's heading uses Markdown. Public updates and titles are literal, even on first send.
   const [heading = "", ...lines] = text.split("\n");
   const plain = (content: string) => ({ tag: "div", text: { tag: "plain_text", content } });
@@ -129,6 +146,9 @@ function progressCard(text: string): string {
       elements: [
         heading.includes("<") ? plain(heading) : { tag: "markdown", content: heading },
         ...(lines.length ? [plain(lines.join("\n"))] : []),
+        ...(summary && Buffer.byteLength(summary.details) < 16000
+          ? [historyPanel(summary, english)]
+          : []),
       ],
     },
   });
@@ -281,6 +301,7 @@ export class Feishu implements MessagePort {
       Store,
       | "conversationForMessage"
       | "replyOrigin"
+      | "privateThread"
       | "outputFence"
       | "documentData"
       | "documentFileKey"
@@ -441,18 +462,30 @@ export class Feishu implements MessagePort {
     });
     if (response.code !== 0) throw new Error("remove_reaction_failed");
   }
+  async updateQuery(card: string, content: string) {
+    if (!/^om_[a-zA-Z0-9_-]+$/.test(card)) throw new Error("invalid_message_id");
+    const response = await this.client.im.v1.message.patch({
+      path: { message_id: card },
+      data: { content },
+    });
+    if (response.code !== 0) throw new Error("command_update_failed");
+  }
   async updateProgress(
     messageId: string,
     text: string,
     approval?: ApprovalCard,
     request?: string,
+    summary?: Delivery["progressSummary"],
   ): Promise<void> {
     if (!/^om_[A-Za-z0-9_-]+$/.test(messageId)) throw new Error("invalid_message_id");
     const edit = this.client.im.v1.message
       .patch({
         path: { message_id: messageId },
         data: {
-          content: approval && request ? approvalContent(request, approval) : progressCard(text),
+          content:
+            approval && request
+              ? approvalContent(request, approval)
+              : progressCard(text, summary, this.config.englishStatus),
         },
       })
       .then((response) => {
@@ -746,10 +779,10 @@ export class Feishu implements MessagePort {
         ? this.store.conversationForMessage(route.id, messageId)
         : undefined;
     const actualConversation = mappedRoot ?? knownReply ?? root;
-    // An in-thread assistant command has its own logical session, but Feishu
+    // A private command or question can have its own reply target, but Feishu
     // still reports the original thread. Verify the origin recorded at intake.
     const expected =
-      route.chatType === "p2p" && route.assistant && conversation === messageId
+      route.chatType === "p2p" && conversation === messageId
         ? (this.store.replyOrigin(route.id, messageId) ?? conversation)
         : conversation;
     if (
@@ -856,51 +889,65 @@ export class Feishu implements MessagePort {
         !delivery.mentions.length
           ? resultMessage(delivery, delivery.source, route)
           : undefined;
-      const data =
-        delivery.id.startsWith("directory:") && delivery.choiceLabels && delivery.replyTo
+      const data = delivery.commandCard
+        ? { msg_type: "interactive", content: delivery.commandCard, uuid }
+        : delivery.id.startsWith("command:") &&
+            delivery.resultFormat === "post" &&
+            !/<\s*at\b/i.test(delivery.text)
           ? {
-              msg_type: "interactive",
-              content: choiceCard(delivery.replyTo, delivery.choiceLabels, delivery.text),
+              msg_type: "post",
+              content: JSON.stringify({
+                zh_cn: { content: [[{ tag: "md", text: delivery.text }]] },
+              }),
               uuid,
             }
-          : result
-            ? { ...result, uuid }
-            : delivery.documentPath !== undefined
-              ? {
-                  msg_type: "file",
-                  content: await this.documentContent(delivery, delivery.documentPath),
-                  uuid,
-                }
-              : delivery.id.startsWith("progress:")
+          : delivery.id.startsWith("directory:") && delivery.choiceLabels && delivery.replyTo
+            ? {
+                msg_type: "interactive",
+                content: choiceCard(delivery.replyTo, delivery.choiceLabels, delivery.text),
+                uuid,
+              }
+            : result
+              ? { ...result, uuid }
+              : delivery.documentPath !== undefined
                 ? {
-                    msg_type: "interactive",
-                    content:
-                      delivery.approval && delivery.replyTo
-                        ? approvalContent(delivery.replyTo, delivery.approval)
-                        : progressCard(delivery.text),
+                    msg_type: "file",
+                    content: await this.documentContent(delivery, delivery.documentPath),
                     uuid,
                   }
-                : delivery.id.startsWith("directory:") ||
-                    (route.reviewers && !delivery.id.startsWith("result:"))
+                : delivery.id.startsWith("progress:")
                   ? {
-                      msg_type: "text",
-                      content: reviewContent(delivery.text, delivery.mentions),
+                      msg_type: "interactive",
+                      content:
+                        delivery.approval && delivery.replyTo
+                          ? approvalContent(delivery.replyTo, delivery.approval)
+                          : progressCard(delivery.text),
                       uuid,
                     }
-                  : {
-                      msg_type: "interactive",
-                      content: messageContent(
-                        delivery.text,
-                        delivery.mentions,
-                        delivery.source,
-                        Boolean(delivery.replyTo),
-                        undefined,
-                        this.config.englishStatus,
-                      ),
-                      uuid,
-                    };
+                  : delivery.id.startsWith("command:") ||
+                      delivery.id.startsWith("group-info:") ||
+                      delivery.id.startsWith("directory:") ||
+                      (route.reviewers && !delivery.id.startsWith("result:"))
+                    ? {
+                        msg_type: "text",
+                        content: reviewContent(delivery.text, delivery.mentions),
+                        uuid,
+                      }
+                    : {
+                        msg_type: "interactive",
+                        content: messageContent(
+                          delivery.text,
+                          delivery.mentions,
+                          delivery.source,
+                          Boolean(delivery.replyTo),
+                          undefined,
+                          this.config.englishStatus,
+                        ),
+                        uuid,
+                      };
       if (delivery.documentPath !== undefined) this.checkOutput(delivery);
-      resultFormat = result?.msg_type;
+      resultFormat =
+        result?.msg_type ?? (delivery.id.startsWith("command:") ? data.msg_type : undefined);
       if (delivery.resultFormat === "interactive" && !delivery.progressCardId)
         throw new DeliveryError("permanent", "progress_card_missing");
       if (delivery.progressCardId && resultFormat === "interactive") {
@@ -910,10 +957,7 @@ export class Feishu implements MessagePort {
         if (!/^om_[A-Za-z0-9_-]+$/.test(card))
           throw new DeliveryError("permanent", "invalid_progress_card");
         await this.progressEdits.get(card)?.catch(() => {});
-        const summary =
-          !this.config.hideProgressDetails &&
-          route.tasks?.progress !== false &&
-          delivery.progressSummary;
+        const summary = showProgressDetails(this.config, route) && delivery.progressSummary;
         if (summary && !delivery.choiceLabels) {
           const folded = messageContent(
             delivery.text,
@@ -945,7 +989,13 @@ export class Feishu implements MessagePort {
       const response = delivery.replyTo
         ? await this.client.im.v1.message.reply({
             path: { message_id: delivery.replyTo },
-            data: { ...data, reply_in_thread: true },
+            data: {
+              ...data,
+              reply_in_thread:
+                route.chatType === "group"
+                  ? delivery.conversation !== GROUP_CHAT
+                  : this.store.privateThread(route.id, delivery.conversation),
+            },
           })
         : await this.client.im.v1.message.create({
             params: { receive_id_type: "chat_id" },

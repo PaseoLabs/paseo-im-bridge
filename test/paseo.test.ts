@@ -1117,3 +1117,442 @@ test("automatic group topics reuse the verified workspace and refuse changed acc
   await assert.rejects(adapter.ensure(route, "om_three"), /agent_not_authorized/);
   assert.equal(agents.size, 2);
 });
+
+test("private recovery is explicit, bound to one archive and confirmed by a fresh read", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "bridge-recovery-"));
+  const store = new Store(dir, "test");
+  t.after(() => {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const cfg = config(dir),
+    route = cfg.routes[0]!;
+  const adapter = new Paseo(cfg, store, () => {});
+  const agent = {
+    id: "agent-a",
+    title: "Private",
+    workspaceId: "workspace",
+    archivedAt: "stamp" as string | null,
+    labels: {},
+  };
+  let supported = true,
+    wrongHost = false,
+    archiving = false,
+    ack = true;
+  const writes: string[] = [];
+  Reflect.set(adapter, "client", {
+    isConnected: true,
+    getLastServerInfoMessage: () => ({
+      serverId: wrongHost ? "wrong" : "server-a",
+      features: { unarchiveAgent: supported },
+    }),
+    fetchAgent: async () => ({ agent: { ...agent } }),
+    fetchWorkspaces: async () => ({
+      entries: [{ id: agent.workspaceId, archivingAt: archiving ? "now" : null }],
+    }),
+    unarchiveAgent: async (id: string) => {
+      writes.push(id);
+      if (ack) agent.archivedAt = null;
+    },
+  });
+  const signal = new AbortController().signal;
+  const check = () => adapter.checkSession(agent.id);
+  const ticket = async () => {
+    const result = await check();
+    assert.ok(result?.ticket);
+    return result.ticket;
+  };
+  const restore = (value: string) => adapter.restoreSession(value, signal);
+  assert.deepEqual(await check(), { label: "Private · agent-a" });
+  route.chatType = "p2p";
+  supported = false;
+  assert.deepEqual(await check(), { label: "Private · agent-a" });
+  supported = true;
+  assert.equal(await restore(agent.id), false);
+  const first = await ticket();
+  const second = await ticket();
+  assert.equal(await restore(first), false);
+  agent.archivedAt = "another";
+  assert.equal(await restore(second), false);
+  const moved = await ticket();
+  agent.workspaceId = "moved";
+  assert.equal(await restore(moved), false);
+  const changed = await ticket();
+  route.agent = { kind: "existing", agentId: "another" };
+  assert.equal(await restore(changed), false);
+  route.agent = { kind: "existing", agentId: agent.id };
+  const beforeAbort = await ticket();
+  assert.equal(await adapter.restoreSession(beforeAbort, AbortSignal.abort()), false);
+  const expired = await ticket();
+  const now = Date.now();
+  const clock = t.mock.method(Date, "now", () => now + 300001);
+  assert.equal(await restore(expired), false);
+  clock.mock.restore();
+  const unavailable = await ticket();
+  archiving = true;
+  await assert.rejects(restore(unavailable), DestinationUnavailableError);
+  archiving = false;
+  const wrong = await ticket();
+  wrongHost = true;
+  await assert.rejects(restore(wrong), /identity_mismatch/);
+  wrongHost = false;
+  assert.deepEqual(writes, []);
+  ack = false;
+  assert.equal(await restore(await ticket()), false);
+  ack = true;
+  const last = await ticket();
+  assert.deepEqual(await Promise.all([restore(last), restore(last)]), [true, false]);
+  assert.deepEqual(writes, ["agent-a", "agent-a"]);
+  assert.equal(await check(), undefined);
+});
+
+import { profiles } from "../server/profiles.js";
+test("profile launch binds the selected workspace and refuses changed profiles or elevated access", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "profile-"));
+  const store = new Store(dir, "test");
+  t.after(() => {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  for (const provider of ["omp", "codex"]) {
+    const p = {
+      id: "p",
+      name: "Review",
+      provider,
+      model: "model",
+      systemPrompt: "role",
+      thinkingOptionId: "high",
+      modeId: "full",
+      options: { sandbox_mode: "danger-full-access" },
+    };
+    const agents = new Map();
+    const client = {
+      isConnected: true,
+      getLastServerInfoMessage: () => ({ serverId: "server-a" }),
+      getDaemonConfig: async () => ({ config: { agentProfiles: [p] } }),
+      fetchWorkspaces: async () => ({
+        entries: [
+          { id: "w", workspaceDirectory: "/project", projectId: "prj_p", background: false },
+        ],
+      }),
+      fetchAgent: async (id: string) => (agents.has(id) ? { agent: agents.get(id) } : null),
+      createAgent: async (input) => {
+        assert.equal(input.workspaceId, "w");
+        assert.equal(input.systemPrompt, "role");
+        assert.equal(input.model, "model");
+        assert.equal(input.thinkingOptionId, "high");
+        assert.equal(input.modeId, provider === "omp" ? "ask" : "auto");
+        assert.equal(
+          input.providerOptions?.sandbox_mode,
+          provider === "omp" ? undefined : "read-only",
+        );
+        const agent = {
+          ...input,
+          id: input.agentId,
+          currentModeId: input.modeId,
+          options: input.providerOptions,
+        };
+        agents.set(agent.id, agent);
+        return agent;
+      },
+      fetchAgentTimeline: async () => ({ entries: [] }),
+    };
+    const ref = (await profiles(client as never))[0]!.ref;
+    assert.ok(!JSON.stringify(ref).includes("role"));
+    const cfg = configSchema.parse({
+      ...config(dir),
+      groupDefaults: {
+        workspaceId: "w",
+        cwd: "/project",
+        ownerId: "ou_1",
+        profile: ref,
+        requireConfirmation: false,
+      },
+    });
+    const adapter = new Paseo(cfg, store, () => {});
+    Reflect.set(adapter, "client", client);
+    const route = {
+      ...cfg.routes[0]!,
+      automaticWorkspaceId: "w",
+      agent: {
+        kind: "per-thread" as const,
+        provider,
+        modeId: provider === "omp" ? "ask" : "auto",
+        cwd: "/project",
+      },
+    };
+    const agent = await adapter.ensure(route, "topic");
+    assert.equal(await adapter.ensure(route, "topic", agent), agent);
+    agents.get(agent).currentModeId = "full";
+    await assert.rejects(adapter.ensure(route, "topic", agent), /agent_not_authorized/);
+    p.systemPrompt = "different";
+    await assert.rejects(adapter.ensure(route, "other"), /agent_not_authorized/);
+    assert.equal(agents.size, 1);
+  }
+});
+
+test("a checked private question needs a matching tool receipt, sealed reply and unmixed turn", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "bridge-side-"));
+  const store = new Store(dir, "test");
+  t.after(() => {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const cfg = config(dir);
+  cfg.routes[0]!.chatType = "p2p";
+  const adapter = new Paseo(cfg, store, () => {});
+  const page = history("working");
+  const anchor = JSON.stringify({
+    agentId: "agent-a",
+    messageId: "om_request",
+    epoch: "epoch-a",
+    seq: 10,
+    since: 0,
+    idleBoundary: true,
+  });
+  const base = {
+    routeId: "team",
+    senderType: "user" as const,
+    senderId: "ou_person",
+    privateReceipt: true as const,
+  };
+  store.accept({ ...base, conversation: "om_request", messageId: "om_request", text: "build" });
+  store.bind("team", "om_request", "agent-a");
+  store.setJob("om_request", "running", "agent-a", anchor);
+  store.accept({
+    ...base,
+    conversation: "om_q",
+    messageId: "om_q",
+    questionFor: "om_request",
+    detached: true,
+    text: "why?",
+  });
+  const receipt = store.pendingQuestion(store.getJob("om_request")!, true)!.receipt;
+  const prefix = "【飞书答疑:" + receipt + "】";
+  Reflect.set(adapter, "client", {
+    isConnected: true,
+    getLastServerInfoMessage: () => ({ serverId: "server-a" }),
+    subscribeAgentTimeline: () => ({ ready: Promise.resolve(), release: async () => {} }),
+    fetchAgentTimeline: async () => page,
+  });
+  const observe = () => adapter.observe("agent-a", anchor);
+  const add = (seq: number, item: TimelineEvidence["entries"][number]["item"]) =>
+    page.entries.push({ ...page.entries[0]!, seqStart: seq, seqEnd: seq, item });
+  const reply = { type: "assistant_message" as const, text: prefix + "verified" };
+  const tool = {
+    type: "tool_call" as const,
+    name: "paseo.feishu_check_updates",
+    mcp: { server: "paseo", tool: "feishu_check_updates" },
+    callId: "x",
+    status: "completed" as const,
+    error: null,
+    detail: {
+      type: "unknown" as const,
+      input: null,
+      output: {
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify({ messages: [], sideQuestion: { answerPrefix: prefix } }),
+          },
+        ],
+      },
+    },
+  };
+  add(13, reply);
+  add(14, tool);
+  assert.deepEqual(await observe(), { state: "running" });
+  add(15, reply);
+  assert.deepEqual(await observe(), { state: "running" });
+  add(16, { ...tool, callId: "y" });
+  assert.deepEqual(await observe(), { state: "running", sideReply: { receipt, text: "verified" } });
+  add(17, { type: "user_message", text: "other" });
+  assert.deepEqual(await observe(), { state: "unknown", code: "another_prompt_joined_the_turn" });
+});
+
+test("a reused private reviewer requires the exact dispatch, child input, turn and answer", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "bridge-reviewer-"));
+  const store = new Store(dir, "test");
+  t.after(() => {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const cfg = config(dir),
+    route = cfg.routes[0]!;
+  route.chatType = "p2p";
+  const anchor = JSON.stringify({
+    agentId: "agent-a",
+    messageId: "om_request",
+    epoch: "epoch-a",
+    seq: 10,
+    since: 0,
+    idleBoundary: true,
+  });
+  store.accept({
+    routeId: "team",
+    conversation: "om_request",
+    messageId: "om_request",
+    senderType: "user",
+    senderId: "ou_person",
+    privateReceipt: true,
+    text: "continue",
+  });
+  store.bind("team", "om_request", "agent-a");
+  store.setJob("om_request", "running", "agent-a", anchor);
+  const id = "15170d0f-65bd-48f5-87c7-e6fd32ca517b";
+  const receipt = "ec3982d9-b305-453b-996e-945861fdae17";
+  const parent = history("not a final answer");
+  const childTurn = "foreground-turn-abc-2";
+  const input = { agentId: id, prompt: "review" };
+  const outcome = {
+    success: true,
+    subscribed: true,
+    disposition: "turn_started",
+    messageId: receipt,
+    serverId: "server-a",
+  };
+  const send = {
+    type: "tool_call" as const,
+    name: "paseo.send_agent_prompt",
+    callId: "send",
+    status: "completed" as const,
+    error: null,
+    mcp: { server: "paseo", tool: "send_agent_prompt" },
+    detail: { type: "unknown" as const, input, output: { structuredContent: outcome } },
+  };
+  const notice = {
+    type: "tool_call" as const,
+    name: "agent_finished",
+    callId: "paseo-agent-message:ba6f0d97-e1be-4906-b16d-fcd66fa46cad:idle:" + childTurn,
+    status: "completed" as const,
+    error: null,
+    detail: {
+      type: "plain_text" as const,
+      icon: "bot" as const,
+      label: "reviewer",
+      text:
+        "Agent " +
+        id +
+        " (reviewer) finished.\n\nServer: server-a\n\n<agent-response>\nreview summary\n</agent-response>",
+    },
+  };
+  const row = (
+    seq: number,
+    item: TimelineEvidence["entries"][number]["item"],
+    turnId = "turn-a",
+  ) => ({ ...parent.entries[0]!, seqStart: seq, seqEnd: seq, item, turnId });
+  parent.entries.push(row(13, send), row(14, notice));
+  const labels = { "paseo.parent-agent-id": "agent-a", "paseo.parent-server-id": "server-a" };
+  const received = {
+    type: "tool_call" as const,
+    name: "agent_message",
+    status: "completed" as const,
+    error: null,
+    callId: "paseo-agent-message:" + receipt,
+    detail: { type: "plain_text" as const },
+    agentMessage: { event: "message" as const, sender: { id: "agent-a" }, text: "review" },
+  };
+  const child = {
+    ...history(""),
+    agentId: id,
+    agent: { id, labels },
+    entries: [
+      row(1, received, childTurn),
+      row(3, { type: "assistant_message", text: "review summary" }, childTurn),
+    ],
+  };
+  let reads = 0;
+  const adapter = () => {
+    const port = new Paseo(cfg, store, () => {});
+    Reflect.set(port, "client", {
+      isConnected: true,
+      getLastServerInfoMessage: () => ({ serverId: "server-a" }),
+      subscribeAgentTimeline: () => ({ ready: Promise.resolve(), release: async () => {} }),
+      fetchAgent: async () => ({ agent: parent.agent }),
+      fetchAgentTimeline: async (agent: string) => {
+        if (agent === "agent-a") return parent;
+        assert.equal(agent, id);
+        reads++;
+        return child;
+      },
+    });
+    return port;
+  };
+  const port = adapter();
+  const observe = (p = adapter()) => p.observe("agent-a", anchor);
+  const blocked = { state: "unknown", code: "another_prompt_joined_the_turn" };
+  assert.deepEqual(await observe(port), { state: "running" });
+  assert.equal(await port.turnAccess("agent-a", anchor, true), "steer");
+  assert.equal(await port.turnAccess("agent-a", anchor), "wait");
+  assert.equal(await port.correctionAnchor("agent-a", "next", anchor), null);
+  assert.equal(reads, 1);
+  route.chatType = "group";
+  assert.deepEqual(await observe(port), blocked);
+  route.chatType = "p2p";
+  parent.entries.push(row(15, { type: "user_message", text: "private" }));
+  assert.deepEqual(await observe(port), blocked);
+  parent.entries.pop();
+  child.entries.splice(1, 0, row(2, { type: "user_message", text: "other input" }, childTurn));
+  assert.deepEqual(await observe(), blocked);
+  child.entries.splice(1, 1);
+  for (const other of [
+    { ...received, callId: "paseo-agent-message:other" },
+    { ...received, agentMessage: { ...received.agentMessage, sender: { id: "another" } } },
+    { ...received, agentMessage: { ...received.agentMessage, text: "other request" } },
+  ]) {
+    child.entries[0] = row(1, other, childTurn);
+    assert.deepEqual(await observe(), blocked);
+  }
+  child.entries[0] = row(1, received, childTurn);
+  labels["paseo.parent-agent-id"] = "not-parent";
+  assert.deepEqual(await observe(), blocked);
+  labels["paseo.parent-agent-id"] = "agent-a";
+  outcome.subscribed = false;
+  assert.deepEqual(await observe(port), blocked);
+  outcome.subscribed = true;
+  outcome.disposition = "queued";
+  assert.deepEqual(await observe(), blocked);
+  outcome.disposition = "turn_started";
+  notice.detail.text += "extra";
+  assert.deepEqual(await observe(port), blocked);
+  notice.detail.text = notice.detail.text.slice(0, -5);
+  notice.callId += "old";
+  assert.deepEqual(await observe(port), blocked);
+  notice.callId = notice.callId.slice(0, -3);
+  // A second review in the same private turn must prove its own receipt.
+  const otherReceipt = "fffe064a-f249-47b9-8b7a-12ec6baf858d";
+  const otherTurn = "foreground-turn-def-3";
+  const otherSend = {
+    ...send,
+    callId: "second",
+    detail: {
+      ...send.detail,
+      output: { structuredContent: { ...outcome, messageId: otherReceipt } },
+    },
+  };
+  const otherNotice = {
+    ...notice,
+    callId: "paseo-agent-message:781fa962-ef76-4354-abc0-82afc2d8bcb2:idle:" + otherTurn,
+  };
+  parent.entries.push(row(15, otherSend), row(16, otherNotice));
+  assert.deepEqual(await observe(port), blocked);
+  child.entries.push(
+    row(4, { ...received, callId: "paseo-agent-message:" + otherReceipt }, otherTurn),
+    row(5, { type: "assistant_message", text: "review summary" }, otherTurn),
+  );
+  assert.deepEqual(await observe(port), { state: "running" });
+  parent.entries.push(row(17, { type: "user_message", text: "new instruction" }));
+  assert.deepEqual(await observe(port), blocked);
+  parent.entries.pop();
+  const active = parent.agent.activeTurn;
+  Object.assign(parent.agent, { activeTurn: null, status: "idle" });
+  assert.deepEqual(await observe(port), {
+    state: "unknown",
+    code: "successful_turn_completion_not_observed",
+  });
+  Object.assign(parent.agent, { activeTurn: active, status: "running" });
+  store.recordTerminal("agent-a", "turn-a", "completed");
+  assert.deepEqual(await observe(port), { state: "unknown", code: "final_response_missing" });
+  parent.entries.push(row(17, { type: "assistant_message", text: "verified main result" }));
+  assert.deepEqual(await observe(port), { state: "completed", text: "verified main result" });
+});

@@ -1,17 +1,21 @@
 import { useRpc, type PluginSurfaceProps } from "@getpaseo/plugin/client";
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import { Pressable, Text, View } from "react-native";
-import { diagnoseRpc, type Diagnosis } from "../shared/status.js";
+import { restoreRpc, diagnoseRpc, type Diagnosis } from "../shared/status.js";
 
 type Props = Pick<PluginSurfaceProps, "theme"> & {
-  heading: string;
+  connection: string;
+  heading: ReactNode;
   english: boolean;
   refresh: () => void;
   pending: number;
 };
 
-export function ConnectionCheck({ theme, heading, english, refresh, pending }: Props) {
+export function ConnectionCheck({ connection, theme, heading, english, refresh, pending }: Props) {
   const diagnose = useRpc(diagnoseRpc);
+  const restore = useRpc(restoreRpc);
+  const [confirm, setConfirm] = useState<string>();
+  const [outcome, setOutcome] = useState<"restored" | "uncertain">();
   const [busy, setBusy] = useState(false);
   const [report, setReport] = useState<{ time: string; data: Diagnosis | null }>();
   const t = (zh: string, en: string) => (english ? en : zh);
@@ -25,13 +29,22 @@ export function ConnectionCheck({ theme, heading, english, refresh, pending }: P
     flexWrap: "wrap" as const,
     gap: 8,
   };
-  async function check() {
+  async function check(ticket?: string) {
     if (busy) return;
     setBusy(true);
     setReport(undefined);
+    setConfirm(undefined);
+    setOutcome(undefined);
+    if (ticket) {
+      try {
+        setOutcome((await restore({ connection, ticket })).restored ? "restored" : "uncertain");
+      } catch {
+        setOutcome("uncertain");
+      }
+    }
     refresh();
     try {
-      const data = await diagnose({});
+      const data = await diagnose({ connection });
       setReport({
         data,
         time: new Date().toLocaleTimeString(english ? "en-GB" : "zh-CN", { hour12: false }),
@@ -123,7 +136,11 @@ export function ConnectionCheck({ theme, heading, english, refresh, pending }: P
               .join("\n"),
       ],
       [
-        data.sessions,
+        data.archived?.length
+          ? data.otherSessions === "ok"
+            ? undefined
+            : data.otherSessions
+          : data.sessions,
         t("固定会话", "Linked sessions"),
         t(
           "检查绑定的会话及工作区是否仍可用，必要时重新选择。",
@@ -132,16 +149,65 @@ export function ConnectionCheck({ theme, heading, english, refresh, pending }: P
       ],
       [
         data.workspace,
-        t("群聊工作区", "Group workspace"),
+        t("共享工作区与角色", "Shared workspace and profile"),
         t(
-          "检查共享工作区是否已归档或迁移，必要时重新选择。",
-          "Check whether the shared workspace was archived or moved. Select it again if needed.",
+          "请核对工作区和角色是否已变更，必要时重新选择。",
+          "Check for a changed workspace or profile. Select it again if needed.",
         ),
       ],
     ] as const;
     const passed = rows.filter(([state]) => state === "ok").map(([, label]) => label);
     return (
       <>
+        {data.archived?.map(({ label, ticket }, i) => (
+          <View key={i} style={{ gap: 8 }}>
+            <Text style={{ ...text, color: c.statusWarning, fontWeight: "600" }}>
+              {t("会话已归档", "Archived session")}
+            </Text>
+            <Text selectable style={text}>
+              {label}
+            </Text>
+            {!ticket ? (
+              <Text style={muted}>
+                {t(
+                  "请在 Paseo 已归档的智能体中找到该会话，取消归档后重新自检。",
+                  "Find this session in Paseo’s archived agents, unarchive it and check again.",
+                )}
+              </Text>
+            ) : confirm === ticket ? (
+              <>
+                <Text style={muted}>
+                  {t(
+                    "恢复后，已授权的私聊用户可以继续使用这个会话的权限。不会重发旧消息。",
+                    "Authorized senders can use this session’s permissions again. This action does not resend messages.",
+                  )}
+                </Text>
+                <View style={line}>
+                  <Pressable
+                    accessibilityRole="button"
+                    hitSlop={6}
+                    onPress={() => setConfirm(undefined)}
+                  >
+                    <Text style={text}>{t("暂不恢复", "Cancel")}</Text>
+                  </Pressable>
+                  <Pressable
+                    accessibilityRole="button"
+                    hitSlop={6}
+                    onPress={() => void check(ticket)}
+                  >
+                    <Text style={{ ...text, color: c.accent }}>
+                      {t("确认恢复会话", "Confirm unarchive")}
+                    </Text>
+                  </Pressable>
+                </View>
+              </>
+            ) : (
+              <Pressable accessibilityRole="button" hitSlop={6} onPress={() => setConfirm(ticket)}>
+                <Text style={{ ...text, color: c.accent }}>{t("取消归档…", "Unarchive…")}</Text>
+              </Pressable>
+            )}
+          </View>
+        ))}
         {rows.map(([state, label, hint]) =>
           !state || state === "ok" ? null : (
             <View key={label} style={{ gap: 4 }}>
@@ -174,11 +240,11 @@ export function ConnectionCheck({ theme, heading, english, refresh, pending }: P
         )}
         <Text selectable style={muted}>
           {t(
-            "自检不发送消息。若收不到回复，请在开放平台确认应用已发布并订阅 im.message.receive_v1。",
-            "No message was sent. If replies are missing, verify that the app is published and subscribed to im.message.receive_v1.",
+            "自检不发送消息，也不验证订阅。收不到回复请检查应用发布状态和 im.message.receive_v1。卡片按钮无响应请检查回调 card.action.trigger，可先输入文字命令。",
+            "This check sends no messages and cannot verify subscriptions. For missing replies, check app publication and im.message.receive_v1. If buttons fail, check card.action.trigger or use text commands.",
           )}
           {data.groups
-            ? t(" 群聊请在新话题中 @ 机器人。", " In groups, mention the bot in a new topic.")
+            ? t(" 群聊请新发一条消息 @ 机器人。", " In groups, mention the bot in a new message.")
             : ""}
         </Text>
       </>
@@ -187,9 +253,7 @@ export function ConnectionCheck({ theme, heading, english, refresh, pending }: P
   return (
     <>
       <View style={line}>
-        <Text style={{ ...text, fontSize: theme.fontSize?.lg ?? 16, fontWeight: "600" }}>
-          {heading}
-        </Text>
+        {heading}
         <Pressable
           accessibilityRole="button"
           accessibilityState={{ disabled: busy, busy }}
@@ -221,6 +285,21 @@ export function ConnectionCheck({ theme, heading, english, refresh, pending }: P
               <Text style={{ ...text, color: c.accent }}>{t("收起", "Dismiss")}</Text>
             </Pressable>
           </View>
+          {outcome && (
+            <Text
+              style={{ ...text, color: outcome === "restored" ? c.statusSuccess : c.statusWarning }}
+            >
+              {outcome === "restored"
+                ? t(
+                    "已取消归档。请在飞书发一条新消息验证回复。",
+                    "Session unarchived. Send a new message in Feishu to verify delivery.",
+                  )
+                : t(
+                    "未能确认恢复结果，请核对最新状态后再操作。",
+                    "Could not confirm the change. Review the latest status before trying again.",
+                  )}
+            </Text>
+          )}
           {result(report.data)}
         </View>
       )}

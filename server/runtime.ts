@@ -1,3 +1,4 @@
+import { supportsNewTask } from "./chat-commands.js";
 import type { ChannelSnapshot, Diagnosis } from "../shared/status.js";
 import type { Config } from "./config.js";
 import type { Log } from "./worker.js";
@@ -30,6 +31,7 @@ export class FeishuRuntime implements ChannelRuntime {
     readonly config: Config,
     private path: string,
     private log: Log,
+    private readonly isolated = false,
   ) {}
 
   start() {
@@ -42,7 +44,7 @@ export class FeishuRuntime implements ChannelRuntime {
 
   private async open() {
     try {
-      const options = pluginOptions(this.path, this.config);
+      const options = pluginOptions(this.path, this.config, this.isolated);
       this.compatibilityHttp = options.compatibilityHttp;
       const service = await startService(this.config, this.log, {
         ...options,
@@ -122,6 +124,8 @@ export class FeishuRuntime implements ChannelRuntime {
           active: (counts["inbox.running"] ?? 0) + (counts["inbox.dispatching"] ?? 0),
           queued: (counts["inbox.queued"] ?? 0) + (counts["outbox.queued"] ?? 0),
           attention: issues.length,
+          hasActivity: Object.values(counts).some((n) => n > 0),
+          canManageTasks: !!ctx && supportsNewTask(route),
           issues: issues.slice(0, 5).map((item) => ({
             state: String(item.state),
             direction: String(item.direction),
@@ -133,17 +137,70 @@ export class FeishuRuntime implements ChannelRuntime {
     };
   }
 
+  activity(id: string) {
+    const ctx = this.current?.context;
+    if (!ctx || this.stop.signal.aborted || !ctx.config.routes.some((r) => r.id === id))
+      return null;
+    return ctx.store
+      .activity(id)
+      .slice(0, 10)
+      .map((row) => ({
+        direction: row.direction === "inbox" ? ("inbox" as const) : ("outbox" as const),
+        state: String(row.state),
+        at: Number(row.createdAt),
+        agent: typeof row.agentId === "string" ? row.agentId : null,
+      }));
+  }
+
+  private restoring = false;
+  async restoreSession(ticket: string) {
+    return (await this.lifecycle((service) => service.restoreSession(ticket))) ?? false;
+  }
+  taskArchive(route: string, tickets?: string[]) {
+    return this.lifecycle((service) => service.taskArchive(route, tickets));
+  }
+  private async lifecycle<T>(action: (service: BridgeService) => Promise<T>) {
+    const service = this.current;
+    if (!service || this.stop.signal.aborted || this.checking || this.restoring) return null;
+    this.restoring = true;
+    const pending = Promise.resolve().then(() => action(service));
+    const drain = pending.then(
+      () => {},
+      () => {},
+    );
+    this.calls.add(drain);
+    try {
+      return await pending;
+    } catch {
+      return null;
+    } finally {
+      this.calls.delete(drain);
+      this.restoring = false;
+    }
+  }
+
   private checking?: Promise<Diagnosis>;
   async diagnose(): Promise<Diagnosis> {
-    if (!this.current || this.stop.signal.aborted) return { state: "unavailable" };
+    if (!this.current || this.stop.signal.aborted || this.restoring)
+      return { state: "unavailable" };
     this.checking ??= this.current.diagnose().finally(() => {
       delete this.checking;
     });
     return this.checking;
   }
 
-  changeGroup(id: string, action: "approve" | "block" | "restore") {
+  changeGroup(id: string, action: "approve" | "block" | "restore" | "chat" | "thread") {
     return this.current?.groups.change(id, action) ?? false;
+  }
+
+  owns(agentId: string) {
+    const store = this.stop.signal.aborted ? undefined : this.current?.context.store;
+    return !!(
+      store?.automaticRoute(agentId) ||
+      store?.assistant(agentId) ||
+      store?.privateWorkspaceRoute(agentId) ||
+      this.config.routes.some((r) => r.agent?.kind === "existing" && r.agent.agentId === agentId)
+    );
   }
 
   async invoke(agentId: string, group: string | undefined, action: Action, signal: AbortSignal) {
@@ -201,7 +258,7 @@ export class FeishuRuntime implements ChannelRuntime {
   }
 
   canReconfigure() {
-    if (!this.current || this.calls.size) return false;
+    if (!this.current || this.calls.size || this.checking) return false;
     const ctx = this.current.context;
     return ctx.config.routes.every((route) => {
       const counts = ctx.store.counts(route.id);

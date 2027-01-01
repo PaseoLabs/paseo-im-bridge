@@ -18,3 +18,7 @@ backups/
 .DS_Store
 config.json.before-edit
 config.json.*.tmp
+
+config.json.connections/
+config.json.disabled
+config.json.removed

@@ -157,6 +157,16 @@ export function workspaceIntent(text: string, route?: Route) {
       value,
     );
   if (followUp?.[1]?.trim()) return { kind: "resume", query: followUp[1].trim() } as const;
+  // In a DM, a verb immediately after 继续 belongs to the current agent.
+  // Recognize explicit workspace syntax before lookup, even for matching titles.
+  if (
+    route?.chatType === "p2p" &&
+    /^(?:继续|接着处理)/u.test(value) &&
+    !/^(?:继续(?:处理)?|接着处理)(?:$|\s|#|https?:\/\/|(?:上次|昨天|之前|刚才)的|上一个$|上一条$)/iu.test(
+      value,
+    )
+  )
+    return;
   const resume = /^(?:\/resume\b|继续(?:处理|之前的|上次的|昨天的)?|接着处理)\s*(.*)$/is.exec(
     value,
   );

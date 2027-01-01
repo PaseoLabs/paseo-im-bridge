@@ -1,11 +1,24 @@
+import { cardReceipt, queryContent } from "./command-card.js";
+import {
+  commandKey,
+  groupNotice,
+  renderCommand,
+  privateFormat,
+  stopTarget,
+  taskCommand,
+  supportsNewTask,
+  type ViewName,
+} from "./chat-commands.js";
 import type { ApprovalCards } from "./approval-card.js";
 import type { HostClient } from "./host.js";
 import { createHash } from "node:crypto";
 import {
+  GROUP_CHAT,
   allowedMention,
   allowsProactiveSend,
   allowedSender,
   allowedTaskSender,
+  showProgressDetails,
   type Config,
   type Route,
 } from "./config.js";
@@ -38,8 +51,8 @@ import { DestinationUnavailableError, type AgentIdentity } from "./source.js";
 import { anchorSchema, TurnAccessChanged } from "./timeline.js";
 
 export type Observation =
-  | { state: "running" | "permission" }
-  | { state: "completed"; text: string }
+  | { state: "running" | "permission"; sideReply?: { receipt: string; text: string } }
+  | { state: "completed"; text: string; sideReply?: { receipt: string; text: string } }
   | { state: "unknown" | "failed"; code: string };
 export type TaskFile = { fileName: string; mimeType: string; bytes: Buffer };
 type UploadedFile = NonNullable<Awaited<ReturnType<HostClient["uploadFile"]>>["file"]>;
@@ -57,6 +70,7 @@ interface PrivateMessageReader {
 export type TurnAccess = "idle" | "steer" | "wait" | "permission";
 export interface AgentPort {
   readonly approvals?: ApprovalCards;
+  archiving?(agentId: string): boolean;
   workspaces?(route: Route): Promise<Workspace[]>;
   releaseIdle?(inUse: (agentId: string) => boolean): void;
   ensure(
@@ -71,7 +85,11 @@ export interface AgentPort {
     selected?: Pick<Workspace, "id" | "projectId">,
   ): Promise<AgentIdentity>;
   anchor(agentId: string, messageId: string): Promise<string>;
-  turnAccess(agentId: string, ownerAnchor: string | null): Promise<TurnAccess>;
+  turnAccess(
+    agentId: string,
+    ownerAnchor: string | null,
+    checkUpdates?: boolean,
+  ): Promise<TurnAccess>;
   correctionAnchor(agentId: string, messageId: string, ownerAnchor: string): Promise<string | null>;
   uploadFile?(file: TaskFile): Promise<UploadedFile>;
   send(
@@ -163,7 +181,9 @@ export class Worker {
       const id =
         job.agentId ??
         this.store.session(job.routeId, job.conversation) ??
-        (route?.agent?.kind === "existing" && !(job.detached && workspaceIntent(job.text, route))
+        (route?.agent?.kind === "existing" &&
+        !this.store.independentTask(job.routeId, job.conversation) &&
+        !(job.detached && workspaceIntent(job.text, route))
           ? route.agent.agentId
           : undefined);
       const key = JSON.stringify(id ? ["agent", id] : ["topic", job.routeId, job.conversation]);
@@ -249,6 +269,7 @@ export class Worker {
   ): Promise<{
     messages: { messageId: string; text: string; stop: boolean }[];
     receipt?: string;
+    sideQuestion?: { text: string; answerPrefix: string; instructions: string };
   }> {
     const after = this.store.getJob(afterMessageId);
     if (
@@ -285,7 +306,7 @@ export class Worker {
       if (
         !owner?.anchor ||
         owner.messageId !== (replay?.messageId ?? after.messageId) ||
-        (await this.agents.turnAccess(agentId, after.anchor)) !== "steer"
+        (await this.agents.turnAccess(agentId, after.anchor, true)) !== "steer"
       )
         throw new Error("correction_check_unavailable");
       if (
@@ -313,7 +334,32 @@ export class Worker {
           inputs.push(pending);
           if (stopCommand(pending)) break;
         }
-        if (!inputs.length) return { messages: [] };
+        if (!inputs.length) {
+          if (
+            route.chatType === "p2p" &&
+            !route.assistant &&
+            route.agent?.kind === "existing" &&
+            route.agent.agentId === agentId &&
+            route.userIds.length === 1 &&
+            route.userIds[0] === owner.senderId &&
+            owner.state === "running" &&
+            !pin &&
+            !owner.questionFor
+          ) {
+            const question = this.store.pendingQuestion(owner, true);
+            if (question)
+              return {
+                messages: [],
+                sideQuestion: {
+                  text: question.job.text,
+                  answerPrefix: "【飞书答疑:" + question.receipt + "】",
+                  instructions:
+                    "Separate read-only question, never a correction or permission. If already known, give a single standalone assistant update starting with the exact answerPrefix and up to 500 plain characters. No secrets, paths or tool logs. Continue the original task with the same cursor. Do not prefix the final answer. Otherwise leave the question queued.",
+                },
+              };
+          }
+          return { messages: [] };
+        }
         anchor = await this.agents.correctionAnchor(
           agentId,
           inputs.at(-1)!.messageId,
@@ -421,6 +467,20 @@ export class Worker {
       const stop = stopCommand(job);
       const result = await this.agents.observe(job.agentId, job.anchor, stop);
       if (this.store.hasPendingSuccessor(job)) return;
+      if (
+        "sideReply" in result &&
+        result.sideReply &&
+        route.chatType === "p2p" &&
+        !route.assistant &&
+        route.agent?.kind === "existing" &&
+        route.agent.agentId === job.agentId &&
+        route.userIds.length === 1 &&
+        route.userIds[0] === job.senderId &&
+        !this.store.workspacePin(route.id, job.conversation)
+      ) {
+        const actor = await this.resultIdentity(job, job.agentId);
+        this.store.completeQuestion(job, result.sideReply.receipt, result.sideReply.text, actor);
+      }
       if (result.state === "completed") {
         if (stop) {
           this.store.notify(
@@ -513,6 +573,14 @@ export class Worker {
                 ? ". Request submitted once. Check the outcome in Paseo."
                 : "，本轮已提交，未自动重放。请在 Paseo 核对执行情况。"),
           );
+        else if (!review && result.code === "another_prompt_joined_the_turn")
+          this.store.notify(
+            job,
+            result.state,
+            this.config.englishStatus
+              ? `Another input joined this turn. The task may still be running. Check agent ${job.agentId} in Paseo. No result was forwarded or request replayed.`
+              : `同一轮收到了其他输入，任务可能仍在运行。请在 Paseo 查看 Agent ${job.agentId}。未转发结果，也未重复提交请求。`,
+          );
         else if (!review)
           this.store.notify(
             job,
@@ -539,7 +607,42 @@ export class Worker {
     let task = this.store.task(route.id, job.conversation);
     const review = route.reviewers !== undefined && !task;
     const known = this.store.session(route.id, job.conversation);
+    if (known && this.agents.archiving?.(known)) return;
     const stop = stopCommand(job);
+    if (job.conversation === GROUP_CHAT) {
+      if (!route.automaticWorkspaceId || route.chatType !== "group")
+        return this.fail(job, "agent_not_authorized");
+      if (known && this.store.owner(route.id, job.conversation, known)) return;
+    }
+    if (job.questionFor) {
+      if (
+        route.chatType !== "p2p" ||
+        route.agent?.kind !== "existing" ||
+        route.agent.agentId !== job.agentId ||
+        route.userIds.length !== 1 ||
+        route.userIds[0] !== job.senderId ||
+        known !== job.agentId ||
+        route.assistant
+      ) {
+        this.fail(job, "agent_not_authorized");
+        return;
+      }
+      // Drain the original result before admitting a question as a separate turn.
+      const parent = this.store.getJob(job.questionFor);
+      if (parent && ["running", "permission", "dispatching"].includes(parent.state)) return;
+      if (
+        !parent ||
+        parent.state !== "completed" ||
+        parent.agentId !== job.agentId ||
+        parent.routeId !== route.id ||
+        parent.senderId !== job.senderId ||
+        !parent.anchor ||
+        this.store.hasPendingSuccessor(job)
+      ) {
+        this.fail(job, "private_question_parent_unconfirmed");
+        return;
+      }
+    }
     if (stop) {
       if (
         !known ||
@@ -549,10 +652,19 @@ export class Worker {
         this.store.idleStop(job, null);
         return;
       }
-    } else if (!route.reviewers && this.store.deliveryBlocked(route.id)) return;
+    } else if (!route.reviewers && this.store.deliveryBlocked(route.id, job.conversation)) return;
     const inputs = this.store.batch(job);
     const atRoot = inputs[0]!.messageId === job.conversation;
     let pin = this.store.workspacePin(route.id, job.conversation);
+    if (
+      !route.automaticWorkspaceId &&
+      !pin &&
+      !job.newTask &&
+      this.store.independentTask(route.id, job.conversation)
+    ) {
+      this.unavailable(job, "agent_not_authorized");
+      return;
+    }
     const memory =
       route.assistant &&
       job.senderType === "user" &&
@@ -632,17 +744,66 @@ export class Worker {
       prior.source.kind === "bridge"
         ? prior
         : undefined;
-    const unboundReply = !pin && !task && !known && !previous && (review || !atRoot);
+    const unboundReply =
+      job.conversation !== GROUP_CHAT &&
+      !(
+        route.automaticWorkspaceId &&
+        route.chatType === "p2p" &&
+        (job.conversation === "direct-chat" || this.store.isDirectRoot(route.id, job.conversation))
+      ) &&
+      !pin &&
+      !task &&
+      !known &&
+      !previous &&
+      (review || !atRoot);
     if (
       unboundReply &&
       this.store.pendingDeliveries(route.id) > 0 &&
-      !this.store.deliveryBlocked(route.id)
+      !this.store.deliveryBlocked(route.id, job.conversation)
     )
       return;
     let extraLock: string | undefined;
     try {
       let target: TaskTarget | undefined;
       let promptText = batchText(inputs);
+      if (job.newTask) {
+        if (
+          !supportsNewTask(route) ||
+          !allowedSender(route, job.senderId, "user") ||
+          job.senderType !== "user" ||
+          !job.detached ||
+          job.messageId !== job.conversation ||
+          inputs.length !== 1 ||
+          !taskCommand(job.text)
+        )
+          throw new DestinationUnavailableError("agent_not_authorized");
+        if (!route.automaticWorkspaceId && !pin) {
+          if (
+            route.agent?.kind !== "existing" ||
+            !job.privateReceipt ||
+            route.userIds[0] !== job.senderId
+          )
+            throw new DestinationUnavailableError("agent_not_authorized");
+          const base = await this.agents.describe(route.agent.agentId);
+          const selected = (await this.catalog(route)).find((w) => w.id === base.workspaceId);
+          if (
+            !selected ||
+            base.agentId !== route.agent.agentId ||
+            base.serverId !== this.config.paseo.serverId
+          )
+            throw new DestinationUnavailableError("agent_not_authorized");
+          pin = {
+            owner: job.senderId,
+            workspaceId: selected.id,
+            projectId: selected.projectId,
+            origin: null,
+            request: job.messageId,
+            dispatch: job.messageId,
+          };
+          this.store.pinWorkspace(job, "", pin);
+        }
+        promptText = taskCommand(job.text)!;
+      }
       let catalog: Workspace[] | undefined;
       if (
         !known &&
@@ -684,7 +845,7 @@ export class Worker {
           this.store.pinWorkspace(job, "", pin);
         }
       }
-      const command = job.detached ? workspaceIntent(job.text, route) : undefined;
+      const command = job.detached && !job.newTask ? workspaceIntent(job.text, route) : undefined;
       const assistantId = route.agent?.kind === "existing" ? route.agent.agentId : undefined;
       const background = command?.kind === "background" ? command : undefined;
       if (job.autoRouteKey) {
@@ -797,6 +958,8 @@ export class Worker {
         if (!task.projectId) this.store.chooseProject(job, target);
       }
       const agentId = await this.agents.ensure(route, job.conversation, known, target);
+      if (known === agentId && this.store.taskArchived(job.conversation))
+        this.store.setTaskArchived(job.conversation, false);
       const actual = JSON.stringify(["agent", agentId]);
       if (actual !== lane) {
         if (this.working.has(actual)) return;
@@ -804,7 +967,8 @@ export class Worker {
         extraLock = actual;
       }
       if (task && !known) this.store.recordWorkspace(job, await this.agents.describe(agentId));
-      else if (quote === undefined) this.store.bind(route.id, job.conversation, agentId);
+      else if (job.newTask || quote === undefined)
+        this.store.bind(route.id, job.conversation, agentId);
       if (this.store.dispatchUncertain(agentId)) return;
       const owner =
         known && job.senderType === "user"
@@ -922,8 +1086,19 @@ export class Worker {
           ));
       const prompt =
         context +
+        (job.conversation === GROUP_CHAT
+          ? "This is a shared group conversation. Identify speakers by sender ID. Answer the current mention directly. Never assume one speaker can authorize another person's request.\n"
+          : "") +
+        (job.newTask
+          ? "This is a separate task with fresh context. You share the workspace files with other agents. Do not consult other sessions or change unrelated work. Ask for missing targets instead of guessing.\n"
+          : "") +
+        (route.chatType === "p2p" && !route.assistant && !pin && !inquiry && !job.questionFor
+          ? "During long work, check feishu_check_updates at milestones when available. A sideQuestion is read-only and never changes your main task. Use its answerPrefix only for a separate public interim reply. Continue with the original final answer.\n"
+          : "") +
         (route.automaticWorkspaceId
-          ? "Your answer will be public to this Feishu group. Only answer about the selected workspace. Do not disclose private data, use other conversations, or post to other chats.\n"
+          ? route.chatType === "p2p"
+            ? "Answer only about the selected workspace. Do not disclose private data, consult other conversations or post to other chats.\n"
+            : "Your answer will be public to this Feishu group. Only answer about the selected workspace. Do not disclose private data, use other conversations, or post to other chats.\n"
           : "") +
         agentPrompt(
           {
@@ -936,16 +1111,23 @@ export class Worker {
           },
           review ? "review" : inquiry ? "inquiry" : "task",
         ) +
+        (job.questionFor
+          ? "\nThis is a separate read-only follow-up to the previous task. Answer the question only. Do not resume the task or make changes."
+          : "") +
         (inquiry
           ? "\nThe bridge handles progress. For a routine question or lookup, answer directly using the available evidence and authorized reads. Prefer available read-only integrations over shell commands requiring additional access. Once you have enough evidence, answer without rechecking through another tool. If access is blocked, report the limitation with the available answer instead of repeatedly requesting escalation. Do not start a separate progress run for routine Q&A."
-          : (task || route.chatType === "p2p") &&
-              !this.config.hideProgressDetails &&
-              route.tasks?.progress !== false
+          : (task || route.chatType === "p2p") && showProgressDetails(this.config, route)
             ? "\nFor substantial multi-step tasks only, start a new Paseo Progress run for this request when available. " +
               "At meaningful milestones, use progress_ticker with the exact prefix " +
               publicProgressPrefix +
               " followed by one short public sentence (up to 180 characters) about what you verified and what comes next. " +
-              "For complex tasks also maintain steps. Marked updates and step titles are visible to everyone in this Feishu chat. " +
+              "For multi-step work, add a short checklist with progress_ticket_add, then use progress_ticket_update when a step starts, finishes or blocks. " +
+              (route.chatType === "p2p"
+                ? "If Progress is unavailable, write a standalone one-line assistant update starting with " +
+                  publicProgressPrefix +
+                  " before the next tool call. Never prefix a final answer. "
+                : "") +
+              "Marked updates and step titles are visible to everyone in this Feishu chat. " +
               "Never include private data, internal reasoning, commands, paths or tool output. Do not send separate progress messages."
             : "") +
         (quote === undefined
@@ -1055,10 +1237,60 @@ export class Worker {
     }
   }
 
+  requestCardStop(route: Route, request: Job, target: string) {
+    // A confirmation names the exact active turn, never whichever task is active later.
+    const job = this.store
+      .privateJobs(route.id, request.senderId)
+      .find((t) => t.state === "running" && stopTarget(t) === target);
+    if (
+      !job ||
+      !job.agentId ||
+      !job.anchor ||
+      job.issue ||
+      stopCommand(job) ||
+      !this.authorizedJob(route, job) ||
+      this.store.dispatchUncertain(job.agentId) ||
+      this.store.hasPendingSuccessor(job) ||
+      this.store.session(route.id, job.conversation) !== job.agentId ||
+      this.store.owner(route.id, job.conversation, job.agentId)?.messageId !== job.messageId ||
+      (route.agent?.kind === "existing" &&
+        !this.store.workspacePin(route.id, job.conversation) &&
+        job.agentId !== route.agent.agentId)
+    )
+      return false;
+    // Use the same cooperative stop path as /stop. A callback has no inbound
+    // message to react to, so keep it out of Feishu task feedback.
+    return (
+      this.store.accept({
+        messageId: "card-stop:" + job.messageId,
+        routeId: route.id,
+        conversation: job.conversation,
+        senderId: request.senderId,
+        senderType: "user",
+        text: "/stop",
+      }) === "accepted"
+    );
+  }
+
+  command(route: Route, job: Job, connected: boolean, name?: ViewName | "result", page = 0) {
+    return renderCommand(
+      this.config,
+      route,
+      name ? { ...job, text: "/" + name } : job,
+      this.store,
+      (t) => this.authorizedJob(route, t),
+      () => this.catalog(route),
+      (t, id) => this.resultIdentity(t, id),
+      connected,
+      page,
+    );
+  }
+
   async deliverTick(connected = true): Promise<void> {
     const results = await Promise.allSettled(
       this.store.due().map(async (delivery) => {
-        if (!connected && !delivery.id.startsWith("progress:live:")) return;
+        const query = delivery.id.startsWith("command:");
+        if (!connected && !query && !delivery.id.startsWith("progress:live:")) return;
         const fenced = () =>
           delivery.source.kind === "agent" &&
           this.store.outputFence(
@@ -1156,10 +1388,20 @@ export class Worker {
               delivery.text = this.config.englishStatus
                 ? "**Waiting for a task update**"
                 : "**等待更新任务状态**";
-            else if (this.config.hideProgressDetails || route.tasks?.progress === false)
+            else if (!showProgressDetails(this.config, route))
               delivery.text = delivery.text.split("\n", 1)[0]!;
           }
           const picker = delivery.id === "result:" + delivery.replyTo + ":pick";
+          // Freeze the destination before the first write. Pre-upgrade attempts may
+          // already have edited a card; never turn those into a second message.
+          if (
+            (route.chatType === "p2p" || delivery.conversation === GROUP_CHAT) &&
+            delivery.id.startsWith("result:") &&
+            !picker &&
+            !delivery.attempts &&
+            !delivery.resultFormat
+          )
+            delivery.resultFormat = privateFormat(delivery.text);
           if (picker) {
             const request = this.store.getJob(delivery.replyTo);
             const options = request && this.store.cardOptions(request);
@@ -1208,6 +1450,65 @@ export class Worker {
             }
           }
         }
+        if (query) {
+          const job = delivery.replyTo ? this.store.getJob(delivery.replyTo) : undefined;
+          const key = job && commandKey(route, job);
+          const button =
+            job &&
+            key &&
+            delivery.id.startsWith(key + ":result:") &&
+            !!cardReceipt(this.store, route, job);
+          if (
+            !job ||
+            job.state !== "routed" ||
+            !job.detached ||
+            delivery.source.kind !== "bridge" ||
+            delivery.conversation !== job.messageId ||
+            job.conversation !== job.messageId ||
+            !key ||
+            (!button && delivery.id !== key)
+          ) {
+            this.store.deliveryFailed(delivery.id, "failed", "outbound_policy_revoked");
+            return;
+          }
+          // An interrupted write might already have reached Feishu. Never regenerate
+          // a different snapshot under the same receipt.
+          if (delivery.attempts || delivery.writeUnconfirmed) {
+            this.store.deliveryFailed(delivery.id, "unknown", "prior_delivery_unconfirmed");
+            return;
+          }
+          if (this.verifying.has(delivery.id)) return;
+          this.verifying.add(delivery.id);
+          try {
+            const response = await this.command(
+              route,
+              job,
+              connected,
+              button ? "result" : undefined,
+            );
+            if (typeof response === "string") {
+              delivery.text = response;
+              delivery.resultFormat = privateFormat(response);
+            } else {
+              delivery.text = response.text;
+              delivery.commandCard = queryContent(
+                job.messageId,
+                response,
+                this.config.englishStatus,
+              );
+            }
+          } catch {
+            this.store.deliveryFailed(delivery.id, "failed", "command_unavailable");
+            return;
+          } finally {
+            this.verifying.delete(delivery.id);
+          }
+          if (this.store.delivery(delivery.id)?.state !== "queued") return;
+          if (key !== commandKey(route, job)) {
+            this.store.deliveryFailed(delivery.id, "failed", "outbound_policy_revoked");
+            return;
+          }
+        }
         const proactive = delivery.id.startsWith("plugin:") && !delivery.replyTo;
         if (proactive || delivery.id.startsWith("result:")) {
           const job = delivery.replyTo ? this.store.getJob(delivery.replyTo) : undefined;
@@ -1248,12 +1549,7 @@ export class Worker {
               (proactive && !allowsProactiveSend(route, live.workspaceId))
             )
               throw new DestinationUnavailableError("agent_not_authorized");
-            if (
-              job &&
-              delivery.progressCardId &&
-              !this.config.hideProgressDetails &&
-              route.tasks?.progress !== false
-            ) {
+            if (job && delivery.progressCardId && showProgressDetails(this.config, route)) {
               const summary = this.store.progressSummary(
                 job.messageId,
                 actor.workspaceId,
@@ -1281,7 +1577,40 @@ export class Worker {
           this.store.deliveryFailed(delivery.id, "failed", "outbound_policy_revoked");
           return;
         }
-        this.store.sending(delivery.id, delivery.resultFormat);
+        // Freeze a fresh snapshot with the first send. A retry with the same
+        // Feishu UUID must keep its original payload, even across a restart.
+        if (delivery.groupQuery && !delivery.attempts && !delivery.writeUnconfirmed) {
+          const { senderId, name } = delivery.groupQuery;
+          if (
+            !delivery.id.startsWith("group-info:") ||
+            !delivery.replyTo ||
+            !delivery.conversation ||
+            route.chatType !== "group" ||
+            !route.automaticWorkspaceId ||
+            !allowedSender(route, senderId, "user")
+          ) {
+            this.store.deliveryFailed(delivery.id, "failed", "outbound_policy_revoked");
+            return;
+          }
+          delivery.text =
+            groupNotice(
+              this.store,
+              {
+                messageId: delivery.replyTo,
+                routeId: route.id,
+                conversation: delivery.conversation,
+                senderId,
+                senderType: "user",
+                text: "/" + name,
+              },
+              this.config.englishStatus,
+            ) ?? delivery.text;
+        }
+        this.store.sending(
+          delivery.id,
+          delivery.commandCard ? "interactive" : delivery.resultFormat,
+          delivery.groupQuery ? delivery.text : undefined,
+        );
         try {
           if (delivery.documentPath !== undefined) {
             const task = delivery.conversation && this.store.task(route.id, delivery.conversation);
@@ -1305,7 +1634,21 @@ export class Worker {
           }
           const uuid = createHash("sha256").update(delivery.id).digest("hex").slice(0, 40);
           if (fenced()) throw new DeliveryError("superseded", "newer_topic_input");
-          const sent = await this.messages.send(route, delivery, uuid);
+          const sent = await this.messages.send(route, delivery, uuid).catch((error) => {
+            // Only an explicit format rejection permits reusing this snapshot as text.
+            // A lost receipt or a failed target lookup must never cause a duplicate.
+            if (
+              !query ||
+              !(error instanceof DeliveryError) ||
+              !error.fallback ||
+              !this.config.routes.includes(route) ||
+              !this.store.commandTextFallback(delivery.id)
+            )
+              throw error;
+            delete delivery.commandCard;
+            delivery.resultFormat = "text";
+            return this.messages.send(route, delivery, uuid);
+          });
           const reviewer = delivery.mentions.find((id) =>
             Object.values(route.reviewers ?? {}).includes(id),
           );
@@ -1356,6 +1699,7 @@ export class Worker {
           // An optional status notice must never hold a later answer behind it.
           if (
             delivery.id.startsWith("progress:") ||
+            query ||
             delivery.id.startsWith("bot_limit:") ||
             delivery.id.startsWith("directory:")
           )
@@ -1384,6 +1728,17 @@ export class Worker {
     if (job.autoRouteKey && !job.detached && this.store.cancelHandoff(job, code)) return;
     const agentId = job.agentId ?? this.store.session(job.routeId, job.conversation) ?? null;
     this.store.setJob(job.messageId, "failed", agentId, job.anchor, code);
+    if (code === "task_archived") {
+      this.store.setTaskArchived(job.conversation, true);
+      this.store.notify(
+        job,
+        "task_unavailable",
+        this.config.englishStatus
+          ? "This task is archived. Restore its agent in Paseo, then reply here again. Start a separate task with /task in the main chat."
+          : "此任务已归档。请在 Paseo 恢复原会话后在这里重新提问，或回到主窗口用 /task 新建任务。",
+      );
+      return;
+    }
     if (this.store.task(job.routeId, job.conversation)) {
       this.store.notify(
         job,
@@ -1395,6 +1750,19 @@ export class Worker {
       return;
     }
     if (this.config.routes.find((route) => route.id === job.routeId)?.reviewers) return;
+    if (
+      code === "reply_source_unbound" &&
+      this.config.routes.find((r) => r.id === job.routeId)?.chatType === "group"
+    ) {
+      this.store.notify(
+        job,
+        "destination_unavailable",
+        this.config.englishStatus
+          ? "I couldn't match the quoted message to a conversation. Mention me in a new group message and include the relevant text, or continue in the original task topic."
+          : "无法确认被引用消息所属的会话。请在群聊主窗口新发消息 @机器人 并附上相关内容，或回到原任务话题追问。",
+      );
+      return;
+    }
     this.store.notify(
       { ...job, agentId },
       "destination_unavailable",

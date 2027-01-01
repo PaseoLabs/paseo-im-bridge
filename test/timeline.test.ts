@@ -213,3 +213,104 @@ test("already admitted provider failures are terminal, even if the cause is temp
       { state: "failed", code: "turn_" + cause },
     );
 });
+
+test("only private replies can follow a verified attached child completion from this turn", () => {
+  const child = "d802941d-30d4-4827-9cfb-ccc0fe73e813";
+  const serverId = "srv_local";
+  const source = { agentId: child, serverId, detached: false, subscribed: true };
+  const spawn = {
+    type: "tool_call",
+    name: "paseo.create_agent",
+    mcp: { server: "paseo", tool: "create_agent" },
+    status: "completed",
+    error: null,
+    callId: "exec-1",
+    detail: { type: "unknown", input: null, output: { structuredContent: source } },
+  } as const;
+  const notice = {
+    type: "tool_call",
+    name: "agent_finished",
+    status: "completed",
+    error: null,
+    callId: "paseo-agent-message:9cdcf27c-552c-495e-b141-4cca312c6522:idle:codex-turn-1",
+    detail: {
+      type: "plain_text",
+      icon: "bot",
+      label: "engineer",
+      text: `Agent ${child} (engineer) finished.\n\nServer: ${serverId}\n\n<agent-response>\ninternal notes\n</agent-response>`,
+    },
+  } as const;
+  const input = page();
+  input.entries.push(row(15, spawn), row(16, notice));
+  const own = { ...anchor, idleBoundary: true as const };
+  const privateState = { ...idle, privateServerId: serverId };
+  const blocked = { state: "unknown", code: "another_prompt_joined_the_turn" };
+  const result = (state: TurnState = privateState) =>
+    selectResponse(input, own, state, () => "completed");
+  assert.deepEqual(
+    selectResponse(
+      input,
+      own,
+      { ...privateState, activeTurnId: "turn-a", status: "running" },
+      () => undefined,
+    ),
+    { state: "running" },
+  );
+  assert.deepEqual(result(), { state: "unknown", code: "final_response_missing" });
+  input.entries.push(row(17, { type: "assistant_message", text: "final answer" }));
+  assert.deepEqual(result(), { state: "completed", text: "final answer" });
+  assert.deepEqual(result(idle), blocked);
+  assert.deepEqual(result({ ...privateState, privateServerId: "srv_other" }), blocked);
+  assert.deepEqual(
+    selectResponse(input, anchor, privateState, () => "completed"),
+    blocked,
+  );
+  input.entries.push(row(18, { type: "user_message", text: "follow-up" }));
+  assert.deepEqual(result(), blocked);
+  input.entries.pop();
+  for (const replacement of [
+    row(15, spawn, "turn-b"),
+    row(18, spawn),
+    row(15, { ...spawn, status: "failed" }),
+    row(15, { ...spawn, mcp: { server: "other", tool: "create_agent" } }),
+    ...[
+      { detached: true },
+      { subscribed: false },
+      { agentId: "ef474981-d2c9-43fe-84fb-2d31783d226a" },
+      { serverId: "srv_other" },
+    ].map((patch) =>
+      row(15, {
+        ...spawn,
+        detail: { ...spawn.detail, output: { structuredContent: { ...source, ...patch } } },
+      }),
+    ),
+  ]) {
+    input.entries[4] = replacement;
+    assert.deepEqual(result(), blocked);
+  }
+  input.entries[4] = row(15, spawn);
+  for (const replacement of [
+    row(16, { ...notice, name: "agent_message" }),
+    row(16, { ...notice, callId: "paseo-system:alert" }),
+    row(16, { ...notice, detail: { ...notice.detail, text: notice.detail.text + " extra" } }),
+    row(16, { type: "user_message", text: notice.detail.text }),
+    row(16, notice, ""),
+  ]) {
+    input.entries[5] = replacement;
+    assert.deepEqual(result(), blocked);
+  }
+});
+
+test("interim Feishu blocks never become the original task's final response", () => {
+  const input = page();
+  for (const text of [
+    "【飞书进度】构建完成",
+    "【飞书答疑:bf2258e4-f3be-43f1-8f92-34bc70652441】回答",
+  ]) {
+    input.entries[3] = row(14, { type: "assistant_message", text });
+    assert.deepEqual(
+      selectResponse(input, anchor, idle, () => "completed"),
+      { state: "unknown", code: "final_response_missing" },
+    );
+  }
+});

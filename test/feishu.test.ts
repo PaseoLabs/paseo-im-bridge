@@ -24,6 +24,7 @@ const delivery: Delivery = {
 const emptyStore: ConstructorParameters<typeof Feishu>[3] = {
   conversationForMessage: () => undefined,
   replyOrigin: () => undefined,
+  privateThread: () => false,
   outputFence: () => undefined,
   documentFileKey: () => undefined,
   documentData: () => {
@@ -329,7 +330,7 @@ test("cards keep mention examples literal and show subdued attribution once", as
     assert.equal(JSON.stringify(posted).includes(value), false);
 });
 
-test("private answers use Markdown cards and group answers use native Markdown posts", async (t) => {
+test("private and group answers preserve Markdown in native posts", async (t) => {
   const cfg = config("/unused"),
     transport = new Feishu(cfg, "unused", () => {}, emptyStore);
   const text = [
@@ -368,7 +369,7 @@ test("private answers use Markdown cards and group answers use native Markdown p
     await transport.send(destination, { ...delivery, id: "result:om_reply:0", text }, "uuid");
   assert.deepEqual(
     reply.mock.calls.map((c) => c.arguments[0].data.msg_type),
-    ["interactive", "post"],
+    ["post", "post"],
   );
 });
 
@@ -1240,4 +1241,67 @@ test("approval buttons survive posting and editing the same progress card withou
       decision,
     })),
   );
+});
+
+test("ordinary private replies stay in the chat while task and group replies stay in threads", async (t) => {
+  const cfg = config("/unused"),
+    route = cfg.routes[0]!;
+  let pinned = false;
+  const transport = new Feishu(cfg, "unused", () => {}, {
+    ...emptyStore,
+    privateThread: () => pinned,
+  });
+  const flags: boolean[] = [];
+  t.mock.method(transport.client.im.v1.message, "get", async () => ({
+    code: 0,
+    data: {
+      items: [
+        { message_id: delivery.replyTo, root_id: delivery.conversation, chat_id: route.chatId },
+      ],
+    },
+  }));
+  t.mock.method(transport.client.im.v1.message, "reply", async ({ data }) => {
+    flags.push(data.reply_in_thread!);
+    return { code: 0, data: { message_id: "om_response", chat_id: route.chatId } };
+  });
+  route.chatType = "p2p";
+  await transport.send(route, delivery, "one");
+  pinned = true;
+  await transport.send(route, delivery, "two");
+  pinned = false;
+  route.chatType = "group";
+  await transport.send(route, delivery, "three");
+  assert.deepEqual(flags, [false, true, true]);
+});
+
+test("chat replies stay inline while explicit tasks use Feishu threads", async (t) => {
+  const cfg = config("/unused"),
+    route = cfg.routes[0]!;
+  const transport = new Feishu(cfg, "unused", () => {}, {
+    ...emptyStore,
+    conversationForMessage: (_r, id) => (id === "om_chat" ? "group-chat" : id),
+    privateThread: (_r, root) => root === "om_task",
+  });
+  const flags: boolean[] = [];
+  t.mock.method(transport.client.im.v1.message, "get", async (req) => ({
+    code: 0,
+    data: { items: [{ message_id: req.path.message_id, chat_id: route.chatId }] },
+  }));
+  t.mock.method(transport.client.im.v1.message, "reply", async (req) => {
+    flags.push(req.data.reply_in_thread);
+    return { code: 0, data: { message_id: "om_out", chat_id: route.chatId } };
+  });
+  for (const chatType of ["group", "p2p"] as const)
+    for (const root of ["om_chat", "om_task"])
+      await transport.send(
+        { ...route, chatType },
+        {
+          ...delivery,
+          replyTo: root,
+          conversation: root === "om_chat" ? "group-chat" : root,
+          id: "result:" + root + ":0",
+        },
+        chatType + root,
+      );
+  assert.deepEqual(flags, [false, true, false, true]);
 });

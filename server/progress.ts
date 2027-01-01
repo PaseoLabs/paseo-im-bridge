@@ -123,11 +123,104 @@ function statusLabels(english: boolean) {
   ]);
 }
 
+function safeLine(text: string) {
+  return !/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]|[<>@$\x60\\]|(?:^|\s)\/|\/(?:Users|home|private|tmp|etc|var)\/|:\/\/|password|passwd|secret|token|authorization|api[-_]?key|private.key|bearer|github_pat_|gh[pousr]_|sk-[a-z0-9]|密钥|密码/iu.test(
+    text,
+  );
+}
+
+// Only a successful tool result can introduce a question receipt. A matching
+// answer must be sealed by subsequent work or a distinct final answer.
+export function privateAnswer(
+  entries: TimelineEvidence["entries"],
+  turnId: string,
+  after: number,
+  receipt: string,
+) {
+  const prefix = "【飞书答疑:" + receipt + "】";
+  let issued = false;
+  let answer: string | undefined;
+  for (const { turnId: id, seqStart, item } of entries) {
+    if (id !== turnId || seqStart <= after) continue;
+    if (answer && (item.type === "tool_call" || item.type === "assistant_message"))
+      return { receipt, text: answer };
+    if (
+      item.type === "tool_call" &&
+      item.name === "paseo.feishu_check_updates" &&
+      item.mcp?.server === "paseo" &&
+      item.mcp.tool === "feishu_check_updates" &&
+      item.status === "completed" &&
+      !item.error &&
+      item.detail.type === "unknown"
+    ) {
+      const output = z
+        .object({
+          isError: z.literal(false).optional(),
+          content: z.array(z.object({ type: z.literal("text"), text: z.string() })),
+        })
+        .safeParse(item.detail.output);
+      if (!output.success) continue;
+      issued = output.data.content.some((block) => {
+        try {
+          return JSON.parse(block.text)?.sideQuestion?.answerPrefix === prefix;
+        } catch {
+          return false;
+        }
+      });
+    }
+    if (issued && item.type === "assistant_message" && item.text.startsWith(prefix)) {
+      const body = item.text.slice(prefix.length);
+      if (body.trim() && body.length <= 500 && safeLine(body) && !body.includes("【飞书"))
+        answer = body.trim();
+    }
+  }
+}
+
 function publicUpdate(text: string | undefined): string | undefined {
   if (!text?.startsWith(publicProgressPrefix)) return;
+  if (!safeLine(text)) return;
   const line = text.slice(publicProgressPrefix.length).trim();
-  if (!line || line.length > 180 || /[\p{Cc}\p{Bidi_Control}\p{Zl}\p{Zp}]/u.test(line)) return;
+  if (!line || line.length > 180) return;
   return line;
+}
+
+// A later tool call seals the preceding assistant block. Never publish a streaming
+// fragment, a final-answer candidate, a peer notification or reasoning text.
+export function privateMilestone(
+  entries: TimelineEvidence["entries"],
+  turnId: string,
+  after: number,
+): string | null {
+  let sealed = false;
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const entry = entries[i]!;
+    if (entry.turnId !== turnId || entry.seqStart <= after) continue;
+    const { item } = entry;
+    if (item.type === "tool_call") {
+      if (item.name === "paseo.progress_start" && item.status === "completed") break;
+      if (
+        item.name === "paseo.progress_ticker" &&
+        item.status === "completed" &&
+        !item.error &&
+        item.mcp?.server === "paseo" &&
+        item.mcp.tool === "progress_ticker" &&
+        item.detail.type === "unknown"
+      ) {
+        const input = z.object({ text: z.string() }).safeParse(item.detail.input);
+        return input.success ? (publicUpdate(input.data.text) ?? null) : null;
+      }
+      sealed = true;
+    }
+    if (sealed && item.type === "assistant_message" && item.text.startsWith(publicProgressPrefix))
+      return publicUpdate(item.text) ?? null;
+  }
+  return null;
+}
+
+export function progressFrame(milestone: string | null, details?: string | null) {
+  if (!milestone) return details ?? undefined;
+  const checklist = details?.search(/^(?:✅|🔵|⚪|🟠|⏭)/mu) ?? -1;
+  return checklist >= 0 && details ? milestone + "\n\n" + details.slice(checklist) : milestone;
 }
 
 export function summarizeProgress(
@@ -185,7 +278,7 @@ export function summarizeProgress(
   const visible =
     list.length <= 6 ? list : [...focus, ...list.filter((s) => !focus.includes(s))].slice(0, 6);
   const rows = visible.map((s) => {
-    const title = s.title
+    const title = (safeLine(s.title) ? s.title : english ? "Task step" : "任务步骤")
       .replace(/[\p{Cc}\p{Bidi_Control}]/gu, " ")
       .replace(/^(?:Step|Ticket)\s+\d+\s*[:：]\s*/i, "")
       .slice(0, 80);

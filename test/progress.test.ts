@@ -107,3 +107,51 @@ test("a public progress line works without tickets and is scoped to this run and
     "已定位失败原因，正在验证修复。\n\n🔵 验证\n已完成 0/1 步",
   );
 });
+
+test("only sealed public assistant updates from this turn reach private milestone cards", async () => {
+  const { privateMilestone, progressFrame } = await import("../server/progress.js");
+  const message = (text: string) => ({
+    turnId: "mine",
+    seqStart: 11,
+    seqEnd: 12,
+    item: { type: "assistant_message", text },
+  });
+  const tool = {
+    turnId: "mine",
+    seqStart: 13,
+    seqEnd: 14,
+    item: { type: "tool_call", name: "shell" },
+  };
+  const read = (...entries: unknown[]) =>
+    privateMilestone(entries as Parameters<typeof privateMilestone>[0], "mine", 10);
+  const valid = message("【飞书进度】构建成功，正在验证。");
+  assert.equal(read(valid), null);
+  assert.equal(read(valid, tool), "构建成功，正在验证。");
+  assert.equal(read({ ...valid, turnId: "other" }, tool), null);
+  assert.equal(read({ ...valid, seqStart: 10 }, tool), null);
+  assert.equal(read({ ...valid, item: { ...valid.item, type: "reasoning" } }, tool), null);
+  for (const text of [
+    "internal",
+    "【飞书进度】token=secret",
+    "【飞书进度】读取 /Users/demo/data",
+    "【飞书进度】ok\nprivate",
+    "【飞书进度】<at id=all>",
+  ])
+    assert.equal(read(message(text), tool), null);
+  const ticker = {
+    ...tool,
+    item: {
+      ...tool.item,
+      status: "completed",
+      name: "paseo.progress_ticker",
+      mcp: { server: "paseo", tool: "progress_ticker" },
+      detail: { type: "unknown", input: { text: "【飞书进度】测试完成" } },
+    },
+  };
+  assert.equal(read(ticker), "测试完成");
+  assert.equal(read({ ...ticker, item: { ...ticker.item, status: "running" } }), null);
+  assert.equal(
+    progressFrame("测试完成", "早期进展\n\n✅ 测试\n已完成 1/1 步"),
+    "测试完成\n\n✅ 测试\n已完成 1/1 步",
+  );
+});

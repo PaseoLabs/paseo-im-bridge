@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { allowedSender, type Config, type Route } from "./config.js";
+import { GROUP_CHAT, allowedSender, type Config, type Route } from "./config.js";
 import type { Incoming } from "./store.js";
 
 export const eventSchema = z.object({
@@ -139,6 +139,7 @@ export interface AcceptedMessage {
   incoming: Incoming;
   route: Route;
   standalonePrivate: boolean;
+  unresolvedReply?: true;
 }
 export function normalizeEvent(
   raw: unknown,
@@ -151,7 +152,7 @@ export function normalizeEvent(
   ) => string | undefined,
   ignored?: (info: { route: string; messageId: string; type: string; reason: string }) => void,
   waiting?: (route: string, root: string, sender: string, parent?: string) => boolean,
-  discover?: (chatId: string, sender: string) => Route | undefined,
+  discover?: (chatId: string, sender: string, type: "group" | "p2p") => Route | undefined,
 ): AcceptedMessage | undefined {
   const parsed = eventSchema.safeParse(raw);
   if (!parsed.success) return undefined;
@@ -168,10 +169,10 @@ export function normalizeEvent(
   if (configured && configured.chatType !== data.message.chat_type) return;
   const route =
     configured ??
-    (data.message.chat_type === "group" &&
-    data.sender.sender_type === "user" &&
-    data.message.mentions?.some((m) => m.id.open_id === botOpenId)
-      ? discover?.(data.message.chat_id, data.sender.sender_id.open_id)
+    (data.sender.sender_type === "user" &&
+    (data.message.chat_type === "p2p" ||
+      data.message.mentions?.some((m) => m.id.open_id === botOpenId))
+      ? discover?.(data.message.chat_id, data.sender.sender_id.open_id, data.message.chat_type)
       : undefined);
   if (!route) return undefined;
   const senderType = data.sender.sender_type === "app" ? "bot" : data.sender.sender_type;
@@ -190,6 +191,16 @@ export function normalizeEvent(
   );
   if (references.size > 1) return undefined;
   const known = rootConversation || parentConversation || threadConversation;
+  // A thread-only reply cannot start a fresh turn on the default private agent.
+  if (
+    route.chatType === "p2p" &&
+    !route.automaticWorkspaceId &&
+    threadId &&
+    !known &&
+    !root &&
+    !parent
+  )
+    return;
   if (route.chatType === "group") {
     const mentioned = data.message.mentions?.some((m) => m.id.open_id === botOpenId);
     if (
@@ -279,6 +290,8 @@ export function normalizeEvent(
   }
   text = text.trim();
   if (!text) return undefined;
+  if (known === GROUP_CHAT && !data.message.mentions?.some((m) => m.id.open_id === botOpenId))
+    return;
   const conversation = known || root || parent || messageId;
   return {
     route,
@@ -293,6 +306,12 @@ export function normalizeEvent(
       senderType,
       text,
     },
+    ...(!known &&
+    (root || parent || threadId) &&
+    route.chatType === "p2p" &&
+    route.automaticWorkspaceId
+      ? { unresolvedReply: true as const }
+      : {}),
     standalonePrivate:
       privateOwner && !data.message.root_id && !data.message.parent_id && !data.message.thread_id,
   };

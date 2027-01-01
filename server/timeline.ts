@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { z } from "zod";
 import type { HostTimeline } from "./host.js";
 import type { Interruption } from "./recovery.js";
@@ -29,7 +30,9 @@ export const anchorSchema = z
   })
   .strict();
 export type TurnAnchor = z.infer<typeof anchorSchema>;
+const verifiedReplies = Symbol("verified private child completions");
 export interface TimelineEvidence {
+  [verifiedReplies]?: ReadonlySet<Entry>;
   agentId: string;
   epoch: string;
   reset: boolean;
@@ -44,6 +47,7 @@ export interface TurnState {
   status: string;
   activeTurnId: string | null;
   pendingPermissions: boolean;
+  privateServerId?: string | undefined;
 }
 type PromptEvidence = { turnId: string; promptEnd: number } | { code: string };
 
@@ -58,7 +62,208 @@ function isInbound(item: TimelineEvidence["entries"][number]["item"]): boolean {
   );
 }
 
-export function ownedPrompt(page: TimelineEvidence, anchor: TurnAnchor): PromptEvidence {
+const childResult = z.object({
+  isError: z.literal(false).optional(),
+  structuredContent: z.object({
+    agentId: z.string().uuid(),
+    serverId: z.string(),
+    detached: z.literal(false),
+    subscribed: z.literal(true),
+  }),
+});
+type Entry = TimelineEvidence["entries"][number];
+
+// Paseo projects a subscription completion as an inbound call. Only match the
+// daemon envelope against a prior structured create result, never the reply body.
+function completionEnvelope(prompt: Entry, entry: Entry) {
+  const { item } = entry;
+  if (
+    entry.turnId !== prompt.turnId ||
+    item.type !== "tool_call" ||
+    item.agentMessage ||
+    item.mcp ||
+    item.name !== "agent_finished" ||
+    item.status !== "completed" ||
+    item.error ||
+    !/^paseo-agent-message:[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}:idle:[\w.-]+$/.test(
+      item.callId,
+    ) ||
+    item.detail.type !== "plain_text" ||
+    item.detail.icon !== "bot"
+  )
+    return;
+  const { text, label } = item.detail;
+  if (!text || !label || /[\r\n]/.test(label)) return;
+  return { text, label, childTurn: item.callId.split(":idle:")[1]! };
+}
+
+function childCompletion(page: TimelineEvidence, prompt: Entry, entry: Entry, serverId: string) {
+  const envelope = completionEnvelope(prompt, entry);
+  if (!envelope) return false;
+  if (page[verifiedReplies]?.has(entry)) return true;
+  const { text, label } = envelope;
+  return page.entries.some(({ turnId, seqStart, seqEnd, item: call }) => {
+    if (
+      turnId !== prompt.turnId ||
+      seqStart <= prompt.seqEnd ||
+      seqEnd >= entry.seqStart ||
+      call.type !== "tool_call" ||
+      call.name !== "paseo.create_agent" ||
+      call.mcp?.server !== "paseo" ||
+      call.mcp.tool !== "create_agent" ||
+      call.status !== "completed" ||
+      call.error ||
+      call.detail.type !== "unknown"
+    )
+      return false;
+    const result = childResult.safeParse(call.detail.output);
+    if (!result.success || result.data.structuredContent.serverId !== serverId) return false;
+    const header = `Agent ${result.data.structuredContent.agentId} (${label}) finished.\n\nServer: ${serverId}`;
+    return (
+      text === header ||
+      (text.startsWith(header + "\n\n<agent-response>\n") && text.endsWith("\n</agent-response>"))
+    );
+  });
+}
+
+const dispatchInput = z.object({ agentId: z.string().uuid(), prompt: z.string().min(1) });
+const dispatchResult = z.object({
+  isError: z.literal(false).optional(),
+  structuredContent: z.object({
+    success: z.literal(true),
+    disposition: z.literal("turn_started"),
+    subscribed: z.literal(true),
+    messageId: z.string().uuid(),
+    serverId: z.string(),
+  }),
+});
+
+// A reused reviewer can also be working for someone else. Correlate the exact
+// dispatch receipt on its own timeline before treating a notification as ours.
+export async function verifyReviewerTurns<T extends TimelineEvidence>(
+  page: T,
+  anchor: TurnAnchor,
+  serverId: string,
+  read: (id: string) => Promise<HostTimeline>,
+  cache: Set<string>,
+): Promise<T> {
+  if (!anchor.idleBoundary || anchor.cooperative) return page;
+  const prompt = page.entries.find(
+    (e) => e.item.type === "user_message" && e.item.clientMessageId === anchor.messageId,
+  );
+  if (!prompt?.turnId || prompt.seqStart <= anchor.seq) return page;
+  const notices = page.entries.filter(
+    (e) => e !== prompt && e.turnId === prompt.turnId && isInbound(e.item),
+  );
+  if (!notices.length || notices.some((e) => !completionEnvelope(prompt, e))) return page;
+  const verified = new Set<Entry>();
+  for (const entry of notices) {
+    if (childCompletion(page, prompt, entry, serverId)) continue;
+    const { text, label, childTurn } = completionEnvelope(prompt, entry)!;
+    for (const { turnId, seqStart, seqEnd, item } of page.entries) {
+      if (
+        turnId !== prompt.turnId ||
+        seqStart <= prompt.seqEnd ||
+        seqEnd >= entry.seqStart ||
+        item.type !== "tool_call" ||
+        item.name !== "paseo.send_agent_prompt" ||
+        item.mcp?.server !== "paseo" ||
+        item.mcp.tool !== "send_agent_prompt" ||
+        item.status !== "completed" ||
+        item.error ||
+        item.detail.type !== "unknown"
+      )
+        continue;
+      const input = dispatchInput.safeParse(item.detail.input);
+      const output = dispatchResult.safeParse(item.detail.output);
+      if (!input.success || !output.success || output.data.structuredContent.serverId !== serverId)
+        continue;
+      const { agentId, prompt: request } = input.data;
+      const { messageId } = output.data.structuredContent;
+      const header =
+        "Agent " +
+        agentId +
+        " (" +
+        label +
+        ") finished.\n\nServer: " +
+        serverId +
+        "\n\n<agent-response>\n";
+      if (!text.startsWith(header)) continue;
+      const key = createHash("sha256")
+        .update(
+          JSON.stringify([
+            serverId,
+            anchor.agentId,
+            anchor.epoch,
+            anchor.messageId,
+            turnId,
+            agentId,
+            messageId,
+            request,
+            childTurn,
+            text,
+          ]),
+        )
+        .digest("hex");
+      if (!cache.has(key)) {
+        const child = await read(agentId);
+        if (
+          child.error ||
+          child.reset ||
+          child.gap ||
+          child.staleCursor ||
+          child.hasNewer ||
+          child.agentId !== agentId ||
+          child.agent?.id !== agentId ||
+          child.agent.labels?.["paseo.parent-agent-id"] !== anchor.agentId ||
+          child.agent.labels?.["paseo.parent-server-id"] !== serverId
+        )
+          continue;
+        const turn = child.entries.filter((e) => e.turnId === childTurn);
+        const start = turn[0],
+          last = turn.at(-1);
+        if (
+          !start ||
+          !last ||
+          start.seqStart < (child.activeSegmentStartSeq ?? 0) ||
+          child.retirements?.some((r) => r.seq >= start.seqStart) ||
+          start.item.type !== "tool_call" ||
+          start.item.name !== "agent_message" ||
+          start.item.status !== "completed" ||
+          start.item.error ||
+          start.item.callId !== "paseo-agent-message:" + messageId ||
+          start.item.agentMessage?.sender.id !== anchor.agentId ||
+          start.item.agentMessage.event !== "message" ||
+          start.item.agentMessage.text !== request ||
+          turn.slice(1).some((e) => isInbound(e.item)) ||
+          child.entries.some(
+            (e) =>
+              !e.turnId &&
+              e.seqEnd >= start.seqStart &&
+              e.seqStart <= last.seqEnd &&
+              isInbound(e.item),
+          ) ||
+          last.item.type !== "assistant_message" ||
+          !last.item.text.trim() ||
+          text !== header + last.item.text.trim() + "\n</agent-response>"
+        )
+          continue;
+        // Cache only the digest of this immutable pair of events, never chat content.
+        if (cache.size >= 128) cache.delete(cache.values().next().value!);
+        cache.add(key);
+      }
+      verified.add(entry);
+      break;
+    }
+  }
+  return { ...page, [verifiedReplies]: verified };
+}
+
+export function ownedPrompt(
+  page: TimelineEvidence,
+  anchor: TurnAnchor,
+  privateServerId?: string,
+): PromptEvidence {
   if (
     page.agentId !== anchor.agentId ||
     page.epoch !== anchor.epoch ||
@@ -83,16 +288,25 @@ export function ownedPrompt(page: TimelineEvidence, anchor: TurnAnchor): PromptE
     (anchor.cooperative && anchor.cooperative.turnId !== prompt.turnId)
   )
     return { code: "turn_identity_missing" };
-  if (
-    page.entries.some(
-      (entry) =>
-        entry !== prompt &&
-        isInbound(entry.item) &&
-        (entry.turnId === prompt.turnId || (!entry.turnId && entry.seqEnd > anchor.seq)),
+  let promptEnd = prompt.seqEnd;
+  for (const entry of page.entries) {
+    if (
+      entry === prompt ||
+      !isInbound(entry.item) ||
+      !(entry.turnId === prompt.turnId || (!entry.turnId && entry.seqEnd > anchor.seq))
     )
-  )
-    return { code: "another_prompt_joined_the_turn" };
-  return { turnId: prompt.turnId, promptEnd: prompt.seqEnd };
+      continue;
+    if (
+      !privateServerId ||
+      !anchor.idleBoundary ||
+      anchor.cooperative ||
+      !childCompletion(page, prompt, entry, privateServerId)
+    )
+      return { code: "another_prompt_joined_the_turn" };
+    // A pre-notification progress update is never the final answer.
+    promptEnd = Math.max(promptEnd, entry.seqEnd);
+  }
+  return { turnId: prompt.turnId, promptEnd };
 }
 
 function containsReceipt(value: unknown, receipt: string, messageId: string, depth = 0): boolean {
@@ -146,7 +360,7 @@ export function selectResponse(
   now = Date.now(),
   stop = false,
 ): Observation {
-  const own = ownedPrompt(page, anchor);
+  const own = ownedPrompt(page, anchor, state.privateServerId);
   if ("code" in own) {
     return own.code === "submitted_prompt_not_identifiable" && now - anchor.since < 30000
       ? { state: "running" }
@@ -180,7 +394,12 @@ export function selectResponse(
     (entry) => entry.seqStart > after && entry.item.type === "assistant_message",
   );
   const last = answers.at(-1);
-  if (!last || last.item.type !== "assistant_message" || !last.item.text.trim())
+  if (
+    !last ||
+    last.item.type !== "assistant_message" ||
+    !last.item.text.trim() ||
+    /^【飞书进度】|【飞书答疑[:：][0-9a-f-]{36}】/u.test(last.item.text.trimStart())
+  )
     return { state: "unknown", code: "final_response_missing" };
   return { state: "completed", text: last.item.text };
 }

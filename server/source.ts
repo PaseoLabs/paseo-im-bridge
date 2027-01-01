@@ -11,6 +11,7 @@ export type StoredSource = MessageSource | { kind: "legacy" };
 export class DestinationUnavailableError extends Error {
   constructor(
     readonly code:
+      | "task_archived"
       | "agent_unavailable"
       | "agent_not_authorized"
       | "agent_identity_collision"

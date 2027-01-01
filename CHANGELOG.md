@@ -1,5 +1,16 @@
 # Changes
 
+## 0.3.0 (candidate)
+
+- Connect multiple Feishu bots to one Paseo host. Choose a shared workspace and a Codex or OMP profile for each bot. Individual DMs keep separate sessions, including when you change group approval settings or other members.
+- Mention the bot in a new group to share one conversation. Existing groups keep topic mode. Switch modes per group in **Connections**.
+- Send `/task` to start a separate agent in a topic. Reply there to continue. New messages in the main chat still reach your usual agent. Use `/help`, `/tasks` and `/status` to follow work. In DMs, use `/result` with the request ID to read a confirmed reply.
+- Match the topic ID in **Manage separate tasks** and confirm up to ten idle tasks for archiving. To resume, restore the agent in Paseo and reply in the original topic.
+- Open linked sessions from **Recent activity** without displaying message contents. **Check connection** identifies archived sessions and offers to restore a linked private session on supported hosts.
+- Keep group conversations moving after an interrupted reply. Status queries reflect the latest follow-up and require a receipt for every part before showing **Replied**.
+
+Before upgrading from 0.1.1, [back up the existing configuration and state](SECURITY.md#disconnect-or-roll-back). The first bot keeps its files. The bridge updates its local SQLite tables on startup. To use the new card buttons, subscribe to `card.action.trigger` and grant `im:message:update` for in-place edits. Text commands work without callbacks.
+
 ## 0.1.1
 
 - Choose **Check connection** in settings to diagnose host connectivity, Feishu permissions, bot identity and linked destinations without sending a message.

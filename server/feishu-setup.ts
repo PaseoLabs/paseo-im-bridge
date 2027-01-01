@@ -1,3 +1,5 @@
+import { z } from "zod";
+import { binding } from "./profiles.js";
 import { mkdirSync, writeFileSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { DirectChat, DirectMessageSource } from "./pairing.js";
@@ -39,6 +41,20 @@ export function humanDirectMessage(raw: unknown) {
   }
 }
 
+export const groupShape = z
+  .object({
+    workspaceId: z.string(),
+    cwd: z.string(),
+    requireConfirmation: z.boolean(),
+    profile: binding.optional(),
+    access: z.literal("members").optional(),
+    memberIds: z.array(z.string()).optional(),
+    direct: z.literal(true).optional(),
+    disableGroups: z.literal(true).optional(),
+  })
+  .strict();
+export type SharedTarget = z.infer<typeof groupShape>;
+
 export function savePairing(
   file: string,
   setup: {
@@ -46,7 +62,7 @@ export function savePairing(
     language?: "en" | "zh";
     url: string;
     agentId?: string;
-    groups?: { workspaceId: string; cwd: string; requireConfirmation: boolean };
+    groups?: SharedTarget;
     serverId: string;
     appId: string;
     secret: string;

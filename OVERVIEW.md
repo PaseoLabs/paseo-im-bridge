@@ -1,8 +1,10 @@
 # IM Bridge
 
-Message a dedicated Paseo session in Feishu or mention the bot in a group. Each group topic gets a separate read-only Codex session in the workspace you select. By default, only you can ask. Everyone in the group sees the answers.
+Message a dedicated Paseo session in Feishu or mention the bot in a group. Connect multiple bots to one host and choose a workspace and Codex or OMP profile for each. Each user has a private session. New groups share context within each group. Use `/task` for a separate topic. Sessions in a workspace share files. By default, only you can ask. Everyone in the group sees the answers.
 
-The plugin runs on the Paseo host and receives events over a long connection. Replies return to the original chat. Progress cards hide steps and tool activity by default. Settings follow the Paseo app language. For new connections, task status messages use the language of the setup wizard. Existing bots keep Chinese.
+The plugin runs on the Paseo host and receives events over a long connection. Replies return to the original chat. By default, progress cards show steps and tool categories in private chats and hide them in groups. Settings follow the Paseo app language. For new connections, task status messages use the language of the setup wizard. Existing bots keep Chinese.
+
+Expand **Recent activity** to find a linked session without displaying message content. **Check connection** identifies archived sessions. On supported hosts, you can confirm to unarchive a linked private session.
 
 ## Setup
 
