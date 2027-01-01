@@ -8,10 +8,10 @@
     "exactOptionalPropertyTypes": true,
     "esModuleInterop": true,
     "outDir": "dist",
-    "rootDir": "server",
+    "rootDir": ".",
     "declaration": true,
     "sourceMap": true,
     "skipLibCheck": true
   },
-  "include": ["server/cli.ts"]
+  "include": ["cli.ts"]
 }

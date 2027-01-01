@@ -14,6 +14,7 @@
   "include": [
     "server/**/*.ts",
     "shared/**/*.ts",
+    "cli.ts",
     "index.server.ts"
   ]
 }

@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { isAbsolute } from "node:path";
 import { z } from "zod";
-import { groupTarget, type GroupTarget, type GroupEdit } from "./group-target.js";
+import { groupTarget, type GroupTarget, type GroupEdit } from "../shared/group-target.js";
 
 import { commandKey, taskCommand } from "./chat-commands.js";
 import { DIRECT_CHAT, GROUP_CHAT, stableAgentId, type Config, type Route } from "./config.js";

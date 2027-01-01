@@ -1,12 +1,12 @@
 #!/usr/bin/env node
 import { parseArgs } from "node:util";
 import { createHostClient } from "@getpaseo/client/node";
-import { loadConfig } from "./config.js";
-import { stateIdentity } from "./service.js";
-import { configurationPath, pluginOptions } from "./plugin-config.js";
+import { loadConfig } from "./server/config.js";
+import { stateIdentity } from "./server/service.js";
+import { configurationPath, pluginOptions } from "./server/plugin-config.js";
 import * as lark from "@larksuiteoapi/node-sdk";
-import { inspectFeishu } from "./diagnostics.js";
-import { Store, acquireLease } from "./store.js";
+import { inspectFeishu } from "./server/diagnostics.js";
+import { Store, acquireLease } from "./server/store.js";
 
 const help = `paseo-im-bridge
 Connect a bot or enable groups in Paseo → Plugins → IM Bridge → Settings.

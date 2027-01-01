@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import type { HostClient } from "./host.js";
-import { binding, type Binding } from "./group-target.js";
+import { binding, type Binding } from "../shared/group-target.js";
 export { binding, type Binding };
 
 export async function profiles(client: HostClient) {

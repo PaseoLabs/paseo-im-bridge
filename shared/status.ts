@@ -1,5 +1,5 @@
 import { defineRpc, defineSettings } from "@getpaseo/plugin";
-import { binding, groupTarget, groupEdit } from "../server/group-target.js";
+import { binding, groupTarget, groupEdit } from "./group-target.js";
 import { management } from "./connect.js";
 import { z } from "zod";
 
@@ -36,7 +36,7 @@ const route = z.object({
   issues: z.array(issue),
 });
 const connection = z.string().min(1).max(64).optional();
-export type { GroupTarget, GroupEdit } from "../server/group-target.js";
+export type { GroupTarget, GroupEdit } from "./group-target.js";
 const channel = z.object({
   connection,
   management: management.optional(),

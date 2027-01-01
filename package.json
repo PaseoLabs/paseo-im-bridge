@@ -14,9 +14,9 @@
     "test": "tsx --test test/*.test.ts",
     "start": "node dist/cli.js",
     "typecheck": "tsc -p tsconfig.plugin.json && tsc -p tsconfig.client.json",
-    "lint": "oxlint index.client.tsx index.server.ts client shared server",
-    "format": "oxfmt index.client.tsx index.server.ts client shared server test",
-    "format:check": "oxfmt --check index.client.tsx index.server.ts client shared server test"
+    "lint": "oxlint cli.ts index.client.tsx index.server.ts client shared server",
+    "format": "oxfmt cli.ts index.client.tsx index.server.ts client shared server test",
+    "format:check": "oxfmt --check cli.ts index.client.tsx index.server.ts client shared server test"
   },
   "dependencies": {
     "@getpaseo/client": "0.22.4",
