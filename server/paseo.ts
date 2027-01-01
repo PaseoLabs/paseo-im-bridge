@@ -1,5 +1,4 @@
 import { TaskArchive, conversationKey, workspaceAgentKey } from "./task-archive.js";
-import { supportsNewTask } from "./chat-commands.js";
 import { resolveProfile } from "./profiles.js";
 import { createHash, randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
@@ -17,14 +16,7 @@ import {
 import { interruption, preflightInterruption } from "./recovery.js";
 import { privateAnswer, privateMilestone, toolActivity } from "./progress.js";
 import { Store } from "./store.js";
-import {
-  permitted,
-  shortId,
-  visible,
-  workspaceCatalog,
-  type WorkspacePin,
-  type Workspace,
-} from "./workspaces.js";
+import { dedicatedDM, shortId, visible, type WorkspacePin, type Workspace } from "./workspaces.js";
 import { taskTitle, type TaskTarget } from "./tasks.js";
 import { DeliveryError } from "./worker.js";
 import type { AgentPort, Observation, Log, PrivateMedia, TaskFile, TurnAccess } from "./worker.js";
@@ -202,6 +194,12 @@ export class Paseo implements AgentPort {
       throw error;
     }
     if (this.subscriptions.get(agentId) !== watch) throw new Error("timeline_connection_lost");
+  }
+  async sessionTitle(id: string) {
+    const client = this.verified();
+    const result = await lookupAgent(client, id);
+    if (this.verified() !== client || result?.agent.id !== id) return;
+    return result.agent.title?.trim().slice(0, 128) || undefined;
   }
   async sharedTargetAvailable(id: string, cwd: string) {
     const ref = this.config.groupDefaults?.profile;
@@ -384,31 +382,49 @@ export class Paseo implements AgentPort {
     return !current.agent.archivedAt && current.workspace.id === record.workspace;
   }
 
-  async workspaces(route: Route) {
+  private async taskDestination(route: Route) {
+    if (!dedicatedDM(route) || route.agent?.kind !== "existing") return;
     const client = this.verified();
-    const entries = await workspaceCatalog(client, route);
-    if (this.verified() !== client) throw new Error("paseo_connection_changed");
-    const reserved = this.store.reservedPrivateWorkspaces();
-    return entries.filter((w) => !reserved.has(w.id));
+    const parent = (await lookupAgent(client, route.agent.agentId))?.agent;
+    if (
+      !parent ||
+      parent.archivedAt ||
+      parent.id !== route.agent.agentId ||
+      !parent.workspaceId ||
+      this.verified() !== client
+    )
+      return;
+    const entry = await client.fetchWorkspace(parent.workspaceId);
+    if (
+      !entry ||
+      entry.id !== parent.workspaceId ||
+      !visible(entry) ||
+      !entry.projectId ||
+      this.store.reservedPrivateWorkspaces().has(entry.id) ||
+      this.verified() !== client
+    )
+      return;
+    return { parent, entry, client };
+  }
+
+  async taskWorkspace(route: Route): Promise<Workspace | undefined> {
+    const destination = await this.taskDestination(route);
+    if (!destination?.entry.projectId) return;
+    return { id: destination.entry.id, projectId: destination.entry.projectId };
   }
 
   private async ensurePinned(route: Route, pin: WorkspacePin, knownId?: string): Promise<string> {
-    if (!route.userIds.includes(pin.owner) || !permitted(route, pin.projectId))
+    if (route.userIds[0] !== pin.owner)
       throw new DestinationUnavailableError("agent_not_authorized");
-    const client = this.verified();
-    const entry = await client.fetchWorkspace(pin.workspaceId);
+    const destination = await this.taskDestination(route);
     if (
-      !entry ||
-      entry.id !== pin.workspaceId ||
-      !visible(entry) ||
-      this.store.reservedPrivateWorkspaces().has(entry.id) ||
-      entry.projectId !== pin.projectId ||
-      this.verified() !== client
+      !destination ||
+      destination.entry.id !== pin.workspaceId ||
+      destination.entry.projectId !== pin.projectId
     )
-      throw new DestinationUnavailableError("agent_unavailable");
-    const policy = route.workspaceRouting;
-    if (!policy || route.chatType !== "p2p")
       throw new DestinationUnavailableError("agent_not_authorized");
+    const { parent, entry, client } = destination;
+    const provider = parent.provider === "omp" ? "omp" : "codex";
     if (!this.store.independentTask(route.id, pin.request) || pin.origin)
       throw new DestinationUnavailableError("agent_not_authorized");
     const key = workspaceAgentKey(this.config, route, pin);
@@ -425,18 +441,7 @@ export class Paseo implements AgentPort {
       )
         throw new DestinationUnavailableError("agent_unavailable");
       let launch = {};
-      if (!supportsNewTask(route) || route.agent?.kind !== "existing")
-        throw new DestinationUnavailableError("agent_not_authorized");
-      const parent = (await lookupAgent(client, route.agent.agentId))?.agent;
-      if (
-        !parent ||
-        parent.archivedAt ||
-        parent.id !== route.agent.agentId ||
-        parent.workspaceId !== entry.id ||
-        this.verified() !== client
-      )
-        throw new DestinationUnavailableError("agent_not_authorized");
-      if (parent.provider === policy.provider)
+      if (parent.provider === provider)
         launch = {
           ...(parent.model ? { model: parent.model } : {}),
           ...(parent.thinkingOptionId ? { thinkingOptionId: parent.thinkingOptionId } : {}),
@@ -446,9 +451,9 @@ export class Paseo implements AgentPort {
         ...launch,
         workspaceId: entry.id,
         cwd: entry.workspaceDirectory,
-        provider: policy.provider,
-        modeId: policy.provider === "omp" ? "ask" : policy.modeId,
-        ...(policy.provider === "codex"
+        provider,
+        modeId: provider === "omp" ? "ask" : "auto",
+        ...(provider === "codex"
           ? {
               providerOptions: { sandbox_mode: "read-only", approval_policy: "on-request" },
             }
@@ -464,11 +469,11 @@ export class Paseo implements AgentPort {
     if (
       agent.id !== agentId ||
       agent.workspaceId !== entry.id ||
-      agent.provider !== policy.provider ||
-      (policy.provider === "codex" &&
+      agent.provider !== provider ||
+      (provider === "codex" &&
         (agent.options?.sandbox_mode !== "read-only" ||
           agent.options.approval_policy !== "on-request")) ||
-      (policy.provider === "omp" && agent.currentModeId !== "ask") ||
+      (provider === "omp" && agent.currentModeId !== "ask") ||
       agent.labels.feishuConversation !== key ||
       agent.labels.feishuBridge !== this.config.feishu.appId
     )

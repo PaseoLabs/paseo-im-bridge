@@ -1,5 +1,5 @@
 import { progressFrame, elapsedLabel, disconnectedLabel, permissionLabel } from "./progress.js";
-import { permitted } from "./workspaces.js";
+import { dedicatedDM } from "./workspaces.js";
 import {
   allowedSender,
   allowedTaskSender,
@@ -209,7 +209,7 @@ export class TaskFeedback {
     if (
       !target ||
       (item.pinProject &&
-        (!permitted(target, item.pinProject) ||
+        (!dedicatedDM(target) ||
           item.pinOwner !== item.sender ||
           !target.userIds.includes(item.sender))) ||
       !allowsFeedback(target, item.sender, item.project)

@@ -79,6 +79,8 @@ export interface BridgeService {
     tickets?: string[],
   ): Promise<import("./task-archive.js").ArchiveResult>;
   groups: AutoGroups;
+  botName: string | undefined;
+  sessionTitle(id: string): Promise<string | undefined>;
   groupName(chatId: string): Promise<string | undefined>;
   close(pending?: Iterable<Promise<void>>): Promise<void>;
 }
@@ -362,6 +364,8 @@ export async function startService(
       restoreSession: (ticket) => agent.restoreSession(ticket, signal),
       canArchiveTasks: () => agent.taskArchive.supported(),
       taskArchive: (route, tickets) => agent.taskArchive.run(route, tickets, signal),
+      botName: messages.botName,
+      sessionTitle: (id) => agent.sessionTitle(id),
       groupName: (chatId) => messages.groupName(chatId),
     };
   } catch (error) {

@@ -1,7 +1,7 @@
 import { shortId } from "./workspaces.js";
 import { supportsNewTask } from "./chat-commands.js";
 import type { ChannelSnapshot, Diagnosis } from "../shared/status.js";
-import type { Config } from "./config.js";
+import { GROUP_CHAT, DIRECT_CHAT, type Config } from "./config.js";
 import type { Log } from "./worker.js";
 import { pluginOptions } from "./plugin-config.js";
 import { startService, type BridgeService } from "./service.js";
@@ -84,12 +84,29 @@ export class FeishuRuntime implements ChannelRuntime {
     return this.groupNames.get(chatId);
   }
 
+  private readonly titles = new Map<string, { title: string | undefined; until: number }>();
+  private sessionTitle(id: string) {
+    const cached = this.titles.get(id);
+    const service = this.current;
+    if (service && (!cached || cached.until <= Date.now())) {
+      const item = { title: cached?.title, until: Date.now() + 60000 };
+      this.titles.set(id, item);
+      void service
+        .sessionTitle(id)
+        .then((title) => {
+          item.title = title;
+        })
+        .catch(() => {});
+    }
+    return cached?.title;
+  }
   snapshot() {
     const ctx = this.current?.context;
     const canArchive = this.current?.canArchiveTasks() ?? false;
     return {
       channel: this.id,
       domain: this.config.feishu.domain,
+      botName: this.current?.botName,
       state: this.state,
       fault: this.fault,
       ready: ctx?.ready() ?? false,
@@ -111,14 +128,20 @@ export class FeishuRuntime implements ChannelRuntime {
           }
         : {}),
       routes: (ctx?.config.routes ?? this.config.routes).map((route) => {
+        const session =
+          route.agent?.kind === "existing"
+            ? route.agent.agentId
+            : route.automaticWorkspaceId
+              ? ctx?.store.session(route.id, route.chatType === "group" ? GROUP_CHAT : DIRECT_CHAT)
+              : undefined;
         const counts = ctx?.store.counts(route.id) ?? {};
         const issues = ctx?.store.attention(route.id) ?? [];
         return {
           id: route.id,
           type: route.chatType,
+          ...(session ? { session, sessionTitle: this.sessionTitle(session) } : {}),
           projects: route.tasks?.projects.length ?? 0,
           users: route.userIds.length,
-          workspaceRouting: Boolean(route.workspaceRouting),
           ...(route.tasks ? { taskMode: route.tasks.provider + " · " + route.tasks.modeId } : {}),
           active: (counts["inbox.running"] ?? 0) + (counts["inbox.dispatching"] ?? 0),
           queued: (counts["inbox.queued"] ?? 0) + (counts["outbox.queued"] ?? 0),
@@ -237,7 +260,7 @@ export class FeishuRuntime implements ChannelRuntime {
           (action.kind === "updates" &&
             r.chatType === "p2p" &&
             r.agent?.kind === "existing" &&
-            (r.agent.agentId === agentId || (r.workspaceRouting && privateRoute === r.id)))),
+            (r.agent.agentId === agentId || (supportsNewTask(r) && privateRoute === r.id)))),
     );
     if (!route || !/^[A-Za-z0-9_-]{1,256}$/.test(agentId))
       return { isError: true, text: "Choose an authorized Feishu route." };

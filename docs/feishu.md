@@ -2,7 +2,7 @@
 
 [Back to Paseo IM Bridge](../README.md) · [Simplified Chinese](./feishu.zh-CN.md)
 
-Use **Add connection** for each additional Feishu app on this host. Follow the [workspace and profile guide](../README.md#connect-another-bot). Verify every app separately. A profile belongs to Paseo, and each app has its own user IDs.
+Use **Add bot** for each additional Feishu app on this host. Follow the [workspace and profile guide](../README.md#connect-another-bot). Verify every app separately. A profile belongs to Paseo, and each app has its own user IDs.
 
 The first app keeps its original files. Additional apps use `config.json.connections/<id>/` next to the original configuration, each with its own `config.json`, `bridge.env` and `state/`. Private chat and group progress preferences apply across all connections on this host.
 
@@ -50,7 +50,7 @@ paseo plugin install "$PWD"
 
 ## Automatic group access
 
-Choose a workspace suitable for sharing when you connect the bot. For a connection created in Paseo, open **Edit connection** to enable groups later.
+Choose a workspace suitable for sharing when you connect the bot. For a connection created in Paseo, open **Edit settings** to enable groups later.
 
 Add the bot to a group and mention it in a new message. Automatic access handles the first question. If approval is required, open **Connections**, select **Approve** for the pending group and confirm. Mention the bot again to ask your question. Ordinary mentions share one session per group. The bot handles them in order and replies inline.
 
@@ -69,7 +69,7 @@ For manual setup, set the top-level `groupDefaults` to an object with the verifi
 The plugin only opens the current database format. To move from **0.1.1**, use the [one-time export](./upgrade-0.1.1.mjs) in a separate 0.3.0 source checkout. For a different schema, keep the existing installation disabled until you verify a conversion for that version.
 
 1. Finish pending tasks, deliveries, reviews and feedback. Disable the plugin. [Back up the entire installation](../SECURITY.md#disconnect-or-roll-back), including the database and any WAL files. Keep the old source and a separate copy of the backup for export.
-2. Prepare a copy of `config.json` with a new, unused `stateDir` such as `./state-0.3.0` under the private configuration directory. Preserve bot, tenant, host and unchanged route IDs. Remove `port`, `paseo.pluginTokenFile`, route fields `senders`, `viewerTokenFile`, `assistant` and group `workspaceRouting`. Use a fresh agent and route ID for a former assistant. For dedicated DMs, keep only [the supported workspace fields](#authorize-separate-tasks-in-an-existing-private-chat).
+2. Prepare a copy of `config.json` with a new, unused `stateDir` such as `./state-0.3.0` under the private configuration directory. Preserve bot, tenant, host and unchanged route IDs. Remove `port`, `paseo.pluginTokenFile`, route fields `senders`, `viewerTokenFile`, `assistant` and `workspaceRouting` on every route. Use a fresh agent and route ID for a former assistant.
 3. In the 0.3.0 checkout, run the export with the backup database and prepared configuration paths. The parent of the new state directory must exist. No bot or host connection is needed.
 
 ```sh
@@ -117,22 +117,6 @@ node dist/cli.js doctor
 node --env-file="$HOME/.config/paseo-im-bridge/bridge.env" dist/cli.js inspect-feishu
 ```
 
-## Authorize separate tasks in an existing private chat
-
-For a single-owner route with a dedicated existing agent and no other bots, add the following field to allow `/task` in the agent’s own workspace. Use a project ID from `paseo project ls --json` and a provider and permission mode available on this host. Reload the plugin after editing. To continue a task, reply in its original topic.
-
-```json
-{
-  "workspaceRouting": {
-    "projectIds": ["prj_REPLACE"],
-    "provider": "codex",
-    "modeId": "auto"
-  }
-}
-```
-
-Use a short project allowlist. The value `"all"` covers current and future projects. Each task starts with fresh conversation history and shares files with the original agent. Codex requests read-only access and OMP uses Ask. Handle tool permissions in Paseo.
-
 ## Group tasks
 
 Use the `team-review` route in the [advanced example](./config.advanced.example.json). Set `chatId`, add authorized task initiators to `userIds`, and register each repository under `tasks.projects` with its project ID from `paseo project ls --json`. Use a unique route ID when changing the destination chat or agent.
@@ -148,7 +132,7 @@ The plugin checks the caller when accepting a post and again before delivery. Re
 
 ## Manage separate tasks
 
-Task management requires a connected host with agent queues and session restoration. Open **Connections** and expand **Manage separate tasks** under the chat that received a `/task` request. Check each topic ID, time and session before selecting one or more agents. Choose **Archive selection** and confirm within five minutes. Refresh for the next ten.
+Task management requires a connected host with agent queues and session restoration. Open **Connections → Tasks and activity** and expand **Manage separate tasks** under the chat that received a `/task` request. Check each topic ID, time and session before selecting one or more agents. Choose **Archive selection** and confirm within five minutes. Refresh for the next ten.
 
 Only idle agents with confirmed replies are eligible. The bridge skips active work, pending approvals, queued messages, uncertain deliveries and agents with unarchived children. It checks again at confirmation. Avoid starting work in the selected sessions while confirming. There is no automatic cleanup.
 
@@ -160,7 +144,7 @@ New bots use the language of the wizard at first setup for task status, permissi
 
 ## Replies and progress
 
-In individual DMs or a dedicated owner DM with authorized workspace routing, send `/task Review PR #123` as a new text message. The agent starts with fresh context in the same workspace. Codex requests read-only access and OMP uses Ask. Include the target in the task. Reply in the topic to continue, check `/status` or retrieve its latest `/result`. Ordinary messages still reach your usual agent. Nested tasks are unsupported. Changing group confirmation or other members preserves your individual DM and tasks. Removing your access or changing the shared workspace or profile ends the binding. If Bridge cannot identify an old topic, start a new message and include the context.
+Separate tasks are enabled by default in individual DMs and dedicated owner DMs. Send `/task Review PR #123` as a new text message. The agent starts with fresh context in the same workspace. For a dedicated DM, OMP starts in Ask mode and other providers use a read-only Codex task. If the parent session moves to another workspace, the old task cannot continue or deliver results. Include the target in the task. Reply in the topic to continue, check `/status` or retrieve its latest `/result`. Ordinary messages still reach your usual agent. Nested tasks are unsupported. Changing group confirmation or other members preserves your individual DM and tasks. Removing your access or changing the shared workspace or profile ends the binding. If Bridge cannot identify an old topic, start a new message and include the context.
 
 To change a running task, send a message such as “Hold off on sending it. Only run the tests.” In a DM with one ordinary task in progress, type directly in the main chat. Messages join that task in order, even when phrased as questions. For a separate task, reply in its topic. The agent can apply the change in the same turn when it calls `feishu_check_updates` between steps. A running command may finish first. Attachments, permission waits and updates the agent cannot read or verify in time can require another turn. Ordinary group mentions queue separately.
 

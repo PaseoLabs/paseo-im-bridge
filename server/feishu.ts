@@ -288,6 +288,7 @@ export class Feishu implements MessagePort {
   private readonly output = new AsyncLocalStorage<Delivery>();
   private readonly progressEdits = new Map<string, Promise<void>>();
   botOpenId = "";
+  botName: string | undefined;
   constructor(
     private readonly config: Config,
     private readonly secret: string,
@@ -346,7 +347,10 @@ export class Feishu implements MessagePort {
     signal?: AbortSignal,
     onChoice?: (event: unknown) => unknown,
   ): Promise<void> {
-    const identity = await this.client.request<{ code?: number; bot?: { open_id?: string } }>({
+    const identity = await this.client.request<{
+      code?: number;
+      bot?: { open_id?: string; app_name?: string };
+    }>({
       method: "GET",
       url: "/open-apis/bot/v3/info",
       timeout: 15000,
@@ -355,6 +359,7 @@ export class Feishu implements MessagePort {
       throw new Error("feishu_bot_identity_failed");
     signal?.throwIfAborted();
     this.botOpenId = identity.bot.open_id;
+    this.botName = identity.bot.app_name?.trim().slice(0, 128) || undefined;
     await new Promise<void>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.close();

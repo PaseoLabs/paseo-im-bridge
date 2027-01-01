@@ -12,7 +12,7 @@ import { dirname, join } from "node:path";
 import { z } from "zod";
 import type { Command, Management, Result } from "../shared/connect.js";
 import { profiles } from "./profiles.js";
-import { configSchema } from "./config.js";
+import { configSchema, routeSchema } from "./config.js";
 import { groupWorkspaces, privateAgents } from "./destinations.js";
 import { feishuSource, savePairing, groupShape, type SharedTarget } from "./feishu-setup.js";
 import { Verification } from "./pairing.js";
@@ -21,8 +21,8 @@ import { configurationPath } from "./plugin-config.js";
 
 import { localHost } from "./local-host.js";
 export const standard = () => join(homedir(), ".config", "paseo-im-bridge", "config.json");
-// Only round-trip the exact subset produced by our wizard. Never serialize the
-// normalized runtime schema: it adds defaults, resolved paths and managed IDs.
+// Edit only a single-owner DM and shared defaults.
+// Never serialize the normalized runtime schema (it adds defaults and resolved paths).
 const editable = z
   .object({
     stateDir: z.literal("./state"),
@@ -41,7 +41,7 @@ const editable = z
       .array(
         z
           .object({
-            id: z.string().regex(/^personal(?:-[0-9a-f-]+)?$/),
+            id: routeSchema.shape.id,
             chatType: z.literal("p2p"),
             chatId: z.string(),
             userIds: z.tuple([z.string()]),
@@ -79,8 +79,13 @@ export function describe(file: string, standardPath = standard()): Management {
         }
       : {}),
   };
-  if (!expected || !lstatSync(file).isFile() || !editable.safeParse(data).success)
+  const parsed = editable.safeParse(data);
+  if (!expected || !lstatSync(file).isFile() || !parsed.success)
     return { kind: "advanced", ...info, revision: digest(raw) };
+  // Editing a host-managed file never makes it eligible for credential removal.
+  const route = parsed.data.routes[0];
+  if (route && !/^personal(?:-[0-9a-f-]+)?$/.test(route.id))
+    return { kind: "advanced", canEdit: true, ...info, revision: digest(raw) };
   return { kind: "simple", ...info, revision: digest(raw) };
 }
 
@@ -99,7 +104,7 @@ export function revise(
   if (dm && agent && dm.agent.agentId !== agent) {
     // Store.bindRoute permanently binds a route to its agent. A new target
     // must not inherit the previous conversation or its pending receipts.
-    dm.id = "personal-" + randomUUID();
+    dm.id = (/^personal(?:-[0-9a-f-]+)?$/.test(dm.id) ? "personal-" : "private-") + randomUUID();
     dm.agent.agentId = agent;
   }
   if (group) data.groupDefaults = { ...group, ownerId };
@@ -192,7 +197,8 @@ export class Connections {
       return { state: "cancelled" };
     }
     if (this.busy) return failure("busy");
-    if (management.kind !== "new" && management.kind !== "simple") return failure("manual");
+    if (management.kind !== "new" && management.kind !== "simple" && !management.canEdit)
+      return failure("manual");
     this.busy = true;
     try {
       if (cmd.action === "options") {

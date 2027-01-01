@@ -10,7 +10,7 @@ import { stopCommand } from "./inbound.js";
 import { elapsedLabel, disconnectedLabel } from "./progress.js";
 import type { AgentIdentity } from "./source.js";
 import type { Store, Job, Incoming } from "./store.js";
-import { routingPolicy, shortId, type Workspace } from "./workspaces.js";
+import { dedicatedDM, routingPolicy, shortId, type Workspace } from "./workspaces.js";
 
 // Plain acknowledgments should look like chat. Preserve paragraphs and Markdown in posts.
 export function privateFormat(text: string) {
@@ -224,12 +224,7 @@ export function groupNotice(store: Store, input: Incoming, english = false) {
 }
 export function supportsNewTask(route: Route) {
   if (route.automaticWorkspaceId && route.agent?.kind === "per-thread") return true;
-  return (
-    route.chatType === "p2p" &&
-    route.agent?.kind === "existing" &&
-    route.userIds.length === 1 &&
-    !!route.workspaceRouting
-  );
+  return dedicatedDM(route);
 }
 export function newTaskInput(route: Route, input: Incoming): Incoming | undefined {
   if (
@@ -347,7 +342,7 @@ export async function renderCommand(
   job: Job,
   store: Store,
   allowed: (task: Job) => boolean,
-  catalog: () => Promise<Workspace[]>,
+  taskWorkspace: () => Promise<Workspace | undefined>,
   describe: (task: Job, agentId: string) => Promise<AgentIdentity>,
   connected: boolean,
   page = 0,
@@ -406,7 +401,9 @@ export async function renderCommand(
   const pins = new Map(
     rows.map((t) => [t.conversation, store.workspacePin(route.id, t.conversation)]),
   );
-  const visible = [...pins.values()].some(Boolean) ? await catalog().catch(() => []) : [];
+  const workspace = [...pins.values()].some(Boolean)
+    ? await taskWorkspace().catch(() => undefined)
+    : undefined;
   const authorized = rows.filter((t) => {
     if (!allowed(t)) return false;
     const bound = store.session(route.id, t.conversation);
@@ -415,7 +412,8 @@ export async function renderCommand(
     if (pin)
       return (
         pin.owner === job.senderId &&
-        visible.some((w) => w.id === pin.workspaceId && w.projectId === pin.projectId)
+        workspace?.id === pin.workspaceId &&
+        workspace.projectId === pin.projectId
       );
     if (route.agent?.kind === "existing") return !bound || bound === route.agent.agentId;
     return (

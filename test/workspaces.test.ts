@@ -15,7 +15,7 @@ import { configSchema } from "../server/config.js";
 import { Paseo } from "../server/paseo.js";
 import { Store, type Delivery } from "../server/store.js";
 import { Worker } from "../server/worker.js";
-import { shortId, workspaceCatalog } from "../server/workspaces.js";
+import { shortId } from "../server/workspaces.js";
 const project = { projectId: "p", name: "control", repository: "sample/control" };
 const policy = { provider: "codex", modeId: "review" };
 const personal = {
@@ -24,7 +24,6 @@ const personal = {
   chatId: "oc_a",
   agent: { kind: "existing", agentId: "default" },
   userIds: ["ou_one"],
-  workspaceRouting: { ...policy, projectIds: ["p"] },
 };
 const group = {
   id: "im",
@@ -182,34 +181,33 @@ function fixture(t: TestContext, groups = false) {
   };
 }
 
-test("workspace routing requires explicit scope and single private owner", () => {
+test("private tasks need no grant and reject shared routes or the retired policy", () => {
   const base = config("/tmp/test");
-  for (const route of [
-    { ...personal, userIds: ["ou_one", "ou_two"] },
-    { ...personal, botIds: ["bot"] },
-    { ...personal, workspaceRouting: true },
-    { ...personal, workspaceCommands: true },
-    { ...group, workspaceRouting: true },
-    { ...personal, assistant: "managed" },
-    { ...personal, assistant: "existing" },
-    ...[
-      "autoRoute",
-      "approvalCards",
-      "autoApproveTools",
-      "historyRoutes",
-      "reviewLogin",
-      "projectAliases",
-    ].map((field) => ({
-      ...personal,
-      workspaceRouting: { ...personal.workspaceRouting, [field]: true },
-    })),
-    { ...group, workspaceRouting: personal.workspaceRouting },
-  ]) {
-    assert.throws(() => configSchema.parse({ ...base, routes: [route] }));
+  for (const overrides of [{ userIds: ["ou_one", "ou_two"] }, { botIds: ["bot"] }]) {
+    const r = configSchema.parse({ ...base, routes: [{ ...personal, ...overrides }] }).routes[0]!;
+    assert.equal(
+      newTaskInput(r, {
+        routeId: r.id,
+        senderId: "ou_one",
+        senderType: "user",
+        messageId: "m",
+        conversation: "m",
+        privateReceipt: true,
+        text: "/task example",
+      }),
+      undefined,
+    );
   }
+  for (const field of ["workspaceRouting", "workspaceCommands", "assistant"])
+    assert.throws(() =>
+      configSchema.parse({
+        ...base,
+        routes: [{ ...personal, [field]: { ...policy, projectIds: ["p"] } }],
+      }),
+    );
 });
 
-test("workspace grants do not turn chat into a workspace picker", (t) => {
+test("separate tasks do not turn chat into a workspace picker", (t) => {
   const f = fixture(t);
   const dm = f.route;
   const manual = fixture(t, true).route;
@@ -258,17 +256,21 @@ test("workspace grants do not turn chat into a workspace picker", (t) => {
   }
 });
 
-test("catalog is paginated, read only and restricted to active permitted workspaces", async (t) => {
+test("private tasks only use the parent’s current visible workspace", async (t) => {
   const f = fixture(t);
-  f.entries.push(
-    { ...entry("d", "Hidden archived"), archivingAt: "now" },
-    { ...entry("e", "Hidden bg"), background: true },
-    { ...entry("f", "Hidden internal"), internal: true },
-  );
-  const rows = await workspaceCatalog(f.client, f.route);
-  assert.deepEqual(rows.map((w) => w.id).sort(), ["a", "b"]);
-  assert.equal(f.created, 0);
-  assert.equal(f.sends.length, 0);
+  const port = new Paseo(f.cfg, f.db, () => {});
+  Reflect.set(port, "client", f.client);
+  f.agents.set("default", { agentId: "default", workspaceId: "b", title: "Owner", labels: {} });
+  assert.deepEqual(await port.taskWorkspace(f.route), { id: "b", projectId: "p" });
+  for (const patch of [
+    { background: true },
+    { internal: true },
+    { archivingAt: "now" },
+    { id: "other" },
+  ]) {
+    f.entries[1] = { ...entry("b", "Hidden"), ...patch };
+    assert.equal(await port.taskWorkspace(f.route), undefined);
+  }
 });
 
 test("a group follow-up uses its own thread after restart without searching other projects", async (t) => {
@@ -502,7 +504,7 @@ test("archive confirmation is bound to one delivered /task and a fresh idle host
   assert.equal(f.created, 2);
 });
 
-test("a revoked project cannot deliver an independent task result or accept a follow-up", async (t) => {
+test("a moved parent cannot deliver an independent task result or accept a follow-up", async (t) => {
   const f = fixture(t);
   f.agents.set("default", { agentId: "default", workspaceId: "a", title: "Owner", labels: {} });
   const input = newTaskInput(f.route, {
@@ -517,17 +519,9 @@ test("a revoked project cannot deliver an independent task result or accept a fo
   f.db.accept(input);
   await f.worker().dispatchTick();
   assert.equal(f.sends.length, 1);
-  f.route.workspaceRouting!.projectIds = ["other"];
+  f.agents.get("default")!.workspaceId = "b";
   await f.worker().tick();
   assert.equal(f.db.delivery("result:req:0"), undefined);
   await f.message("no", "continue", "req");
   assert.equal(f.sends.length, 1);
-});
-test("an incomplete catalog cannot authorize an independent task", async (t) => {
-  const f = fixture(t);
-  f.client.fetchWorkspaces = async () => ({
-    entries: f.entries.slice(0, 1),
-    pageInfo: { hasMore: true, nextCursor: "x" },
-  });
-  await assert.rejects(workspaceCatalog(f.client, f.route), /pagination_stalled/);
 });

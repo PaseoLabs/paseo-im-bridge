@@ -30,7 +30,7 @@ import {
 } from "./recovery.js";
 import { publicProgressPrefix, disconnectedLabel, permissionLabel } from "./progress.js";
 import { allowsFeedback } from "./feedback.js";
-import { permitted, shortId, type Workspace } from "./workspaces.js";
+import { dedicatedDM, shortId, type Workspace } from "./workspaces.js";
 import { isQuestion } from "./inbound.js";
 import { selectTarget, type TaskTarget } from "./tasks.js";
 import { agentPrompt, stopCommand } from "./inbound.js";
@@ -61,7 +61,7 @@ interface PrivateMessageReader {
 export type TurnAccess = "idle" | "steer" | "wait" | "permission";
 export interface AgentPort {
   archiving?(agentId: string): boolean;
-  workspaces?(route: Route): Promise<Workspace[]>;
+  taskWorkspace?(route: Route): Promise<Workspace | undefined>;
   releaseIdle?(inUse: (agentId: string) => boolean): void;
   ensure(
     route: Route,
@@ -395,7 +395,7 @@ export class Worker {
       !pin ||
       (this.store.independentTask(route.id, job.conversation) &&
         pin.request === job.conversation &&
-        permitted(route, pin.projectId) &&
+        dedicatedDM(route) &&
         route.userIds.includes(pin.owner) &&
         job.senderType === "user" &&
         pin.owner === job.senderId)
@@ -438,7 +438,7 @@ export class Worker {
       (route.automaticWorkspaceId && route.automaticWorkspaceId !== identity.workspaceId)
     )
       throw new DestinationUnavailableError("agent_not_authorized");
-    if (pin && pin.workspaceId !== identity.workspaceId)
+    if (pin && (pin.workspaceId !== identity.workspaceId || !(await this.matchesPin(route, pin))))
       throw new DestinationUnavailableError("agent_not_authorized");
     if (
       identity.agentId !== agentId ||
@@ -449,10 +449,9 @@ export class Worker {
     return identity;
   }
 
-  private async catalog(route: Route) {
-    if (!this.agents.workspaces) throw new Error("directory_unavailable");
-    const rows = await this.agents.workspaces(route);
-    return rows.filter((w) => permitted(route, w.projectId));
+  private async matchesPin(route: Route, pin: { workspaceId: string; projectId: string }) {
+    const workspace = await this.agents.taskWorkspace?.(route);
+    return workspace?.id === pin.workspaceId && workspace.projectId === pin.projectId;
   }
 
   private async observe(job: Job): Promise<void> {
@@ -696,14 +695,8 @@ export class Worker {
             route.userIds[0] !== job.senderId
           )
             throw new DestinationUnavailableError("agent_not_authorized");
-          const base = await this.agents.describe(route.agent.agentId);
-          const selected = (await this.catalog(route)).find((w) => w.id === base.workspaceId);
-          if (
-            !selected ||
-            base.agentId !== route.agent.agentId ||
-            base.serverId !== this.config.paseo.serverId
-          )
-            throw new DestinationUnavailableError("agent_not_authorized");
+          const selected = await this.agents.taskWorkspace?.(route);
+          if (!selected) throw new DestinationUnavailableError("agent_not_authorized");
           pin = {
             owner: job.senderId,
             workspaceId: selected.id,
@@ -1031,7 +1024,7 @@ export class Worker {
       name ? { ...job, text: "/" + name } : job,
       this.store,
       (t) => this.authorizedJob(route, t),
-      () => this.catalog(route),
+      async () => this.agents.taskWorkspace?.(route),
       (t, id) => this.resultIdentity(t, id),
       connected,
       page,

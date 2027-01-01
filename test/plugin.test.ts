@@ -59,7 +59,7 @@ test("the published starter accepts only the named owner and enables no extra ro
   assert.equal(route.agent?.kind, "existing");
   assert.deepEqual(route.botIds, []);
   assert.equal(route.allowGroupUserReplies, false);
-  for (const field of ["workspaceRouting", "reviewers", "tasks", "proactiveWorkspaceIds"] as const)
+  for (const field of ["reviewers", "tasks", "proactiveWorkspaceIds"] as const)
     assert.equal(route[field], undefined);
   const input = event();
   input.app_id = cfg.feishu.appId;
@@ -305,7 +305,6 @@ test("private identities stay isolated and old commands cannot start or redirect
         chatId: "oc_private",
         userIds: ["ou_person"],
         agent: { kind: "existing", agentId: "assistant" },
-        workspaceRouting: { provider: "codex", modeId: "review", projectIds: ["p"] },
       },
     ],
   });
@@ -446,7 +445,7 @@ test("first-run pairing writes a private owner-only setup once, independent of s
   assert.equal(cfg.routes.length, 1);
   assert.deepEqual(cfg.routes[0]?.userIds, ["ou_p"]);
   assert.deepEqual(cfg.routes[0]?.agent, { kind: "existing", agentId: "dedicated" });
-  assert.equal(cfg.routes[0]?.workspaceRouting, undefined);
+  assert.ok(!("workspaceRouting" in cfg.routes[0]!));
   assert.equal(cfg.routes[0]?.reviewers, undefined);
   assert.equal(readFileSync(file, "utf8").includes(setup.secret), false);
   for (const path of [file, env]) assert.equal(statSync(path).mode & 0o077, 0);
@@ -752,6 +751,7 @@ test(
     assert.deepEqual(received, ["agent-om_request-om_request"]);
     assert.deepEqual(replies, ["oc_actual-om_request-ok"]);
     const id = runtime.snapshot().groupDefaults!.groups[0]!.id;
+    assert.equal(runtime.snapshot().routes.find((r) => r.id === id)?.session, undefined);
     await waitFor(() => runtime.snapshot().groupDefaults?.groups[0]?.name === "Demo Chat");
     assert.equal(
       (
@@ -790,7 +790,9 @@ test(
       });
     await waitFor(() => replies.length === 4);
     assert.deepEqual(received.slice(2), ["agent-group-chat-om_chat1", "agent-group-chat-om_chat2"]);
+    assert.equal(next.snapshot().routes.find((r) => r.id === id)?.session, "agent-group-chat");
     assert.equal(next.changeGroup(id, "block"), true);
+    assert.ok(!next.snapshot().routes.some((r) => r.session === "agent-group-chat"));
     capture({ ...input, message: { ...input.message, message_id: "om_blocked" } });
     await next.close();
     assert.equal(received.length, 4);
@@ -970,6 +972,56 @@ test("cancellation removes the listener without writing and blocks stale confirm
   assert.notEqual(next, session);
   f.manager.close();
   assert.equal(f.closes(), 2);
+});
+
+test("editing a dedicated DM preserves its identity and does not grant removal", async (t) => {
+  const f = onboarding(t);
+  savePairing(f.file, {
+    owner: ownerChat,
+    agentId: "a",
+    appId: testBot,
+    serverId: "local",
+    secret: "example",
+    url: "ws://127.0.0.1:6767/ws",
+  });
+  const data = JSON.parse(readFileSync(f.file, "utf8"));
+  Object.assign(data.routes[0], {
+    id: "private-team",
+  });
+  writeFileSync(f.file, JSON.stringify(data));
+  const info = describe(f.file, f.file);
+  assert.equal(info.kind, "advanced");
+  assert.equal(info.canEdit, true);
+  const target = {
+    agent: "a",
+    workspace: "w",
+    workspaceLabel: "W",
+    confirm: true,
+    memberIds: ["ou_colleague"],
+  };
+  const save = { action: "save" as const, revision: info.revision!, target };
+  assert.equal((await f.run(save)).state, "saved");
+  const saved = JSON.parse(readFileSync(f.file, "utf8"));
+  assert.deepEqual(saved.routes, data.routes);
+  assert.equal(saved.groupDefaults.ownerId, ownerChat.userId);
+  assert.deepEqual(saved.groupDefaults.memberIds, ["ou_colleague"]);
+  assert.deepEqual(await f.run(save), { state: "error", reason: "conflict" });
+  assert.equal(
+    (
+      await f.run({
+        ...save,
+        revision: describe(f.file, f.file).revision!,
+        target: { ...target, agent: "b" },
+      })
+    ).state,
+    "saved",
+  );
+  const changed = JSON.parse(readFileSync(f.file, "utf8")).routes[0];
+  assert.notEqual(changed.id, data.routes[0].id);
+  assert.ok(!("workspaceRouting" in changed));
+  data.routes[0].mentionUserIds = ["ou_another"];
+  writeFileSync(f.file, JSON.stringify(data));
+  assert.deepEqual(await f.run({ action: "options" }), { state: "error", reason: "manual" });
 });
 
 test("advanced configurations cannot be simplified by the settings page", async (t) => {
@@ -1656,6 +1708,7 @@ test("shared chat status reports only my last ordinary question, never a group t
   Reflect.set(runtime, "current", {
     context: { config, store, ready: () => true },
     groups: { list: () => [] },
+    sessionTitle: async () => "Sample session",
     canArchiveTasks: () => false,
   });
   const issue = runtime.snapshot().routes.find((r) => r.id === route.id)?.issues[0];
@@ -1738,6 +1791,7 @@ test("group help and task commands stay scoped to the caller and archived topics
   Reflect.set(runtime, "current", {
     context: { config, store, ready: () => true },
     groups: { list: () => [] },
+    sessionTitle: async () => "Sample session",
     canArchiveTasks: () => port.taskArchive.supported(),
   });
   const canManage = () => runtime.snapshot().routes.find((r) => r.id === route.id)?.canManageTasks;

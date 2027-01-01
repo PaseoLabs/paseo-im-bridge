@@ -27,6 +27,7 @@ const target = z
 export const management = z.object({
   ...sharing,
   kind: z.enum(["new", "advanced", "simple", "invalid"]),
+  canEdit: z.boolean().optional(),
   app: z.string().optional(),
   agent: z.string().optional(),
   workspace: z.string().optional(),

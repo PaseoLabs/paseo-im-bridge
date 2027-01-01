@@ -3,7 +3,7 @@ import { allowedSender, stableAgentId, type Config, type Route } from "./config.
 import { supportsNewTask } from "./chat-commands.js";
 import { lookupAgent, type HostAgent, type HostClient } from "./host.js";
 import type { Store } from "./store.js";
-import { permitted, shortId, type WorkspacePin } from "./workspaces.js";
+import { dedicatedDM, shortId, type WorkspacePin } from "./workspaces.js";
 
 export function workspaceAgentKey(config: Config, route: Route, pin: WorkspacePin) {
   return JSON.stringify([
@@ -89,7 +89,7 @@ export class TaskArchive {
       pin.request !== t.root ||
       pin.origin ||
       pin.workspaceId !== agent.workspaceId ||
-      !permitted(route, pin.projectId)
+      !dedicatedDM(route)
     )
       return false;
     const key = pin

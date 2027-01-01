@@ -31,13 +31,15 @@ paseo plugin add paseolabs/im-bridge
 
 ## Connect another bot
 
-In **Settings → Add connection**, verify a different Feishu app. Choose its workspace and agent profile. For example, a support bot and a reviewer can work in the same project with different instructions. Select a bot to check, edit or disable it. Disable a wizard-managed connection before removing it.
+In **Settings → Add bot**, verify a different Feishu app. Choose its workspace and agent profile. For example, a support bot and a reviewer can work in the same project with different instructions. Select a bot to check, edit or disable it. Disable a wizard-managed connection before removing it.
 
 **Individual DMs** gives each allowed user a separate session. Leave additional users empty for owner-only access. To invite colleagues, include them in the Feishu app's availability and enter their Open IDs for **that app**. These users can also introduce the bot to groups when group access is on. Keep group approval enabled. A linked existing session stays private to the verified owner.
 
+DMs support `/task Review PR #123` by default. A task starts in a separate topic in the current workspace. Follow up in that topic. Ordinary messages still go to your usual session.
+
 ## Use the bot in groups
 
-Choose **Edit connection → Group chats** and select an existing workspace safe to share. Set up the chosen provider on the host. Invite the bot to a group and mention it in a new message. Leave approval on to review each new group in settings, then ask again. Turn approval off to accept your first mention immediately.
+Choose **Edit settings → Group chats** and select an existing workspace safe to share. Set up the chosen provider on the host. Invite the bot to a group and mention it in a new message. Leave approval on to review each new group in settings, then ask again. Turn approval off to accept your first mention immediately.
 
 Only you can ask by default. **Everyone in the group sees the answers.** Ordinary mentions share one conversation per group. Mention the bot with `/task Review PR #123` for an independent topic. All sessions in a workspace share files. Changing the workspace or policy, or turning groups off and back on, requires approval again. You can disable or restore individual groups. [Manual rules](./docs/feishu.md#automatic-group-access) take precedence.
 
@@ -51,13 +53,13 @@ With the default role, the wizard uses Codex without specifying a model or reaso
 
 ## Find a session
 
-Open **Plugins → IM Bridge → Settings**. Expand **Recent activity** under a chat to see up to ten recent events. Choose **Open session** on a linked event. The list shows local time, direction and status without showing message text or sender names. Choose **Refresh** to update it.
+Under **Plugins → IM Bridge → Settings**, choose **Open session** next to the chat. Expand **Tasks and activity → Recent activity** under a chat to see up to ten recent events. Choose **Open session** on a linked event. The list shows local time, direction and status without showing message text or sender names. Choose **Refresh** to update it.
 
 If private replies stop, choose **Check connection**. When the linked session is archived, verify its name and short ID before choosing **Unarchive…** and confirming. This restores access for authorized senders. The bridge checks again without replaying messages. If the button is unavailable, open the archived agent in Paseo. Send a new message in Feishu to test delivery.
 
 ## Edit a connection
 
-The editor handles wizard-created connections. Edit advanced configurations on the host. Before switching a private session, wait for open tasks to finish. The new session gets a separate binding. The first edit saves the original configuration as `config.json.before-edit`.
+Choose **Edit settings** to change the private session, shared workspace, profile or members. Edit multi-route configurations on the host. Before switching a private session, wait for open tasks to finish. The new session gets a separate binding. The first edit saves the original configuration as `config.json.before-edit`.
 
 ## Upgrade or uninstall
 

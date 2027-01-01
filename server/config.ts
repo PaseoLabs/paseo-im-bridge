@@ -19,7 +19,7 @@ const perThread = z
     modeId: id,
   })
   .strict();
-const routeSchema = z
+export const routeSchema = z
   .object({
     id: z.string().regex(/^[a-zA-Z0-9_-]+$/),
     chatId: id,
@@ -30,14 +30,6 @@ const routeSchema = z
     agent: z.discriminatedUnion("kind", [existing, perThread]).optional(),
     reviewers: recipients.optional(),
     proactiveWorkspaceIds: z.array(id.trim().min(1)).max(256).optional(),
-    workspaceRouting: z
-      .object({
-        projectIds: z.union([z.literal("all"), z.array(id).min(1)]),
-        provider: id,
-        modeId: id,
-      })
-      .strict()
-      .optional(),
     tasks: z
       .object({
         provider: id,
@@ -170,15 +162,6 @@ export const configSchema = z
           path: ["routes", route.id, "agent"],
         });
       }
-      if (
-        route.workspaceRouting &&
-        (!agentId || route.chatType !== "p2p" || route.userIds.length !== 1 || route.botIds.length)
-      )
-        ctx.addIssue({
-          code: "custom",
-          message: "Separate tasks require a dedicated private agent and one owner",
-          path: ["routes", route.id, "workspaceRouting"],
-        });
       if (route.tasks) {
         const { projects, defaultProject } = route.tasks;
         if (
