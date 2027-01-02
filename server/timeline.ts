@@ -48,8 +48,9 @@ export interface TurnState {
   activeTurnId: string | null;
   pendingPermissions: boolean;
   privateServerId?: string | undefined;
+  ownerDelivery?: boolean;
 }
-type PromptEvidence = { turnId: string; promptEnd: number } | { code: string };
+type PromptEvidence = { turnId: string; promptEnd: number; mixed?: true } | { code: string };
 
 function isInbound(item: TimelineEvidence["entries"][number]["item"]): boolean {
   // Since Paseo 0.20, queued peer messages, heartbeats and change notifications
@@ -264,6 +265,17 @@ export function ownedPrompt(
   anchor: TurnAnchor,
   privateServerId?: string,
 ): PromptEvidence {
+  return promptBoundary(page, anchor, privateServerId, false);
+}
+
+// A dedicated owner's DM receives the main agent's final answer to its original
+// turn. This does not grant ownership for steering, tools or progress excerpts.
+function promptBoundary(
+  page: TimelineEvidence,
+  anchor: TurnAnchor,
+  privateServerId: string | undefined,
+  ownerDelivery: boolean,
+): PromptEvidence {
   if (
     page.agentId !== anchor.agentId ||
     page.epoch !== anchor.epoch ||
@@ -289,6 +301,7 @@ export function ownedPrompt(
   )
     return { code: "turn_identity_missing" };
   let promptEnd = prompt.seqEnd;
+  let mixed = false;
   for (const entry of page.entries) {
     if (
       entry === prompt ||
@@ -300,12 +313,21 @@ export function ownedPrompt(
       !privateServerId ||
       anchor.cooperative ||
       !childCompletion(page, prompt, entry, privateServerId)
-    )
-      return { code: "another_prompt_joined_the_turn" };
+    ) {
+      if (
+        !ownerDelivery ||
+        !privateServerId ||
+        entry.turnId !== prompt.turnId ||
+        entry.seqStart <= prompt.seqEnd ||
+        (entry.item.type === "user_message" && entry.item.clientMessageId?.startsWith("om_"))
+      )
+        return { code: "another_prompt_joined_the_turn" };
+      mixed = true;
+    }
     // A pre-notification progress update is never the final answer.
     promptEnd = Math.max(promptEnd, entry.seqEnd);
   }
-  return { turnId: prompt.turnId, promptEnd };
+  return { turnId: prompt.turnId, promptEnd, ...(mixed ? { mixed: true as const } : {}) };
 }
 
 function containsReceipt(value: unknown, receipt: string, messageId: string, depth = 0): boolean {
@@ -359,7 +381,7 @@ export function selectResponse(
   now = Date.now(),
   stop = false,
 ): Observation {
-  const own = ownedPrompt(page, anchor, state.privateServerId);
+  const own = promptBoundary(page, anchor, state.privateServerId, state.ownerDelivery === true);
   if ("code" in own) {
     return own.code === "submitted_prompt_not_identifiable" && now - anchor.since < 30000
       ? { state: "running" }
@@ -387,7 +409,7 @@ export function selectResponse(
     if (deliveryEnd === undefined)
       return { state: "unknown", code: "cooperative_delivery_not_observed" };
     if (stop) return { state: "completed", text: "" };
-    after = deliveryEnd;
+    after = Math.max(after, deliveryEnd);
   }
   const answers = rows.filter(
     (entry) => entry.seqStart > after && entry.item.type === "assistant_message",
@@ -395,6 +417,7 @@ export function selectResponse(
   const last = answers.at(-1);
   if (
     !last ||
+    (own.mixed && last !== rows.at(-1)) ||
     last.item.type !== "assistant_message" ||
     !last.item.text.trim() ||
     /^【飞书进度】|【飞书答疑[:：][0-9a-f-]{36}】/u.test(last.item.text.trimStart())

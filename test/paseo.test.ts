@@ -1224,3 +1224,79 @@ test("a reused private reviewer requires the exact dispatch, child input, turn a
   parent.entries.push(row(17, { type: "assistant_message", text: "verified main result" }));
   assert.deepEqual(await observe(port), { state: "completed", text: "verified main result" });
 });
+
+test("a dedicated private chat receives its own final answer after collaboration or an interjection", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "bridge-dm-result-"));
+  const store = new Store(dir, "test");
+  t.after(() => {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const cfg = config(dir),
+    route = cfg.routes[0]!;
+  route.chatType = "p2p";
+  route.botIds = [];
+  const page = history("interim");
+  const anchor = JSON.stringify({
+    agentId: "agent-a",
+    messageId: "om_request",
+    epoch: page.epoch,
+    seq: 10,
+    since: 0,
+    idleBoundary: true,
+  });
+  store.accept({
+    routeId: route.id,
+    conversation: "om_request",
+    messageId: "om_request",
+    senderType: "user",
+    senderId: "ou_person",
+    privateReceipt: true,
+    text: "request",
+  });
+  store.bind(route.id, "om_request", "agent-a");
+  store.setJob("om_request", "running", "agent-a", anchor);
+  const port = new Paseo(cfg, store, () => {});
+  Reflect.set(port, "client", {
+    isConnected: true,
+    getLastServerInfoMessage: () => ({ serverId: "server-a" }),
+    subscribeAgentTimeline: () => ({ ready: Promise.resolve(), release: async () => {} }),
+    fetchAgent: async () => ({ agent: page.agent }),
+    fetchAgentTimeline: async () => page,
+  });
+  const add = (seq: number, item: TimelineEvidence["entries"][number]["item"], turnId = "turn-a") =>
+    page.entries.push({ ...page.entries[0]!, seqStart: seq, seqEnd: seq, turnId, item });
+  const observe = () => port.observe("agent-a", anchor);
+  const blocked = { state: "unknown", code: "another_prompt_joined_the_turn" };
+  add(13, {
+    type: "tool_call",
+    name: "agent_finished",
+    callId: "paseo-agent-message:00000000-0000-4000-8000-000000000001:idle:external-turn",
+    status: "completed",
+    error: null,
+    detail: { type: "plain_text", icon: "bot", label: "collaborator", text: "private notes" },
+  });
+  assert.deepEqual(await observe(), { state: "running" });
+  assert.equal(await port.turnAccess("agent-a", anchor, true), "wait");
+  assert.equal(await port.correctionAnchor("agent-a", "more", anchor), null);
+  add(14, { type: "user_message", text: "additional instruction" });
+  assert.deepEqual(await observe(), { state: "running" });
+  store.recordTerminal("agent-a", "turn-a", "completed");
+  assert.deepEqual(await observe(), { state: "unknown", code: "final_response_missing" });
+  add(15, { type: "assistant_message", text: "final owner answer" });
+  add(16, { type: "assistant_message", text: "another task" }, "turn-b");
+  assert.deepEqual(await observe(), { state: "completed", text: "final owner answer" });
+  route.chatType = "group";
+  assert.deepEqual(await observe(), blocked);
+  route.chatType = "p2p";
+  route.userIds.push("ou_other");
+  assert.deepEqual(await observe(), blocked);
+  route.userIds.pop();
+  add(17, { type: "user_message", text: "different Feishu request", clientMessageId: "om_other" });
+  assert.deepEqual(await observe(), blocked);
+  page.entries.pop();
+  add(18, { type: "user_message", text: "unattributed" }, "");
+  assert.deepEqual(await observe(), blocked);
+  page.gap = true;
+  assert.deepEqual(await observe(), { state: "unknown", code: "timeline_incomplete_or_replaced" });
+});

@@ -155,10 +155,7 @@ function sharedNotice(id: string, reason: string, english = false) {
   const tr = (zh: string, en: string) => (english ? en : zh);
   let detail = tr("暂时无法确认结果。", "I couldn't confirm the result.");
   if (reason === "another_prompt_joined_the_turn")
-    detail = tr(
-      "同一轮收到了其他输入，任务可能仍在运行。",
-      "Another input arrived. The task may still be running.",
-    );
+    detail = tr("无法确认哪条答复属于这次请求。", "I could not match a reply to this request.");
   if (reason === "not_submitted")
     detail = tr("重试已结束，问题未提交。", "Retries stopped. Your question was not submitted.");
   if (reason === "empty_final_response")
@@ -556,9 +553,11 @@ export class Worker {
           this.store.notify(
             job,
             result.state,
-            this.config.englishStatus
-              ? `Another input joined this turn. The task may still be running. Check agent ${job.agentId} in Paseo. No result was forwarded or request replayed.`
-              : `同一轮收到了其他输入，任务可能仍在运行。请在 Paseo 查看 Agent ${job.agentId}。未转发结果，也未重复提交请求。`,
+            dedicatedDM(route)
+              ? this.config.englishStatus
+                ? `${shortId(job.messageId)} I couldn't match a reply. Check Tasks and activity in IM Bridge before resending.`
+                : `${shortId(job.messageId)} 暂时无法确认对应的答复。请在 IM Bridge 的「任务与记录」中查看，先不要重发。`
+              : sharedNotice(job.messageId, result.code, this.config.englishStatus),
           );
         else if (!review)
           this.store.notify(

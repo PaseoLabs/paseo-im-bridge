@@ -2684,9 +2684,9 @@ test("mixed inputs get a single localizable notice without replay or forwarding"
     assert.equal(store.getJob("om_request")?.error, "another_prompt_joined_the_turn");
     assert.deepEqual(agents.sent, ["om_request"]);
     assert.equal(sent.length, 1);
-    assert.match(sent[0]!, englishStatus ? /may still be running/ : /任务可能仍在运行/);
-    assert.match(sent[0]!, /agent-a/);
-    assert.doesNotMatch(sent[0]!, /another_prompt_joined_the_turn/);
+    assert.match(sent[0]!, englishStatus ? /before resubmitting/ : /先不要重发/);
+    assert.ok(sent[0]!.includes(shortId("om_request")));
+    assert.doesNotMatch(sent[0]!, /agent-a|another_prompt_joined_the_turn/);
   }
 });
 

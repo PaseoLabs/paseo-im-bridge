@@ -711,6 +711,8 @@ export class Paseo implements AgentPort {
       route.userIds[0] === job.senderId
         ? this.config.paseo.serverId
         : undefined;
+    const ownerDelivery =
+      !!privateServerId && !!job?.privateReceipt && !!route && dedicatedDM(route);
     const page = privateServerId
       ? await verifyReviewerTurns(
           history,
@@ -718,10 +720,15 @@ export class Paseo implements AgentPort {
           privateServerId,
           (id) => client.fetchAgentTimeline(id, { direction: "tail", limit: 40, wholeTurns: true }),
           this.reviewerProofs,
-        )
+        ).catch((error) => {
+          // A collaborator may already be gone. Keep the unverified history
+          // for final delivery only. Access checks still require proof.
+          if (!ownerDelivery) throw error;
+          return history;
+        })
       : history;
     if (this.verified() !== client) throw new Error("timeline_observation_unavailable");
-    return { page, route, job, privateServerId };
+    return { page, route, job, privateServerId, ownerDelivery };
   }
   private async liveOwner(agentId: string, anchor: TurnAnchor, readAnchor?: string) {
     const client = this.verified();
@@ -863,7 +870,7 @@ export class Paseo implements AgentPort {
     const client = this.verified();
     let successfulTerminalObserved = false;
     const readResponse = async (): Promise<Observation> => {
-      const { page, route, job, privateServerId } = await this.observationPage(
+      const { page, route, job, privateServerId, ownerDelivery } = await this.observationPage(
         client,
         agentId,
         anchor,
@@ -875,6 +882,7 @@ export class Paseo implements AgentPort {
         anchor,
         {
           privateServerId,
+          ownerDelivery,
           status: agent.status,
           activeTurnId: agent.activeTurn?.turnId ?? null,
           pendingPermissions: agent.pendingPermissions.length > 0,
